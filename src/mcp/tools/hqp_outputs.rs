@@ -25,14 +25,14 @@ use serde_json::{json, Map, Value};
 /// Read the committed HQPlayer output-routing document
 #[mcp_tool(
     name = "hifi_hqplayer_outputs",
-    description = "Read HQPlayer routes, relay state, revisions, and recent operations; operation_id selects one receipt.",
+    description = "Read HQPlayer routes, relay state, revisions and recent operations.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiHqplayerOutputsTool {
-    /// Exact hqplayer:<instance>; no default.
+    /// Exact hqplayer:<instance>.
     pub zone_id: String,
-    /// Receipt ID; omit for full routing state.
+    /// Receipt ID or omit for all.
     pub operation_id: Option<String>,
 }
 
@@ -43,17 +43,17 @@ pub struct HifiHqplayerOutputsTool {
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiHqplayerOutputControlTool {
-    /// Exact hqplayer:<instance>; no default.
+    /// Exact hqplayer:<instance>.
     pub zone_id: String,
     /// relay_configure, route_add, route_update, route_remove, select, stop, discover, import_preview, import_apply, setup_preview, setup_apply, setup_readback, setup_rollback.
     pub action: String,
-    /// Retry key: identical payload reuses operation; changed payload is refused.
+    /// Retry key; reuse only for identical payload.
     pub correlation_id: Option<String>,
-    /// source_epoch from latest hifi_hqplayer_outputs.
+    /// Latest source_epoch.
     pub expected_source_epoch: Option<u64>,
-    /// output_revision from latest hifi_hqplayer_outputs.
+    /// Latest output_revision.
     pub expected_output_revision: Option<u64>,
-    /// Existing route ID for update/remove/select.
+    /// Route ID to update/remove/select.
     pub route_id: Option<String>,
     /// Route or relay name.
     pub name: Option<String>,
@@ -61,21 +61,21 @@ pub struct HifiHqplayerOutputControlTool {
     pub host: Option<String>,
     /// NAA destination TCP port.
     pub port: Option<u16>,
-    /// DAC ID returned by discovery.
+    /// Discovered DAC ID.
     pub device_id: Option<String>,
-    /// JSON route document for import.
+    /// Route JSON to import.
     pub routes_json: Option<String>,
-    /// ID returned by preview.
+    /// Preview ID.
     pub preview_id: Option<String>,
-    /// Enable/disable relay.
+    /// Enable relay.
     pub enabled: Option<bool>,
-    /// Relay listen address; default LAN, automatic port.
+    /// Listen address; default LAN, auto port.
     pub bind: Option<String>,
     /// HQPlayer source allowlist; empty accepts any reachable NAA peer.
     pub hqp_allow: Option<Vec<String>>,
-    /// IPv4 discovery interface; auto-selected for enabled LAN relays.
+    /// IPv4; automatic for enabled LAN relays.
     pub discovery_interface: Option<String>,
-    /// Discovery query port; default 43210.
+    /// Query port; default 43210.
     pub discovery_port: Option<u16>,
     /// Relay’s advertised NAA/DAC name.
     pub adapter_name: Option<String>,

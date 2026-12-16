@@ -119,7 +119,7 @@ fn apply_custom_name(mut zone: Zone, settings: &AppSettings) -> Zone {
 ///
 /// An unknown prefix is still included: a zone from a provider this build predates is better
 /// shown than silently swallowed.
-fn adapter_enabled(zone_id: &str, settings: &AppSettings) -> bool {
+pub(crate) fn adapter_enabled(zone_id: &str, settings: &AppSettings) -> bool {
     match zone_id.split_once(':') {
         Some((prefix, _)) => settings.adapters.toggle(prefix).unwrap_or(true),
         None => true,

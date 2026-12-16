@@ -8,7 +8,7 @@
           "type": "string"
         },
         "confirm": {
-          "description": "Explicit user confirmation; true required for account mutations, feedback, clear_feedback.",
+          "description": "Explicit consent required for account changes, feedback, clear_feedback.",
           "type": [
             "boolean",
             "null"
@@ -29,7 +29,7 @@
           ]
         },
         "idempotency_key": {
-          "description": "Required retry key for companion account mutations; reuse on retry.",
+          "description": "Account mutations: required; reuse on retry.",
           "type": [
             "string",
             "null"
@@ -60,7 +60,7 @@
           ]
         },
         "offset": {
-          "description": "Zero-based result offset.",
+          "description": "Zero-based offset.",
           "type": [
             "integer",
             "null"
@@ -68,7 +68,7 @@
         },
         "precondition": {
           "additionalProperties": true,
-          "description": "Companion revision/ownership object from a prior read.",
+          "description": "Prior companion revision/ownership object.",
           "properties": {
             "playlist_version": {
               "description": "Playlist revision returned by a prior companion read.",
@@ -88,14 +88,14 @@
           ]
         },
         "rating": {
-          "description": "1-5; required for signal=rating.",
+          "description": "signal=rating: 1-5 required.",
           "type": [
             "integer",
             "null"
           ]
         },
         "reason": {
-          "description": "User-provided feedback reason.",
+          "description": "User feedback reason.",
           "type": [
             "string",
             "null"
@@ -109,7 +109,7 @@
           ]
         },
         "source": {
-          "description": "Feedback source: user (default and only accepted value).",
+          "description": "Only user (default).",
           "type": [
             "string",
             "null"
@@ -155,7 +155,7 @@
     }
   },
   "hifi_collections": {
-    "description": "Browse Roon, LMS, or Music Assistant libraries, playlists, favorites, and live radio. Use returned location/path to navigate and ref with hifi_play_ref to play. Spotify/Apple Music collections use their provider tools.",
+    "description": "Browse Roon/LMS/Music Assistant libraries, playlists, favorites and live radio. Navigate via location/path; play refs via hifi_play_ref. For Spotify/Apple Music use provider tools.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -163,14 +163,14 @@
           "type": "string"
         },
         "limit": {
-          "description": "Results per page: 1-50, default 20.",
+          "description": "Page size 1-50; default 20.",
           "type": [
             "integer",
             "null"
           ]
         },
         "location": {
-          "description": "Durable browse location; omit when using path.",
+          "description": "Durable location instead of path.",
           "type": [
             "string",
             "null"
@@ -184,21 +184,21 @@
           ]
         },
         "offset": {
-          "description": "Zero-based offset; default 0.",
+          "description": "Zero-based; default 0.",
           "type": [
             "integer",
             "null"
           ]
         },
         "path": {
-          "description": "Short-lived browse continuation; omit when using location.",
+          "description": "Short-lived continuation instead of location.",
           "type": [
             "string",
             "null"
           ]
         },
         "zone_id": {
-          "description": "Library’s zone ID.",
+          "description": "Zone ID.",
           "type": "string"
         }
       },
@@ -336,7 +336,7 @@
           "type": "string"
         },
         "zone_id": {
-          "description": "hqplayer:<instance>; omit for default instance.",
+          "description": "hqplayer:<instance> or omit for default.",
           "type": [
             "string",
             "null"
@@ -365,56 +365,56 @@
           ]
         },
         "bind": {
-          "description": "Relay listen address; default LAN, automatic port.",
+          "description": "Listen address; default LAN, auto port.",
           "type": [
             "string",
             "null"
           ]
         },
         "correlation_id": {
-          "description": "Retry key: identical payload reuses operation; changed payload is refused.",
+          "description": "Retry key; reuse only for identical payload.",
           "type": [
             "string",
             "null"
           ]
         },
         "device_id": {
-          "description": "DAC ID returned by discovery.",
+          "description": "Discovered DAC ID.",
           "type": [
             "string",
             "null"
           ]
         },
         "discovery_interface": {
-          "description": "IPv4 discovery interface; auto-selected for enabled LAN relays.",
+          "description": "IPv4; automatic for enabled LAN relays.",
           "type": [
             "string",
             "null"
           ]
         },
         "discovery_port": {
-          "description": "Discovery query port; default 43210.",
+          "description": "Query port; default 43210.",
           "type": [
             "integer",
             "null"
           ]
         },
         "enabled": {
-          "description": "Enable/disable relay.",
+          "description": "Enable relay.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "expected_output_revision": {
-          "description": "output_revision from latest hifi_hqplayer_outputs.",
+          "description": "Latest output_revision.",
           "type": [
             "integer",
             "null"
           ]
         },
         "expected_source_epoch": {
-          "description": "source_epoch from latest hifi_hqplayer_outputs.",
+          "description": "Latest source_epoch.",
           "type": [
             "integer",
             "null"
@@ -452,28 +452,28 @@
           ]
         },
         "preview_id": {
-          "description": "ID returned by preview.",
+          "description": "Preview ID.",
           "type": [
             "string",
             "null"
           ]
         },
         "route_id": {
-          "description": "Existing route ID for update/remove/select.",
+          "description": "Route ID to update/remove/select.",
           "type": [
             "string",
             "null"
           ]
         },
         "routes_json": {
-          "description": "JSON route document for import.",
+          "description": "Route JSON to import.",
           "type": [
             "string",
             "null"
           ]
         },
         "zone_id": {
-          "description": "Exact hqplayer:<instance>; no default.",
+          "description": "Exact hqplayer:<instance>.",
           "type": "string"
         }
       },
@@ -488,18 +488,18 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Read HQPlayer routes, relay state, revisions, and recent operations; operation_id selects one receipt.",
+    "description": "Read HQPlayer routes, relay state, revisions and recent operations.",
     "inputSchema": {
       "properties": {
         "operation_id": {
-          "description": "Receipt ID; omit for full routing state.",
+          "description": "Receipt ID or omit for all.",
           "type": [
             "string",
             "null"
           ]
         },
         "zone_id": {
-          "description": "Exact hqplayer:<instance>; no default.",
+          "description": "Exact hqplayer:<instance>.",
           "type": "string"
         }
       },
@@ -517,7 +517,7 @@
     "inputSchema": {
       "properties": {
         "zone_id": {
-          "description": "hqplayer:<instance>; omit for default instance.",
+          "description": "hqplayer:<instance> or omit for default.",
           "type": [
             "string",
             "null"
@@ -536,11 +536,11 @@
           "type": "string"
         },
         "value": {
-          "description": "Value from hifi_hqplayer_status choices.",
+          "description": "Choice from hifi_hqplayer_status.",
           "type": "string"
         },
         "zone_id": {
-          "description": "hqplayer:<instance>; omit for default instance.",
+          "description": "hqplayer:<instance> or omit for default.",
           "type": [
             "string",
             "null"
@@ -562,7 +562,121 @@
     "inputSchema": {
       "properties": {
         "zone_id": {
-          "description": "hqplayer:<instance>; omit for default instance.",
+          "description": "hqplayer:<instance> or omit for default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "hifi_listening_history": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Recent plays or ranked counts. Check coverage. Metadata matches exactly ignoring case. Apple feedback is separate owner context, not linked to plays.",
+    "inputSchema": {
+      "properties": {
+        "album": {
+          "description": "Album title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artist": {
+          "description": "Artist name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end_date": {
+          "description": "Inclusive YYYY-MM-DD.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end_time": {
+          "description": "HH:MM exclusive; pair with start_time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "genre": {
+          "description": "Genre name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group_by": {
+          "description": "zone, provider, day, weekday, hour, genre, album, artist, recording; omit for plays.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "1-100; default 25.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "Zone prefix without colon; roon alone includes unzoned imports.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recording": {
+          "description": "Title or recording_id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_date": {
+          "description": "Inclusive YYYY-MM-DD.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_time": {
+          "description": "HH:MM inclusive; overnight windows use start day.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timezone": {
+          "description": "IANA; default UTC.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "weekdays": {
+          "description": "mon through sun.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Zone ID; required for Apple Music.",
           "type": [
             "string",
             "null"
@@ -616,7 +730,7 @@
     }
   },
   "hifi_play": {
-    "description": "Search and play or queue the first match. For an exact selection, use hifi_search then hifi_play_ref.",
+    "description": "Play or queue first match. For exact playback use hifi_search then hifi_play_ref.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -627,7 +741,7 @@
           ]
         },
         "query": {
-          "description": "Music to search for. Plays the first match.",
+          "description": "Music search text.",
           "type": "string"
         },
         "source": {
@@ -638,7 +752,7 @@
           ]
         },
         "zone_id": {
-          "description": "Playback zone ID.",
+          "description": "Zone ID.",
           "type": "string"
         }
       },
@@ -664,11 +778,11 @@
           ]
         },
         "ref": {
-          "description": "Opaque ref returned by search or collections.",
+          "description": "Opaque search/collection ref.",
           "type": "string"
         },
         "zone_id": {
-          "description": "Target zone; same provider as ref, same owner for Apple Music.",
+          "description": "Zone with matching provider and Apple owner.",
           "type": "string"
         }
       },
@@ -680,7 +794,7 @@
     }
   },
   "hifi_queue": {
-    "description": "Read a queue (Roon: first 50 items, with truncation reported); edit Music Assistant queues with readback. Transfer requires two Music Assistant zones. Add items with hifi_play_ref or hifi_play action=queue.",
+    "description": "Read queues (Roon: first 50, truncation flagged); edit Music Assistant with readback. Transfer between Music Assistant zones. Add via hifi_play_ref or hifi_play action=queue.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -688,28 +802,28 @@
           "type": "string"
         },
         "item_id": {
-          "description": "Required for jump/reorder/remove; ID from queue read.",
+          "description": "jump/reorder/remove: queue item ID.",
           "type": [
             "string",
             "null"
           ]
         },
         "position": {
-          "description": "Required for reorder; zero-based destination.",
+          "description": "reorder: zero-based destination.",
           "type": [
             "integer",
             "null"
           ]
         },
         "target_zone_id": {
-          "description": "Required for transfer; destination Music Assistant zone.",
+          "description": "transfer: Music Assistant destination.",
           "type": [
             "string",
             "null"
           ]
         },
         "zone_id": {
-          "description": "Queue’s zone ID.",
+          "description": "Zone ID.",
           "type": "string"
         }
       },
@@ -724,7 +838,7 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Search a zone’s library or catalog. Returns short-lived refs for exact playback with hifi_play_ref. Omit zone_id to search Roon.",
+    "description": "Search library/catalog for short-lived exact playback refs (hifi_play_ref).",
     "inputSchema": {
       "properties": {
         "query": {
@@ -739,7 +853,7 @@
           ]
         },
         "zone_id": {
-          "description": "Target zone; omit for Roon. Required to route to other providers.",
+          "description": "Zone ID; omit for Roon.",
           "type": [
             "string",
             "null"
@@ -761,14 +875,14 @@
           "type": "string"
         },
         "category_id": {
-          "description": "Category ID; extended browse only.",
+          "description": "Extended browse category.",
           "type": [
             "string",
             "null"
           ]
         },
         "description": {
-          "description": "Playlist description for create/update.",
+          "description": "Create/update description.",
           "type": [
             "string",
             "null"
@@ -782,35 +896,35 @@
           ]
         },
         "name": {
-          "description": "Playlist name for create/update.",
+          "description": "Create/update name.",
           "type": [
             "string",
             "null"
           ]
         },
         "playlist_id": {
-          "description": "Playlist ID for playlist reads/edits.",
+          "description": "Playlist for reads/edits.",
           "type": [
             "string",
             "null"
           ]
         },
         "public": {
-          "description": "Playlist visibility for create/update.",
+          "description": "Create/update visibility.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "track_id": {
-          "description": "Track ID for saved-track operations.",
+          "description": "Saved-track ID.",
           "type": [
             "string",
             "null"
           ]
         },
         "uri": {
-          "description": "Track URI for playlist edits.",
+          "description": "Playlist edit: track URI.",
           "type": [
             "string",
             "null"
@@ -842,21 +956,21 @@
           "type": "string"
         },
         "confirm": {
-          "description": "Explicit user confirmation; true required for join/leave.",
+          "description": "Explicit user confirmation.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "leader_zone_id": {
-          "description": "Required for join; same provider as members.",
+          "description": "Required for join.",
           "type": [
             "string",
             "null"
           ]
         },
         "member_zone_ids": {
-          "description": "Required for join/leave; one provider, matching leader for join.",
+          "description": "Required for join/leave; match leader on join.",
           "items": {
             "type": "string"
           },
@@ -866,7 +980,7 @@
           ]
         },
         "zone_id": {
-          "description": "Status provider filter; omit for all providers.",
+          "description": "Status provider filter; omit for all.",
           "type": [
             "string",
             "null"

@@ -43,6 +43,8 @@ use crate::config::get_config_file_path;
 use crate::knobs::KnobStore;
 use crate::mcp::collection_locations::{CollectionLocation, CollectionStep, RoonLocationOrigin};
 
+pub mod history;
+
 const ROON_STATE_FILE: &str = "roon_state.json";
 
 /// Timeout for browse/load requests
@@ -4751,6 +4753,13 @@ async fn run_roon_loop(
     let restart_needed_for_events = restart_needed.clone();
     let knob_store_for_events = knob_store;
     let runtime_bridge_for_events = runtime_bridge;
+    // Never use production owner credentials with a test's direct connection.
+    let mut history = match (&connect, runtime_bridge_for_events.as_deref()) {
+        (CoreConnect::Discovery, Some(bridge)) => {
+            history::Coordinator::from_owner(bridge.ingress.clone(), shutdown.clone())
+        }
+        _ => None,
+    };
     let queue_notify = state.read().await.queue_notify.clone();
     handles.spawn(async move {
         let mut active_queue: Option<ActiveQueueRead> = None;
@@ -4812,6 +4821,7 @@ async fn run_roon_loop(
             };
 
             let Some((event, msg)) = event_result else {
+                drop(history.take());
                 // Channel closed - exit gracefully to allow reconnection
                 tracing::info!("Roon event channel closed, exiting handler");
                 restart_needed_for_events.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4819,7 +4829,10 @@ async fn run_roon_loop(
             };
 
             match event {
-                CoreEvent::Registered(mut core, _token) => {
+                CoreEvent::Registered(mut core, token) => {
+                    if let Some(history) = history.as_mut() {
+                        history.registered(token);
+                    }
                     let core_name = core.display_name.clone();
                     let core_version = core.display_version.clone();
 
@@ -4883,6 +4896,8 @@ async fn run_roon_loop(
                     });
                 }
                 CoreEvent::Lost(mut core) => {
+                    // Revoke before waiting on queue cleanup or extension callbacks.
+                    drop(history.take());
                     if let Some(active) = active_queue.take() {
                         active.finish(Err(anyhow::anyhow!("Roon disconnected during queue read"))).await;
                     }
@@ -4942,6 +4957,9 @@ async fn run_roon_loop(
             if let Some((raw_msg, parsed)) = msg {
                 match parsed {
                     Parsed::RoonState(roon_state) => {
+                        if let Some(history) = history.as_ref() {
+                            history.pairing(&roon_state);
+                        }
                         // Persist pairing state to data directory
                         if let Err(e) = RoonApi::save_roon_state(&state_path_for_events, roon_state)
                         {

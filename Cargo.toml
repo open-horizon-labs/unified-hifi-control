@@ -16,6 +16,7 @@ server = [
     "dep:axum",
     "dep:tokio",
     "dep:chacha20poly1305",
+    "dep:chrono-tz",
     "dep:tower",
     "dep:tower-http",
     "dep:roon-api",
@@ -94,6 +95,7 @@ anyhow = "1.0.104"
 
 # Date/time (shared)
 chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = { version = "0.10", optional = true }
 
 # Async utilities (shared)
 futures = "0.3.34"

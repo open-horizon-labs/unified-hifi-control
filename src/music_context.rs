@@ -169,6 +169,9 @@ impl MusicContextService {
         {
             return Err(MusicContextError::Unavailable);
         }
+        aggregator
+            .enrich_listening_history(zone_id, &identity, &details)
+            .await;
         Ok(MusicContext {
             version: 1,
             zone_id: zone_id.into(),
@@ -286,6 +289,66 @@ mod tests {
         .await
         .unwrap();
     }
+    #[tokio::test]
+    async fn history_reuses_only_current_attributed_cloud_genres() {
+        struct Genre(&'static str, bool);
+        impl MusicDetailsReader for Genre {
+            fn fetch<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a MusicIdentity,
+                token: &'a str,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<MusicDetails, MusicError>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    Ok(serde_json::from_value(serde_json::json!({
+                        "version":1, "item_token":token, "status":self.0, "stale":self.1,
+                        "genres":[{"label":"Jazz","source":"https://www.wikidata.org/wiki/Q8341"},
+                                  {"label":"Unattributed"}]
+                    }))
+                    .unwrap())
+                })
+            }
+        }
+        let (bus, agg, task) = setup().await;
+        for (status, stale) in [
+            ("ambiguous", false),
+            ("partial", false),
+            ("complete", true),
+            ("complete", false),
+        ] {
+            let service =
+                MusicContextService::new(Arc::new(Genre(status, stale)), 1, Duration::from_secs(1));
+            service
+                .read_context(&agg, Path::new("/unused"), "roon:test", "en")
+                .await
+                .unwrap();
+            let data = agg
+                .listening_history(Some("roon:test"), None, |_| true)
+                .await;
+            assert_eq!(data.plays.len(), 1);
+            if status == "complete" && !stale {
+                assert_eq!(data.plays[0].genres, ["Jazz"]);
+                assert_eq!(
+                    data.plays[0].genre_source.as_deref(),
+                    Some("hiphi: https://www.wikidata.org/wiki/Q8341")
+                );
+            } else {
+                assert!(data.plays[0].genres.is_empty());
+            }
+        }
+        publish(&bus, &agg, "B").await;
+        let data = agg
+            .listening_history(Some("roon:test"), None, |_| true)
+            .await;
+        assert!(data
+            .plays
+            .iter()
+            .any(|p| p.title == "B" && p.genres.is_empty()));
+        task.abort();
+    }
+
     #[tokio::test]
     async fn delayed_result_cannot_attach_to_changed_music() {
         let (bus, agg, task) = setup().await;
