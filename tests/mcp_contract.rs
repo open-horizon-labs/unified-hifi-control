@@ -584,6 +584,29 @@ async fn tools_list_matches_fixture() {
         );
     }
 
+    let spotify = &by_name["hifi_spotify"];
+    let description = spotify["description"].as_str().unwrap();
+    assert!(description.contains("Extended Quota"));
+    assert!(description.contains("UHC_SPOTIFY_QUOTA_MODE=extended"));
+    let extended = spotify["inputSchema"]["properties"]["action"]["description"]
+        .as_str()
+        .unwrap()
+        .split_once("extended mode:")
+        .expect("Spotify must distinguish extended-only actions")
+        .1;
+    let contract: Value =
+        serde_json::from_str(include_str!("fixtures/spotify/web_api_2026_contract.json")).unwrap();
+    for action in contract["removed_development_mode_browse_actions"]
+        .as_array()
+        .unwrap()
+    {
+        let action = action.as_str().unwrap();
+        assert!(
+            extended.split([',', '.']).any(|s| s.trim() == action),
+            "{action}"
+        );
+    }
+
     assert_matches_fixture("mcp_tools.json", &Value::Object(by_name));
 }
 
