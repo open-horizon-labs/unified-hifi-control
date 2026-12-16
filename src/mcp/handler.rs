@@ -30,7 +30,11 @@ impl HifiMcpHandler {
     pub fn new(state: AppState) -> Self {
         Self { state }
     }
-    async fn call_tool(
+    pub(crate) fn available_tools() -> Vec<rust_mcp_sdk::schema::Tool> {
+        tools::list_tools(load_app_settings().adapters.hqplayer)
+    }
+
+    pub(crate) async fn call_tool(
         &self,
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, CallToolError> {
@@ -120,15 +124,13 @@ impl ServerHandler for HifiMcpHandler {
         // Read settings per request: the operator can toggle the HQPlayer
         // adapter while the server is running, and the advertised tool list has
         // to follow.
-        let settings = load_app_settings();
-
         Ok(ListToolsResult {
             cache_scope: rust_mcp_sdk::schema::ListToolsResultCacheScope::Private,
             result_type: "complete".into(),
             ttl_ms: 0,
             meta: None,
             next_cursor: None,
-            tools: tools::list_tools(settings.adapters.hqplayer),
+            tools: Self::available_tools(),
         })
     }
 

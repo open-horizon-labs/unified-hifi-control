@@ -47,6 +47,24 @@ struct Session {
     expires_at: u64,
 }
 
+/// Session binding for the optional assistant. The controller credential is
+/// never passed to OpenAI or stored alongside its OAuth credentials.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AssistantOwner {
+    session: [u8; 32],
+    expires_at: u64,
+}
+
+impl AssistantOwner {
+    pub(crate) fn expired(self) -> bool {
+        self.expires_at <= now_secs()
+    }
+
+    pub(crate) fn remaining(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.expires_at.saturating_sub(now_secs()))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BootstrapRequest {
     pub token: String,
@@ -149,11 +167,7 @@ impl ControllerAuthState {
     }
 
     async fn session(&self, headers: &HeaderMap) -> Option<Session> {
-        let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
-        let token = cookie.split(';').find_map(|part| {
-            let (name, value) = part.trim().split_once('=')?;
-            (name == COOKIE_NAME && !value.is_empty()).then_some(value)
-        })?;
+        let token = session_cookie(headers)?;
         let mut inner = self.inner.write().await;
         let session = inner.sessions.get(token)?.clone();
         if session.expires_at <= now_secs() {
@@ -161,6 +175,32 @@ impl ControllerAuthState {
             return None;
         }
         Some(session)
+    }
+
+    /// The assistant always requires a controller session and CSRF, even
+    /// on a LAN installation that doesn't require auth for ordinary controls.
+    /// Ingress trust and the OpenAI account are not UHC owner credentials.
+    pub(crate) async fn assistant_owner(
+        &self,
+        headers: &HeaderMap,
+        write: bool,
+    ) -> Result<AssistantOwner, Response> {
+        let token = session_cookie(headers).ok_or_else(unauthorized)?;
+        let session = self.session(headers).await.ok_or_else(unauthorized)?;
+        if write && (!same_origin(headers) || !csrf_matches(headers, &session.csrf)) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(AuthError {
+                    error: "Controller request is not authorized",
+                    code: "csrf_failed",
+                }),
+            )
+                .into_response());
+        }
+        Ok(AssistantOwner {
+            session: hash_token(token),
+            expires_at: session.expires_at,
+        })
     }
 
     pub async fn status(&self, headers: &HeaderMap) -> ControllerStatus {
@@ -442,10 +482,22 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == COOKIE_NAME && !value.is_empty()).then_some(value)
+        })
+}
+
 fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
         && left
             .iter()
@@ -498,6 +550,53 @@ mod tests {
         let status = auth.status(&headers).await;
         assert!(status.authenticated);
         assert!(!status.bootstrap_required);
+    }
+
+    #[tokio::test]
+    async fn assistant_always_requires_owner_and_same_origin_csrf() {
+        let auth = ControllerAuthState::with_bootstrap_token("one-time");
+        let (cookie, csrf, _) = auth.bootstrap("one-time").await.unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            auth.assistant_owner(&headers, false)
+                .await
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert(
+            header::COOKIE,
+            format!("{COOKIE_NAME}={cookie}").parse().unwrap(),
+        );
+        assert!(auth.assistant_owner(&headers, false).await.is_ok());
+        assert_eq!(
+            auth.assistant_owner(&headers, true)
+                .await
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8088"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8088"),
+        );
+        headers.insert("x-uhc-csrf-token", csrf.parse().unwrap());
+        assert!(auth.assistant_owner(&headers, true).await.is_ok());
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://example.test"),
+        );
+        assert_eq!(
+            auth.assistant_owner(&headers, true)
+                .await
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

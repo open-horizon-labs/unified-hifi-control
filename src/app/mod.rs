@@ -6,6 +6,7 @@
 use dioxus::prelude::*;
 
 pub mod api;
+pub mod assistant;
 pub mod base_path;
 pub mod cloud_connection;
 pub mod components;
@@ -18,8 +19,8 @@ pub mod theme;
 
 use components::BootstrapPrompt;
 use pages::{
-    Devices, HqPlayer, Knobs, LibraryHome, LibraryLocation, LibrarySource, LibraryView, Lms,
-    Settings, Spotify, Zones,
+    ChatAssistant, Devices, HqPlayer, Knobs, LibraryHome, LibraryLocation, LibrarySource,
+    LibraryView, Lms, Settings, Spotify, Zones,
 };
 use settings_context::use_settings_provider;
 use sse::use_sse_provider;
@@ -182,6 +183,8 @@ pub enum Route {
     Knobs {},
     #[route("/settings")]
     Settings {},
+    #[route("/ui/assistant")]
+    ChatAssistant {},
 }
 
 #[cfg(test)]

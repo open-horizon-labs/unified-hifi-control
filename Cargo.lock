@@ -6518,6 +6518,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "resvg",
+ "ring",
  "roon-api",
  "roxmltree 0.21.2",
  "rumqttc",

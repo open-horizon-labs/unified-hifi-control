@@ -296,6 +296,32 @@ Roon queue reads return a fresh snapshot of up to 50 items using Roon's transpor
 
 The MCP endpoint is unauthenticated like the rest of the bridge — see [Security and Network Exposure](#security-and-network-exposure).
 
+### Built-in ChatGPT assistant (preview)
+
+For a single-user local installation, start UHC with
+`UHC_CHATGPT_ASSISTANT=1` and `UHC_BIND_ADDRESS=127.0.0.1`. Open the bridge in
+a browser **on the same machine**, at `http://127.0.0.1:8088` (use your port),
+then choose **Settings → ChatGPT assistant**. Unlock UHC with its existing
+owner token and choose **Continue with ChatGPT**. Only the user should open
+OpenAI's consent page. Eligible users can use their own ChatGPT plan, without
+an API key or an external MCP setup. Do not expose this runtime through a
+proxy, shared account, or tunnel. The OAuth connection ends when UHC restarts;
+UHC retains the locally issued registration, not the access or refresh token.
+
+The assistant sends the request and relevant, filtered tool results to OpenAI,
+which may include room names, listening activity, and configuration. Do not
+paste credentials. UHC uses its own session for authorization. Read only is the
+default; select a room to control or configure it. Installation-wide actions
+require a separate per-request permission, and every change requires a local
+confirmation. An accepted command is not proof its effect was observed.
+
+The existing tools cover device links, volume ceilings and selected HQPlayer
+settings and outputs, among other media controls. General bridge settings,
+provider credentials, network or relay setup, and device diagnostic reports
+remain in UHC's local Settings or device controls. Playback and external MCP
+do not depend on OpenAI. Use **Sign out** to clear the local connection, or
+[ChatGPT usage settings](https://chatgpt.com/settings/usage) to manage plan access.
+
 ### WebMCP (alpha)
 
 UHC's web UI also exposes these same tools in-page via

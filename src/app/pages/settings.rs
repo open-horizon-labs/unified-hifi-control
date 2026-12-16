@@ -3421,6 +3421,14 @@ pub fn Settings() -> Element {
                 }
             }
 
+            section { class: "mb-8 space-y-2",
+                h2 { class: "text-xl font-semibold", "ChatGPT assistant" }
+                p { class: "text-sm text-secondary",
+                    "On an opted-in local bridge, use your own ChatGPT plan to ask about or control UHC. No external agent setup."
+                }
+                Link { class: "btn btn-outline", to: Route::ChatAssistant {}, "Open assistant" }
+            }
+
             // MCP discovery and agent onboarding
             section { class: "mb-8", aria_labelledby: "mcp-server-heading",
                 div { class: "card overflow-hidden",

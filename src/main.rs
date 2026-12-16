@@ -9,7 +9,7 @@ mod logging;
 #[cfg(feature = "server")]
 mod server {
     use unified_hifi_control::{
-        adapters, aggregator, api, app, bus, cloud_connector, config, coordinator, devices,
+        adapters, aggregator, api, app, assistant, bus, cloud_connector, config, coordinator, devices,
         embedded, firmware, knobs, mcp, mdns, mqtt,
     };
 
@@ -535,6 +535,7 @@ mod server {
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let addr = SocketAddr::from((bind_ip, config.port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        let assistant = assistant::Assistant::for_listener(listener.local_addr()?);
 
         // Single loop to start all enabled adapters. Manual device hosts are read straight from
         // the link document so the device adapter can probe them on its first discovery pass.
@@ -972,6 +973,8 @@ mod server {
             // Installation-bound controller bootstrap/session boundary
             .route("/api/controller/bootstrap", post(controller_bootstrap))
             .route("/api/controller/status", get(controller_status))
+            .route("/api/assistant", get(assistant::status))
+            .route("/api/assistant", post(assistant::command))
             .route("/api/hiphi/pairing/status", get(api::hiphi_pairing::status))
             .route("/api/hiphi/connection/resume", post(api::hiphi_pairing::resume))
             .route("/api/hiphi/pairing/prepare", post(api::hiphi_pairing::prepare))
@@ -1266,6 +1269,7 @@ mod server {
             .route("/mcp", delete(mcp::handle_mcp_delete))
             // Middleware
             .layer(mcp_extension)
+            .layer(axum::Extension(assistant))
             .layer(from_fn_with_state(
                 state.controller_auth.clone(),
                 api::controller_auth::middleware,

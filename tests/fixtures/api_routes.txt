@@ -17,6 +17,7 @@ DELETE /hqp/instances/{name}
 DELETE /knob/devices/{knob_id}
 DELETE /mcp
 GET /admin
+GET /api/assistant
 GET /api/bridges/applemusic/commands
 GET /api/bridges/applemusic/content
 GET /api/bridges/applemusic/status
@@ -99,6 +100,7 @@ GET /zones
 GET /zones/{zone_id}/music-details
 PATCH /api/shortcuts/{id}
 POST /admin/fetch-firmware
+POST /api/assistant
 POST /api/bridges/applemusic/claim
 POST /api/bridges/applemusic/commands/{command_id}
 POST /api/bridges/applemusic/content/{request_id}

@@ -43,6 +43,7 @@ server = [
     "dep:rust-mcp-sdk",
     "dep:rumqttc",
     "dep:rustls",
+    "dep:ring",
     "dep:ed25519-dalek",
     "dep:uuid",
     "dep:rustix",
@@ -171,6 +172,8 @@ rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustl
 # `server` installs it explicitly at startup so a dependency that enables aws-lc-rs cannot make
 # rustls's provider choice ambiguous (which panics on the first TLS connection).
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+# Verify Sign in with ChatGPT ID tokens against the issuer's RSA JWKS.
+ring = { version = "0.17.14", optional = true }
 
 # Public-key-only verification and locally held installation identity for the
 # optional outbound HiPhi Cloud connector. The cloud signing key never enters UHC.

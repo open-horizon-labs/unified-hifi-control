@@ -2,6 +2,7 @@
 //!
 //! These pages use Dioxus signals and server functions instead of inline JavaScript.
 
+mod assistant;
 mod devices;
 mod hqplayer;
 mod knobs;
@@ -12,6 +13,7 @@ mod settings;
 mod spotify;
 mod zones;
 
+pub use assistant::ChatAssistant;
 pub use devices::Devices;
 pub use hqplayer::HqPlayer;
 pub use knobs::Knobs;
