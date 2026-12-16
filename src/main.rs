@@ -9,8 +9,8 @@ mod logging;
 #[cfg(feature = "server")]
 mod server {
     use unified_hifi_control::{
-        adapters, aggregator, api, app, assistant, bus, cloud_connector, config, coordinator, devices,
-        embedded, firmware, knobs, mcp, mdns, mqtt,
+        adapters, aggregator, api, app, assistant, bus, cloud_connector, config, coordinator,
+        devices, embedded, firmware, knobs, mcp, mdns, mqtt,
     };
 
     // Import load_app_settings for checking adapter enabled state
