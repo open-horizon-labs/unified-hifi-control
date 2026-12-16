@@ -510,16 +510,6 @@ jobs:
       with:
         shared-key: test-build
         cache-on-failure: true
-    - name: Install attention-crop runtime
-      run: |
-        if ! command -v vips >/dev/null 2>&1; then
-          if [ "$(id -u)" = 0 ]; then
-            apt-get update && apt-get install -y libvips-tools
-          else
-            sudo apt-get update && sudo apt-get install -y libvips-tools
-          fi
-        fi
-        vips --version
     - name: Run tests
       env:
         SCCACHE_GHA_ENABLED: ${{ runner.environment == 'github-hosted' && 'true' || 'false' }}

@@ -531,9 +531,10 @@ async fn write_opt_in_updates_discovery_and_does_not_revive_queued_work() {
 
     h.aggregate.set_roon_native_writes(true);
     assert_discovery(true).await;
-    let mut queued = std::pin::pin!(h
-        .commands
-        .request_roon_native(&h.aggregate, write(), deadlines()));
+    let mut queued =
+        std::pin::pin!(h
+            .commands
+            .request_roon_native(&h.aggregate, write(), deadlines()));
     // This current-thread test drives admission and both toggles in one poll.
     assert!(futures::poll!(&mut queued).is_pending());
     h.aggregate.set_roon_native_writes(false);
@@ -548,7 +549,10 @@ async fn write_opt_in_updates_discovery_and_does_not_revive_queued_work() {
         .request_roon_native(&h.aggregate, write(), deadlines())
         .await
         .unwrap_err();
-    assert!(fresh.to_string().contains("no matching Roon Zone"), "{fresh}");
+    assert!(
+        fresh.to_string().contains("no matching Roon Zone"),
+        "{fresh}"
+    );
     h.aggregate.set_roon_native_writes(false);
     assert_discovery(false).await;
     let read = h

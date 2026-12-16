@@ -402,14 +402,14 @@ fn integration_v4_pull_requests_run_build_and_api_checks() {
 }
 
 #[test]
-fn artwork_attention_runtime_is_shipped_and_exercised_in_workspace_ci() {
+fn artwork_attention_runtime_is_shipped_and_exercised_only_in_crop_ci() {
     for name in ["build.yml", "docker.yml"] {
-        let source = workflow(name);
-        assert!(
-            source.contains("install -y libvips-tools"),
-            "{name} must exercise actual attention cropping"
-        );
+        assert!(!job(&workflow(name), "test").contains("libvips-tools"));
     }
+    let crop = workflow("attention-crop.yml");
+    assert!(crop.contains("src/knobs/image.rs"));
+    assert!(crop.contains("install -y libvips-tools"));
+    assert!(crop.contains("cargo test --lib vips_attention_ -- --ignored"));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for name in ["Dockerfile.release", "Dockerfile.ci"] {
         let source = fs::read_to_string(root.join(name)).unwrap();
