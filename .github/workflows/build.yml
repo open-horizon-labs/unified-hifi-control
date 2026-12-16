@@ -82,8 +82,17 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Keep release publication and distinct manual package selections independent.
+  # A non-build label must not displace a PR's running or pending package job.
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}-${{
+      (github.ref_type == 'tag' || (github.event.action == 'labeled' && github.event.label.name != 'build-me' && !startsWith(github.event.label.name, 'build:')))
+      && github.run_id || (github.event_name == 'workflow_dispatch' &&
+      format('manual-{0}{1}{2}{3}{4}{5}{6}{7}{8}{9}', inputs.build_lms, inputs.build_synology,
+        inputs.build_qnap, inputs.build_qnap_arm, inputs.build_linux_arm, inputs.build_macos,
+        inputs.build_applemusic_macos, inputs.build_windows, inputs.build_docker, inputs.build_linux_packages))
+      || github.event_name }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   # =============================================================================
@@ -95,8 +104,19 @@ jobs:
 
   plan:
     name: Plan
+    if: >-
+      (github.event.action != 'labeled' || github.event.label.name == 'build-me' || startsWith(github.event.label.name, 'build:')) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' ||
+       contains(github.event.pull_request.labels.*.name, 'build-me') ||
+       contains(format(',{0}', join(github.event.pull_request.labels.*.name, ',')), ',build:'))
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     outputs:
+      priority: >-
+        ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
+             contains(github.head_ref || github.ref_name, '-rc') ||
+             contains(github.event.pull_request.labels.*.name, 'build-me') ||
+             contains(format(',{0}', join(github.event.pull_request.labels.*.name, ',')), ',build:'))
+            && 'release' || 'normal' }}
       is_release: ${{ steps.decide.outputs.is_release }}
       is_beta: ${{ steps.decide.outputs.is_beta }}
       build_linux_arm: ${{ steps.decide.outputs.build_linux_arm }}
@@ -142,9 +162,6 @@ jobs:
         id: decide
         env:
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          # The label that triggered a 'labeled' event (empty for other events)
-          LABEL_ADDED: ${{ github.event.label.name }}
           # Labels (only present on PRs)
           HAS_LABEL_ALL: ${{ contains(github.event.pull_request.labels.*.name, 'build:all') }}
           HAS_LABEL_LINUX_ARM: ${{ contains(github.event.pull_request.labels.*.name, 'build:linux-arm') }}
@@ -170,28 +187,6 @@ jobs:
           INPUT_DOCKER: ${{ inputs.build_docker }}
           INPUT_LINUX_PACKAGES: ${{ inputs.build_linux_packages }}
         run: |
-          # Skip if triggered by a non-build label (e.g., arch, coderabbit)
-          # Allow 'build-me' (all builds) and 'build:*' (specific builds) labels
-          if [[ "$EVENT_ACTION" == "labeled" && "$LABEL_ADDED" != "build-me" && "$LABEL_ADDED" != build:* ]]; then
-            echo "::notice::Skipping: labeled event for '$LABEL_ADDED' (only 'build-me' and 'build:*' trigger builds)"
-            echo "### ⏭️ Skipped" >> $GITHUB_STEP_SUMMARY
-            echo "Label \`$LABEL_ADDED\` added - only \`build-me\` and \`build:*\` labels trigger builds." >> $GITHUB_STEP_SUMMARY
-            # Set all outputs to false/empty so dependent jobs skip
-            echo "is_release=false" >> $GITHUB_OUTPUT
-            echo "build_linux_arm=false" >> $GITHUB_OUTPUT
-            echo "build_macos=false" >> $GITHUB_OUTPUT
-            echo "build_applemusic_macos=false" >> $GITHUB_OUTPUT
-            echo "build_windows=false" >> $GITHUB_OUTPUT
-            echo "build_lms=false" >> $GITHUB_OUTPUT
-            echo "build_synology=false" >> $GITHUB_OUTPUT
-            echo "build_qnap=false" >> $GITHUB_OUTPUT
-            echo "build_qnap_arm=false" >> $GITHUB_OUTPUT
-            echo "build_docker=false" >> $GITHUB_OUTPUT
-            echo "build_linux_packages=false" >> $GITHUB_OUTPUT
-            echo "lms_matrix=[]" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
           # Helper function - returns true for release events, tag pushes, or build:all label
           should_build() {
             [[ "$EVENT_NAME" == "release" ]] && return 0
@@ -482,10 +477,15 @@ jobs:
 
   test:
     name: Test
+    needs: plan
+    # A skipped packaging plan still needs workspace coverage on hosted Ubuntu.
+    if: ${{ !cancelled() }}
     # The general 8 GiB container OOM-killed cargo during workspace compilation.
     # Use the same 24 GiB reservation as native builds; keep test tooling isolated.
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
-      == github.repository) && fromJSON('["self-hosted","linux","x64","builder:149e632fddb26ba06228"]') || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
@@ -524,6 +524,7 @@ jobs:
       run: if command -v sccache >/dev/null; then sccache --show-stats; fi
 
   synology-package-test:
+    needs: plan
     name: Synology Package Contract
     runs-on: ubuntu-latest
     steps:
@@ -536,6 +537,7 @@ jobs:
         run: tests/synology_package_lifecycle.sh
 
   qnap-package-test:
+    needs: plan
     name: QNAP x86_64 Package Contract
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     steps:
@@ -549,8 +551,11 @@ jobs:
   # Uses content-based caching to skip build when source unchanged
   build-wasm:
     name: Build WASM Assets
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
-      == github.repository) && fromJSON('["self-hosted","linux","x64","builder:149e632fddb26ba06228"]') || 'ubuntu-latest' }}
+    needs: plan
+    runs-on: >-
+      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     steps:
     - name: Activate prepared builder
       shell: bash
@@ -668,8 +673,10 @@ jobs:
     needs:
     - plan
     - build-wasm
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
-      == github.repository) && fromJSON('["self-hosted","linux","x64","builder:149e632fddb26ba06228"]') || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     steps:
     - name: Activate prepared builder
       shell: bash
@@ -963,8 +970,10 @@ jobs:
     - plan
     - build-wasm
     if: needs.plan.outputs.build_linux_arm == 'true'
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
-      == github.repository) && fromJSON('["self-hosted","linux","x64","builder:149e632fddb26ba06228"]') || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     strategy:
       matrix:
         include:
@@ -1219,7 +1228,7 @@ jobs:
     name: Build macOS (universal)
     needs: [plan, build-macos-x64, build-macos-arm64]
     if: |
-      always() &&
+      !cancelled() &&
       needs.plan.outputs.build_macos == 'true' &&
       needs.build-macos-x64.result == 'success' &&
       needs.build-macos-arm64.result == 'success'
@@ -1380,7 +1389,7 @@ jobs:
     - build-wasm
     if: needs.plan.outputs.build_windows == 'true'
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
-      == github.repository) && fromJSON('["self-hosted","linux","x64","builder:547fb12e075a2c8106a8"]') || 'ubuntu-latest' }}
+      == github.repository) && fromJSON(format('["self-hosted","linux","x64","builder:547fb12e075a2c8106a8","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     steps:
     - name: Activate prepared builder
       shell: bash
@@ -1541,7 +1550,7 @@ jobs:
     name: Build LMS Plugin (universal)
     needs: [plan, build-linux-x64, build-linux-arm, build-macos-universal, build-windows]
     if: |
-      always() &&
+      !cancelled() &&
       needs.plan.outputs.build_lms == 'true' &&
       needs.build-linux-x64.result == 'success'
     # Packaging only (prebuilt artifacts); needs zip / a docker daemon, which the self-hosted fleet image lacks — same reason build-qnap is pinned.
@@ -1689,7 +1698,7 @@ jobs:
     # An unsupported tag now fails this job loudly instead of dropping the
     # package: a missing artifact nobody is told about is the worse failure.
     if: |
-      always() &&
+      !cancelled() &&
       needs.plan.outputs.build_synology == 'true' &&
       needs.build-linux-x64.result == 'success' &&
       needs.synology-package-test.result == 'success'
@@ -1829,7 +1838,7 @@ jobs:
     name: Build QNAP (arm64)
     needs: [plan, build-linux-arm]
     if: |
-      always() &&
+      !cancelled() &&
       needs.plan.outputs.build_qnap_arm == 'true' &&
       needs.build-linux-arm.result == 'success'
     # Packaging only (prebuilt artifacts); needs zip / a docker daemon, which the self-hosted fleet image lacks — same reason build-qnap is pinned.
@@ -2116,7 +2125,7 @@ jobs:
     name: Build Linux Packages (deb/rpm)
     needs: [plan, build-linux-x64, build-linux-arm]
     if: |
-      always() &&
+      !cancelled() &&
       needs.plan.outputs.build_linux_packages == 'true' &&
       needs.build-linux-x64.result == 'success'
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
@@ -2226,7 +2235,7 @@ jobs:
     # strings) must not sink the whole release upload — every other artifact
     # is still required to succeed.
     if: |
-      always() &&
+      !cancelled() &&
       needs.plan.outputs.is_release == 'true' &&
       needs.build-linux-x64.result == 'success' &&
       needs.build-linux-arm.result == 'success' &&
@@ -2394,7 +2403,7 @@ jobs:
   update-repo-xml:
     name: Update LMS repo.xml
     needs: [plan, upload-release]
-    # `!cancelled()`: `upload-release` runs under `always()` because the Synology
+    # `!cancelled()`: `upload-release` tolerates skips because the Synology
     # build is skipped on prerelease tags. Without it, GitHub applies the implicit
     # success() check transitively and skips this job on every such tag -- which is
     # how the beta feed stayed at 3.6.1-beta through the v4 alphas.
@@ -2584,7 +2593,7 @@ jobs:
   publish-aur:
     name: Publish to AUR
     needs: [plan, upload-release]
-    # `!cancelled()`: `upload-release` runs under `always()` because the Synology
+    # `!cancelled()`: `upload-release` tolerates skips because the Synology
     # build is skipped on prerelease tags. Without it, GitHub applies the implicit
     # success() check transitively and skips this job on every such tag -- which is
     # how the beta feed stayed at 3.6.1-beta through the v4 alphas.
@@ -2625,7 +2634,7 @@ jobs:
       - build-docker-x64
       - build-docker-release
       - build-linux-packages
-    if: always()
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     steps:
       - name: Download artifacts
@@ -2665,7 +2674,7 @@ jobs:
   pr-comment:
     name: Post Artifact Links
     needs: [summary]
-    if: always() && github.event_name == 'pull_request'
+    if: ${{ !cancelled() && needs.summary.result == 'success' && github.event_name == 'pull_request' }}
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     permissions:
       pull-requests: write
