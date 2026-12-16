@@ -1,0 +1,10 @@
+experimental = ["wrapper-scripts"]
+
+# Process isolation alone leaves persisted adapter endpoints shared across tests.
+[scripts.wrapper.isolated-state]
+command = { command-line = "scripts/isolated-test-state.sh", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+platform = 'cfg(unix)'
+filter = 'all()'
+run-wrapper = 'isolated-state'

@@ -25,7 +25,9 @@ fn job(source: &str, name: &str) -> String {
 fn development_pull_requests_run_rust_and_api_contract_checks() {
     let build = workflow("build.yml");
     assert!(job(&build, "lint").contains("cargo clippy --workspace -- -D warnings"));
-    assert!(job(&build, "test").contains("cargo test --workspace"));
+    let test = job(&build, "test");
+    assert!(test.contains("cargo nextest run --workspace --locked --no-fail-fast"));
+    assert!(test.contains("cargo test --workspace --locked --doc"));
     for name in ["build.yml", "api-guard.yml"] {
         let source = workflow(name);
         let pull_request = source

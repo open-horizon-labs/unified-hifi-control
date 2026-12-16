@@ -472,11 +472,30 @@ jobs:
       with:
         shared-key: test-build
         cache-on-failure: true
+    - name: Install pinned nextest
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl --fail --location --retry 3 --output nextest.tar.gz \
+          https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz
+        echo '4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  nextest.tar.gz' | sha256sum -c -
+        mkdir -p nextest
+        tar -xzf nextest.tar.gz -C nextest cargo-nextest
+        echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+    # One runner, separate processes: adapter fixtures can overlap without
+    # sharing process-wide configuration. Keep Cargo's doctests as well.
     - name: Run tests
+      id: workspace-tests
       env:
         SCCACHE_GHA_ENABLED: ${{ runner.environment == 'github-hosted' && 'true' || 'false' }}
         RUSTC_WRAPPER: sccache
-      run: cargo test --workspace --no-fail-fast
+      run: cargo nextest run --workspace --locked --no-fail-fast --test-threads 8
+    - name: Run doctests
+      if: ${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}
+      env:
+        SCCACHE_GHA_ENABLED: ${{ runner.environment == 'github-hosted' && 'true' || 'false' }}
+        RUSTC_WRAPPER: sccache
+      run: cargo test --workspace --locked --doc --no-fail-fast
     - name: Report compiler cache
       if: always()
       run: if command -v sccache >/dev/null; then sccache --show-stats; fi
