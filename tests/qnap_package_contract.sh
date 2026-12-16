@@ -63,17 +63,21 @@ done
 # Exercise the service as installed: supply QTS's two getcfg answers and use
 # env in place of the daemon to observe what the child actually inherits.
 check_assistant_launch() (
-    set -eu
+    set -euE
+    trap 'echo "QNAP launch check failed on line $LINENO: $BASH_COMMAND" >&2' ERR
     root=$(mktemp -d)
     trap 'rm -rf "$root"' EXIT
     mkdir "$root/config"
-    ln -s "$(type -P env)" "$root/unified-hifi-control"
+    ln -s /usr/bin/env "$root/unified-hifi-control"
     {
+        # Wait for the launcher child to finish writing its environment before
+        # checking the log, regardless of how the service script exits.
+        echo 'trap "wait" EXIT'
         echo 'getcfg() { case "$2" in Install_Path) echo "$ROOT";; Enable) echo TRUE;; esac; }'
-        sed -e 's|/sbin/getcfg|getcfg|g' -e '$i wait' "${QNAP_DIR}/shared/unified-hifi-control.sh"
+        sed 's|/sbin/getcfg|getcfg|g' "${QNAP_DIR}/shared/unified-hifi-control.sh"
     } > "$root/service"
     launch() {
-        env -i PATH="$PATH" ROOT="$root" sh "$root/service" start >/dev/null
+        /usr/bin/env -i PATH=/usr/bin:/bin ROOT="$root" /bin/sh "$root/service" start >/dev/null
         grep -Fqx "UHC_CONFIG_DIR=$root/config" "$root/unified-hifi-control-launcher.log"
     }
     off() {
