@@ -625,6 +625,9 @@ impl ProjectionSource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectionPayload {
     Zone(Box<Zone>),
+    /// Private, profile-scoped snapshot. None revokes a previous read; an empty
+    /// snapshot means the authorised Core returned no resolvable plays.
+    RoonHistory(Option<Arc<Vec<crate::adapters::roon::history::RoonHistoryPlay>>>),
     /// A provider has authoritatively retired one zone.  Like [`Self::Zone`], this stays on the
     /// private reliable ingress so observers never mutate the aggregator through lossy broadcast
     /// events.  The aggregator emits the compatibility notification only after the removal commits.

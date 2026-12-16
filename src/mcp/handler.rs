@@ -67,6 +67,9 @@ impl HifiMcpHandler {
             HifiTools::HifiMusicDetailsTool(args) => {
                 tools::music_details::handle_music_details(state, args).await
             }
+            HifiTools::HifiListeningHistoryTool(args) => {
+                tools::listening_history::handle_listening_history(state, args).await
+            }
             HifiTools::HifiControlTool(args) => tools::transport::handle_control(state, args).await,
             HifiTools::HifiDevicesTool(args) => tools::devices::handle_devices(state, args).await,
             HifiTools::HifiSearchTool(args) => tools::library::handle_search(state, args).await,

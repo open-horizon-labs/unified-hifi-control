@@ -14,22 +14,22 @@ use super::spotify::refusal_for_spotify_error;
 
 #[mcp_tool(
     name = "hifi_queue",
-    description = "Read a queue (Roon: first 50 items, with truncation reported); edit Music Assistant queues with readback. Transfer requires two Music Assistant zones. Add items with hifi_play_ref or hifi_play action=queue."
+    description = "Read queues (Roon: first 50, truncation flagged); edit Music Assistant with readback. Transfer between Music Assistant zones. Add via hifi_play_ref or hifi_play action=queue."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiQueueTool {
-    /// Queue’s zone ID.
+    /// Zone ID.
     pub zone_id: String,
     /// read, jump, reorder, remove, clear, transfer.
     #[serde(default = "default_action")]
     pub action: String,
-    /// Required for jump/reorder/remove; ID from queue read.
+    /// jump/reorder/remove: queue item ID.
     #[serde(default)]
     pub item_id: Option<String>,
-    /// Required for reorder; zero-based destination.
+    /// reorder: zero-based destination.
     #[serde(default)]
     pub position: Option<i64>,
-    /// Required for transfer; destination Music Assistant zone.
+    /// transfer: Music Assistant destination.
     #[serde(default)]
     pub target_zone_id: Option<String>,
 }

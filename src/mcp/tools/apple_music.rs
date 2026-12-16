@@ -88,19 +88,19 @@ pub struct HifiAppleMusicTool {
     /// Playlist description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Explicit user confirmation; true required for account mutations, feedback, clear_feedback.
+    /// Explicit consent required for account changes, feedback, clear_feedback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm: Option<bool>,
-    /// Required retry key for companion account mutations; reuse on retry.
+    /// Account mutations: required; reuse on retry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    /// Companion revision/ownership object from a prior read.
+    /// Prior companion revision/ownership object.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precondition: Option<AppleMusicPrecondition>,
     /// Maximum results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Zero-based result offset.
+    /// Zero-based offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
     /// Ordered opaque search refs for queue_plan/queue_append.
@@ -109,13 +109,13 @@ pub struct HifiAppleMusicTool {
     /// Explicit favorite, unfavorite, rating, skip, more_like_this, less_like_this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
-    /// 1-5; required for signal=rating.
+    /// signal=rating: 1-5 required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rating: Option<u8>,
-    /// User-provided feedback reason.
+    /// User feedback reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Feedback source: user (default and only accepted value).
+    /// Only user (default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -206,10 +206,7 @@ pub async fn handle_apple_music(
         let limit = args.limit.unwrap_or(10) as usize;
         let feedback = state.apple_feedback.recent(zone_id, limit).await;
         let plan = state.listening_plans.get(zone_id).await;
-        let observed_playback = state
-            .aggregator
-            .observed_playback_history(zone_id, limit)
-            .await;
+        let observed_playback = state.aggregator.observed_playback_history(zone_id, limit);
         return Ok(Envelope::read("hifi_apple_music", "context")
             .param("action", "context")
             .param("zone_id", zone_id)

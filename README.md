@@ -278,6 +278,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 |------|-------------|
 | `hifi_zones` | List available zones (including Spotify Connect devices) |
 | `hifi_now_playing` | Get current track, artist, album, play state |
+| `hifi_listening_history` | Recall or group recent plays by room, provider, time, genre, artist, album or recording |
 | `hifi_control` | Play, pause, next, previous, volume control |
 | `hifi_search` | Search provider catalogs *(Roon, LMS, Spotify)* |
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
@@ -294,7 +295,31 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 Roon queue reads return a fresh snapshot of up to 50 items using Roon's transport queue subscription. `truncated: true` means more items were omitted; `total` is then `null` because the subscription does not supply the full count. An empty queue returns an empty list; disconnection or timeout returns an error. Roon queue jump and mutations remain unavailable.
 
-The MCP endpoint is unauthenticated like the rest of the bridge — see [Security and Network Exposure](#security-and-network-exposure).
+**The local MCP endpoint is unauthenticated by default.** Only expose it to people and clients you trust with playback and listening history. To require [controller authentication](docs/controller-auth.md), set `UHC_REQUIRE_CONTROLLER_AUTH=1`. See [Security and Network Exposure](#security-and-network-exposure).
+
+### Listening history
+
+Ask “What jazz did I play on Friday nights?” For example, call `hifi_listening_history` with:
+
+```json
+{"weekdays":["fri"],"start_time":"21:00","end_time":"02:00","timezone":"America/New_York","genre":"Jazz","group_by":"album"}
+```
+
+This includes Friday at 21:00 but excludes Saturday at 02:00. `start_date` and `end_date` are inclusive local dates (`YYYY-MM-DD`), anchored to the start of an overnight window. Time defaults to UTC. Add `zone_id` for one room or `provider` for one service. Omit `group_by` for newest plays first. `limit` caps returned rows (default 25, maximum 100), not the plays counted in a summary.
+
+UHC keeps up to 28 days of observations in memory across providers. Restarting clears them. Check `coverage` before interpreting an empty result. A play starts when UHC observes playback, not when it receives a command. Repeated status updates and pauses are not new plays. `observed_seconds` counts sampled playback, not time offline or a preference. Genre comes from the provider or an explicit, unambiguous current-item HiPhi Cloud details read; asking about history never contacts Cloud. Missing genres won't match a genre filter.
+
+Whole-home queries omit hidden zones and Apple Music. Specify the exact Apple Music owner zone for its history. An unfiltered owner read can also return `explicit_feedback` separately; it is not attributed to a play.
+
+#### Optional Roon profile backfill
+
+The regular Roon extension supplies live plays. Historical plays require a separate, unofficial read-only client, disabled by default. Enabling it makes the chosen profile's history available to local MCP clients. The export doesn't identify rooms: use `{"provider":"roon"}` **without** `zone_id` to include it. Unmatched profile plays have `zone_id: null`. Provider completion, where available, is not a rating. A read may omit unresolved tracks.
+
+1. On the bridge host, install Node.js 18 or newer and build [this revision of `roon-internal-api`](https://github.com/arthursoares/roon-api-reverse-engineering/tree/8311e7068ed2a5e2fe0ac71b3dd0b3b32b3c6ef9/roon-internal-api) with `npm install && npm run build` in that directory. Use a trusted installation; UHC runs its code with the bridge's permissions.
+2. Set `UHC_ROON_HISTORY_CORE_ID` to the paired extension Core ID, `UHC_ROON_HISTORY_HOST` to its private or loopback IP and `UHC_ROON_HISTORY_BROKER_ID` to its 32-hex-digit server broker ID. Verify all three refer to the same Core. Set `UHC_ROON_HISTORY_PROFILE_ID` to the owner's raw profile Sooid in hex, not a display name.
+3. Set `UHC_ROON_HISTORY_NODE` to the absolute Node executable path and `UHC_ROON_HISTORY_API_DIR` to the absolute `roon-internal-api` directory containing `dist/`. Set `UHC_ROON_HISTORY_ENABLED=1` and restart UHC. The Core must also be paired and connected through the extension.
+
+UHC requests up to 10,000 recent plays on connection and refreshes after 15 minutes. If the client or pairing is unavailable, live observations remain separate. To stop importing, remove `UHC_ROON_HISTORY_ENABLED` and restart.
 
 ### WebMCP (alpha)
 

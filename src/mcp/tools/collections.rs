@@ -99,27 +99,27 @@ pub fn collections_tabs_for_zone(zone_id: &str) -> Vec<&'static str> {
 
 #[mcp_tool(
     name = "hifi_collections",
-    description = "Browse Roon, LMS, or Music Assistant libraries, playlists, favorites, and live radio. Use returned location/path to navigate and ref with hifi_play_ref to play. Spotify/Apple Music collections use their provider tools."
+    description = "Browse Roon/LMS/Music Assistant libraries, playlists, favorites and live radio. Navigate via location/path; play refs via hifi_play_ref. For Spotify/Apple Music use provider tools."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiCollectionsTool {
-    /// Library’s zone ID.
+    /// Zone ID.
     pub zone_id: String,
     /// browse, playlists, favorites.
     pub action: String,
-    /// Short-lived browse continuation; omit when using location.
+    /// Short-lived continuation instead of location.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Durable browse location; omit when using path.
+    /// Durable location instead of path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     /// radio for live stations (Roon: My Live Radio); favorites default to tracks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
-    /// Results per page: 1-50, default 20.
+    /// Page size 1-50; default 20.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Zero-based offset; default 0.
+    /// Zero-based; default 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
 }

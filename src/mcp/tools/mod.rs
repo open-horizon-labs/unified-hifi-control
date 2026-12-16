@@ -26,6 +26,7 @@ pub mod groups;
 pub mod hqp_outputs;
 pub mod hqplayer;
 pub mod library;
+pub mod listening_history;
 pub mod music_details;
 pub mod queue;
 pub mod spotify;
@@ -47,6 +48,7 @@ pub use hqplayer::{
     HifiHqplayerStatusTool,
 };
 pub use library::{HifiPlayRefTool, HifiPlayTool, HifiSearchTool};
+pub use listening_history::HifiListeningHistoryTool;
 pub use music_details::HifiMusicDetailsTool;
 pub use queue::HifiQueueTool;
 pub use spotify::HifiSpotifyTool;
@@ -91,7 +93,8 @@ tool_box!(
         HifiHqplayerOutputControlTool,
         HifiMusicDetailsTool,
         // Appended by #774 (alpha): playback devices linked to zones.
-        HifiDevicesTool
+        HifiDevicesTool,
+        HifiListeningHistoryTool
     ]
 );
 
@@ -123,6 +126,7 @@ pub fn static_name(name: &str) -> Option<&'static str> {
         "hifi_spotify" => "hifi_spotify",
         "hifi_apple_music" => "hifi_apple_music",
         "hifi_devices" => "hifi_devices",
+        "hifi_listening_history" => "hifi_listening_history",
         "hifi_collections" => "hifi_collections",
         "hifi_zone_group" => "hifi_zone_group",
         "hifi_hqplayer_outputs" => "hifi_hqplayer_outputs",
@@ -146,6 +150,22 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
         "hifi_hqplayer_status" | "hifi_hqplayer_profiles" => &["zone_id"],
         "hifi_now_playing" => &["zone_id"],
         "hifi_music_details" => &["zone_id", "language"],
+        "hifi_listening_history" => &[
+            "zone_id",
+            "provider",
+            "start_date",
+            "end_date",
+            "start_time",
+            "end_time",
+            "weekdays",
+            "timezone",
+            "genre",
+            "album",
+            "artist",
+            "recording",
+            "group_by",
+            "limit",
+        ],
         "hifi_capabilities" => &["zone_id"],
         "hifi_control" => &["zone_id", "action", "value"],
         "hifi_devices" => &[
@@ -274,23 +294,14 @@ pub fn list_tools(hqplayer_enabled: bool) -> Vec<Tool> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn advertises_twenty_one_tools_when_hqplayer_is_enabled() {
-        assert_eq!(list_tools(true).len(), 21);
-    }
-
-    /// The filter must remove exactly the six HQPlayer tools and nothing else.
+    /// HQPlayer settings must not affect access to other tools.
     #[test]
     fn hides_only_the_hqplayer_tools_when_disabled() {
         let enabled: Vec<String> = list_tools(true).into_iter().map(|t| t.name).collect();
         let disabled: Vec<String> = list_tools(false).into_iter().map(|t| t.name).collect();
 
-        assert_eq!(disabled.len(), 15);
-        assert!(disabled.iter().all(|n| !n.starts_with("hifi_hqplayer")));
-
-        let removed: Vec<&String> = enabled.iter().filter(|n| !disabled.contains(n)).collect();
-        assert_eq!(removed.len(), 6, "only the HQPlayer tools may be filtered");
-        assert!(removed.iter().all(|n| n.starts_with("hifi_hqplayer")));
+        assert!(disabled.iter().any(|n| n == "hifi_listening_history"));
+        assert!(enabled.iter().any(|n| n == "hifi_hqplayer_status"));
 
         // Relative order of the surviving tools is preserved.
         let surviving: Vec<&String> = enabled

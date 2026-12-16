@@ -501,8 +501,8 @@ async fn tools_list_matches_fixture() {
 
     assert_eq!(
         tools.len(),
-        21,
-        "expected 21 tools with HQPlayer enabled, got {}: {:?}",
+        22,
+        "expected 22 tools with HQPlayer enabled, got {}: {:?}",
         tools.len(),
         tool_names(tools)
     );
@@ -574,6 +574,7 @@ async fn tools_list_order_is_pinned() {
             "hifi_hqplayer_output_control",
             "hifi_music_details",
             "hifi_devices",
+            "hifi_listening_history",
         ],
         "tools/list order follows the tool_box! list in src/mcp/tools/mod.rs. \
          APPEND new tools rather than inserting, so this assertion grows by one \
@@ -623,6 +624,7 @@ async fn hqplayer_tools_filtered_when_adapter_disabled() {
             "hifi_zone_group",
             "hifi_music_details",
             "hifi_devices",
+            "hifi_listening_history",
         ],
         "HQPlayer disabled must yield exactly the non-HQPlayer tools, in order"
     );
@@ -790,6 +792,25 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     ("hifi_now_playing", &[("zone_id", true)]),
+    (
+        "hifi_listening_history",
+        &[
+            ("zone_id", false),
+            ("provider", false),
+            ("start_date", false),
+            ("end_date", false),
+            ("start_time", false),
+            ("end_time", false),
+            ("weekdays", false),
+            ("timezone", false),
+            ("genre", false),
+            ("album", false),
+            ("artist", false),
+            ("recording", false),
+            ("group_by", false),
+            ("limit", false),
+        ],
+    ),
     (
         "hifi_music_details",
         &[("zone_id", true), ("language", true)],
@@ -3559,24 +3580,35 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "shuffle",
         DisplayOnly("current shuffle readout; hifi_control shuffle_* actions are the write path"),
     ),
-    (
-        "title",
-        DisplayOnly(
-            "human-readable label for a hifi_search result. #396 added `ref` as the \
-         addressable handle a client actually acts on; title/subtitle remain \
-         display-only — hifi_play's query path still re-searches and takes the first \
-         match, unchanged by this issue. This entry is now historical: it used to be \
-         the only route from 'found it' to 'playing it' before #396 added `ref`.",
-        ),
-    ),
-    (
-        "artist",
-        DisplayOnly("now-playing readout; hifi_play takes a free-text query, not a field"),
-    ),
-    (
-        "album",
-        DisplayOnly("now-playing readout; hifi_play takes a free-text query, not a field"),
-    ),
+    ("title", Consumed("hifi_listening_history.recording")),
+    ("artist", Consumed("hifi_listening_history.artist")),
+    ("album", Consumed("hifi_listening_history.album")),
+    ("recording_id", Consumed("hifi_listening_history.recording")),
+    ("genres", Consumed("each genre in hifi_listening_history.genre")),
+    ("group_by", Consumed("hifi_listening_history.group_by")),
+    ("explicit_feedback", DisplayOnly("separate owner signals, not attributable to individual plays")),
+    ("signal", Consumed("hifi_apple_music.signal")),
+    ("rating", Consumed("hifi_apple_music.rating")),
+    ("recorded_at", DisplayOnly("time of the explicit owner signal")),
+    ("coverage", DisplayOnly("bounds and gaps for the scoped history")),
+    ("retention_days", DisplayOnly("history retention policy")),
+    ("observed_since", DisplayOnly("start of local observation")),
+    ("oldest_play_at", DisplayOnly("earliest available play")),
+    ("newest_play_at", DisplayOnly("latest available play")),
+    ("limited", DisplayOnly("whether coverage has gaps")),
+    ("roon_backfill", DisplayOnly("availability of imported Roon history")),
+    ("unknown_zone_plays", DisplayOnly("plays without zone attribution")),
+    ("matched_plays", DisplayOnly("match count before result limit")),
+    ("truncated", DisplayOnly("whether the result limit omitted rows")),
+    ("plays", DisplayOnly("newest matching observations")),
+    ("started_at", DisplayOnly("play start in Unix seconds")),
+    ("genre_source", DisplayOnly("provenance for genre labels")),
+    ("observed_seconds", DisplayOnly("known listening time, not track duration")),
+    ("completion_pct", DisplayOnly("observed fraction of playback")),
+    ("groups", DisplayOnly("ranked listening summaries")),
+    ("label", DisplayOnly("group identity depends on grouping dimension")),
+    ("play_count", DisplayOnly("matching plays in this group")),
+    ("last_played_at", DisplayOnly("latest play in this group")),
     (
         "subtitle",
         DisplayOnly("search-result label, same display-only role as `title`; see #396"),
@@ -3748,14 +3780,7 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "scope",
         DisplayOnly("wrapper for what the call acted on: provider, zone_id, zone_name"),
     ),
-    (
-        "provider",
-        DisplayOnly(
-            "which adapter the call was routed to. A client cannot set it — routing is \
-         derived from the zone id prefix — but it is what makes a capability refusal \
-         checkable rather than a shrug. #398 consumes this concept as data.",
-        ),
-    ),
+    ("provider", Consumed("hifi_listening_history.provider")),
     (
         "observed",
         DisplayOnly("wrapper for state read back after a write"),
@@ -3963,6 +3988,15 @@ async fn no_tool_returns_an_unclassified_field() {
         if let Some(envelope) = result.get("structuredContent") {
             collect_keys(envelope, &mut returned);
         }
+    }
+
+    let history = history_with_apple_play().await;
+    for args in [
+        json!({"zone_id":"applemusic:owner"}),
+        json!({"zone_id":"applemusic:owner", "group_by":"recording"}),
+    ] {
+        let result = history.call_tool("hifi_listening_history", args).await;
+        collect_keys(&result["structuredContent"], &mut returned);
     }
 
     // Envelope shapes the reads above cannot reach: every refusal variant's
@@ -7293,6 +7327,279 @@ async fn hifi_zones_is_ordered_and_stable_across_calls() {
     }
 
     aggregator_task.abort();
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn listening_history_reads_committed_roon_plays_without_leaking_profile_or_replaying_hints() {
+    use unified_hifi_control::adapters::roon::history::{RoonHistoryPlay, HISTORY_KEY};
+    use unified_hifi_control::bus::runtime::{
+        build_runtime, ProjectionCommit, ProjectionEntry, ProjectionKind, ProjectionPayload,
+        ProjectionSource, ProjectionUpdate,
+    };
+    use unified_hifi_control::bus::{NowPlaying, PlaybackState, Zone};
+    let _settings = SettingsFixture::with_hidden_zones(&["roon:hidden"]);
+    let state = build_state(None).await;
+    // No broadcast subscriber: the authoritative commit alone must be sufficient.
+    let runtime = build_runtime(state.aggregator.clone(), 1, 1);
+    let actor = tokio::spawn(runtime.projection_actor.run());
+    let ingress = runtime.projection_ingress;
+    let app = TestApp::with_state(state);
+    let name = "hifi_listening_history";
+    let projection =
+        |epoch, sequence, instance: Option<&str>, key: &str, payload| ProjectionUpdate {
+            source: ProjectionSource {
+                adapter: "roon".into(),
+                instance: instance.map(str::to_owned),
+                epoch,
+            },
+            sequence,
+            kind: ProjectionKind::Snapshot,
+            caused_by: None,
+            entries: vec![ProjectionEntry {
+                key: key.into(),
+                payload,
+            }],
+        };
+    for (sequence, id, title) in [
+        (1, "roon:room", "Live"),
+        (2, "roon:room", "Live"),
+        (3, "roon:hidden", "Private"),
+    ] {
+        let zone = Zone {
+            zone_id: id.into(),
+            zone_name: id.into(),
+            source: "roon".into(),
+            state: PlaybackState::Playing,
+            now_playing: Some(NowPlaying {
+                title: title.into(),
+                artist: "Artist".into(),
+                album: "Record".into(),
+                image_key: None,
+                metadata: None,
+                seek_position: Some(sequence as f64),
+                duration: None,
+                repeat_mode: None,
+                shuffle: None,
+            }),
+            volume_control: None,
+            is_controllable: true,
+            is_seekable: false,
+            last_updated: 0,
+            is_play_allowed: true,
+            is_pause_allowed: true,
+            is_next_allowed: true,
+            is_previous_allowed: true,
+        };
+        ingress
+            .submit(projection(
+                1,
+                sequence,
+                None,
+                &format!("zone:{id}"),
+                ProjectionPayload::Zone(Box::new(zone)),
+            ))
+            .await
+            .unwrap();
+    }
+    let now = chrono::Utc::now().timestamp() as u64;
+    let export = |title: &str, age| RoonHistoryPlay {
+        started_at: now - age,
+        title: title.into(),
+        artist: "Artist".into(),
+        album: Some("Record".into()),
+        track_id: Some("private-track-ID".into()),
+        completion_pct: Some(85.0),
+        genres: vec!["Jazz".into()],
+    };
+    let history = |epoch, seq, rows: Option<Vec<_>>| {
+        projection(
+            epoch,
+            seq,
+            Some("history"),
+            HISTORY_KEY,
+            ProjectionPayload::RoonHistory(rows.map(Arc::new)),
+        )
+    };
+    let rows = vec![export("Live", 0), export("Past", 3600)];
+    for seq in 1..=2 {
+        ingress
+            .submit(history(1, seq, Some(rows.clone())))
+            .await
+            .unwrap();
+    }
+    let read = app.call_tool(name, json!({"provider":"roon"})).await;
+    let data = &read["structuredContent"]["data"];
+    assert_eq!(data["matched_plays"], 2, "{read}");
+    assert_eq!(data["coverage"]["unknown_zone_plays"], 1);
+    assert_eq!(data["plays"][0]["source"], "aggregator+roon_history");
+    assert_eq!(data["plays"][0]["completion_pct"], 85.0);
+    assert_eq!(data["plays"][1]["started_at"], now - 3600);
+    assert!(data["plays"][1]["zone_id"].is_null());
+    assert!(data["plays"][1]["observed_seconds"].is_null());
+    assert!(!read.to_string().contains("private-track-ID"));
+    for args in [json!({}), json!({"zone_id":"roon:room"})] {
+        let result = app.call_tool(name, args).await;
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["matched_plays"], 1);
+        assert_eq!(data["plays"][0]["source"], "aggregator");
+        assert!(data["plays"][0]["completion_pct"].is_null());
+        assert_eq!(data["coverage"]["unknown_zone_plays"], 0);
+    }
+    let summary = app
+        .call_tool(
+            name,
+            json!({"provider":"roon","genre":"jazz","group_by":"album"}),
+        )
+        .await;
+    assert_eq!(
+        summary["structuredContent"]["data"]["groups"][0]["play_count"],
+        2
+    );
+    ingress.submit(history(2, 1, None)).await.unwrap();
+    assert!(matches!(
+        ingress.submit(history(1, 3, Some(rows))).await.unwrap(),
+        ProjectionCommit::StaleIgnored { .. }
+    ));
+    let revoked = app.call_tool(name, json!({"provider":"roon"})).await;
+    let data = &revoked["structuredContent"]["data"];
+    assert_eq!(data["coverage"]["roon_backfill"], "unavailable");
+    assert_eq!(data["matched_plays"], 1);
+    assert_eq!(data["plays"][0]["title"], "Live");
+    assert!(data["plays"][0]["recording_id"].is_null());
+    drop(ingress);
+    actor.await.unwrap();
+}
+
+async fn history_with_apple_play() -> TestApp {
+    use unified_hifi_control::bus::{BusEvent, NowPlaying, PlaybackState};
+    use unified_hifi_control::mcp::feedback::{
+        FeedbackConfidence, FeedbackRecord, FeedbackSignal, FeedbackSource,
+    };
+
+    let bus = create_bus();
+    let mut state = build_state_with_bus(bus.clone(), None, None).await;
+    state.apple_feedback = Default::default();
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    let owner = "applemusic:owner";
+    seed_zone(&bus, &state, owner, "Owner").await;
+    seed_zone(&bus, &state, "applemusic:other", "Other").await;
+    state
+        .apple_feedback
+        .record(FeedbackRecord {
+            event_id: "internal-event".into(),
+            zone_id: owner.into(),
+            reference: "unverified-ref".into(),
+            signal: FeedbackSignal::Rating,
+            source: FeedbackSource::User,
+            rating: Some(4),
+            reason: Some("private note".into()),
+            explicit: true,
+            confidence: FeedbackConfidence::Explicit,
+            recorded_at: 123,
+        })
+        .await
+        .unwrap();
+    let mut zone = state.aggregator.get_zone(owner).await.unwrap();
+    zone.state = PlaybackState::Playing;
+    zone.now_playing = Some(NowPlaying {
+        title: "Private track".into(),
+        artist: "Private artist".into(),
+        album: "Private album".into(),
+        image_key: None,
+        seek_position: Some(0.0),
+        duration: Some(180.0),
+        metadata: None,
+        repeat_mode: None,
+        shuffle: None,
+    });
+    bus.publish(BusEvent::ZoneDiscovered { zone });
+    for _ in 0..100 {
+        if state.aggregator.get_now_playing(owner).await.is_some() {
+            task.abort();
+            return TestApp::with_state(state);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    task.abort();
+    panic!("Apple Music playback never reached the aggregator")
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn listening_history_is_a_scoped_read_not_a_cross_owner_feed() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = history_with_apple_play().await;
+    let name = "hifi_listening_history";
+    let listed = app.list_tools().await;
+    let tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    let result = app
+        .call_tool(
+            name,
+            json!({"zone_id":"applemusic:owner", "provider":"applemusic"}),
+        )
+        .await;
+    let env = &result["structuredContent"];
+    assert_eq!(env["tool"], name);
+    assert_eq!(env["outcome"], "ok", "{result}");
+    assert_eq!(env["scope"]["zone_id"], "applemusic:owner");
+    assert_eq!(env["data"]["plays"][0]["title"], "Private track");
+    assert_eq!(env["data"]["matched_plays"], 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&result_text(&result)).unwrap(),
+        env["data"]
+    );
+    assert_eq!(
+        env["data"]["explicit_feedback"],
+        json!([{"signal":"rating","rating":4,"recorded_at":123}])
+    );
+    for args in [
+        json!({"zone_id":"applemusic:owner","group_by":"artist"}),
+        json!({"zone_id":"applemusic:owner","recording":"Private track"}),
+    ] {
+        let result = app.call_tool(name, args).await;
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["matched_plays"], 1);
+        assert!(data.get("explicit_feedback").is_none());
+    }
+    for args in [json!({}), json!({"zone_id":"applemusic:other"})] {
+        let result = app.call_tool(name, args).await;
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["plays"], json!([]), "{result}");
+        assert_eq!(data["matched_plays"], 0);
+        assert!(data["coverage"]["newest_play_at"].is_null());
+        assert!(data.get("explicit_feedback").is_none());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn listening_history_invalid_filters_never_expand_the_scope() {
+    let app = TestApp::new().await;
+    for (args, parameter) in [
+        (json!({"provider":"applemusic"}), "zone_id"),
+        (json!({"zone_id":"applemusic:owner:child"}), "zone_id"),
+        (json!({"zone_id":"roon:absent"}), "zone_id"),
+        (json!({"provider":"made-up"}), "provider"),
+        (json!({"zone_id":"roon:x","provider":"lms"}), "provider"),
+        (json!({"timezone":"Not/AZone"}), "timezone"),
+        (json!({"limit":101}), "limit"),
+    ] {
+        let result = app.call_tool("hifi_listening_history", args).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let env = &result["structuredContent"];
+        assert_eq!(env["outcome"], "invalid");
+        assert_eq!(env["refusal"]["parameter"], parameter);
+        assert!(env.get("data").is_none());
+    }
 }
 
 #[tokio::test]

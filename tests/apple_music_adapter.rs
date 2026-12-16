@@ -249,9 +249,7 @@ async fn companion_snapshot_flows_through_aggregator_and_flushes_on_stop() {
         zone.now_playing.as_ref().map(|track| track.title.as_str()),
         Some("Song")
     );
-    let observed = aggregator
-        .observed_playback_history("applemusic:application", 10)
-        .await;
+    let observed = aggregator.observed_playback_history("applemusic:application", 10);
     assert!(!observed.is_empty());
     assert_eq!(observed[0].title.as_deref(), Some("Song"));
     assert_eq!(observed[0].reference, None);
@@ -279,7 +277,6 @@ async fn companion_snapshot_flows_through_aggregator_and_flushes_on_stop() {
     .expect("stopping the adapter must flush its aggregator zones");
     assert!(aggregator
         .observed_playback_history("applemusic:application", 10)
-        .await
         .is_empty());
 
     bus.publish(BusEvent::ShuttingDown { reason: None });

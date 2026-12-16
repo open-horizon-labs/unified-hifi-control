@@ -77,14 +77,14 @@ const SPOTIFY_SEARCH_LIMIT: usize = 10;
 /// Search for music
 #[mcp_tool(
     name = "hifi_search",
-    description = "Search a zone’s library or catalog. Returns short-lived refs for exact playback with hifi_play_ref. Omit zone_id to search Roon.",
+    description = "Search library/catalog for short-lived exact playback refs (hifi_play_ref).",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiSearchTool {
     /// Track, album, artist, or search text.
     pub query: String,
-    /// Target zone; omit for Roon. Required to route to other providers.
+    /// Zone ID; omit for Roon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone_id: Option<String>,
     /// Roon only: library (default), tidal, qobuz.
@@ -95,13 +95,13 @@ pub struct HifiSearchTool {
 /// Search and play music in one command
 #[mcp_tool(
     name = "hifi_play",
-    description = "Search and play or queue the first match. For an exact selection, use hifi_search then hifi_play_ref."
+    description = "Play or queue first match. For exact playback use hifi_search then hifi_play_ref."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiPlayTool {
-    /// Music to search for. Plays the first match.
+    /// Music search text.
     pub query: String,
-    /// Playback zone ID.
+    /// Zone ID.
     pub zone_id: String,
     /// Roon only: library (default), tidal, qobuz.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,10 +119,10 @@ pub struct HifiPlayTool {
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiPlayRefTool {
-    /// Opaque ref returned by search or collections.
+    /// Opaque search/collection ref.
     #[serde(rename = "ref")]
     pub r#ref: String,
-    /// Target zone; same provider as ref, same owner for Apple Music.
+    /// Zone with matching provider and Apple owner.
     pub zone_id: String,
     /// play (default), queue, radio (Roon Radio), next (LMS only).
     #[serde(skip_serializing_if = "Option::is_none")]
