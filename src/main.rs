@@ -300,6 +300,18 @@ mod server {
             Some(roon_runtime_bridge),
         ));
 
+        // An invalid or unavailable optional native connection must not prevent
+        // the regular extension from starting.
+        match adapters::roon::supplemental::NativeConfig::from_owner() {
+            Ok(Some(config)) => {
+                if let Some(worker) = roon.supplemental_worker(config) {
+                    coord.register_companion("roon", worker).await;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Native Roon adapter disabled"),
+        }
+
         // HQPlayer instance manager (multi-instance support, no settings toggle)
         let hqp_instances = Arc::new(adapters::hqplayer::HqpInstanceManager::new_with_runtime(
             bus.clone(),

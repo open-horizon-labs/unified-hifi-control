@@ -9,6 +9,7 @@ use crate::adapters::hqplayer::outputs::HqpOutputProjection;
 use crate::adapters::hqplayer::{
     HqpAdvancedOptionsSnapshot, HqpNativeObservation, HqpNativeObservationSink, HqpProfile,
 };
+use crate::adapters::roon::supplemental::{RoonSupplementalObservation, PROJECTION_KEY};
 use crate::bus::runtime::CommandId;
 #[cfg(test)]
 use crate::bus::runtime::ProjectionSource;
@@ -769,6 +770,15 @@ impl ZoneAggregator {
         self.adapter_errors.read().await.get(adapter).cloned()
     }
 
+    /// Read the private Roon supplemental projection; never part of zone/transport state.
+    pub async fn roon_supplemental(&self) -> Option<RoonSupplementalObservation> {
+        let state = self.state.read().await;
+        match state.projection_entries.get(PROJECTION_KEY) {
+            Some((_, ProjectionPayload::RoonSupplemental(observation))) => observation.clone(),
+            _ => None,
+        }
+    }
+
     /// Return the aggregator-owned state for one configured HQPlayer instance.
     pub async fn get_hqplayer_snapshot(&self, instance_name: &str) -> Option<HqpSnapshot> {
         self.state
@@ -1077,7 +1087,22 @@ impl ZoneAggregator {
                         .zones
                         .retain(|zone_id, _| !zone_id.starts_with("hqplayer:"));
                 }
-                ProjectionPayload::Marker(_) => {}
+                ProjectionPayload::RoonNativeReply(reply) => {
+                    // A reply never replaces the session snapshot. A stale session, a
+                    // different projection source or a replay cannot deliver private data.
+                    if key == PROJECTION_KEY
+                        && update.source.adapter == "roon"
+                        && update.source.instance.as_deref() == Some("supplemental")
+                        && matches!(aggregate.projection_entries.get(PROJECTION_KEY),
+                            Some((_, ProjectionPayload::RoonSupplemental(Some(
+                                RoonSupplementalObservation::Ready { epoch, .. }
+                            )))) if *epoch == update.source.epoch)
+                    {
+                        reply.commit(update.source.epoch, revision);
+                    }
+                    continue;
+                }
+                ProjectionPayload::Marker(_) | ProjectionPayload::RoonSupplemental(_) => {}
             }
             aggregate
                 .projection_entries
