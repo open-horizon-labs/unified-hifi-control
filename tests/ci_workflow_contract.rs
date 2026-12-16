@@ -93,7 +93,7 @@ fn trusted_expensive_linux_jobs_ask_for_a_capability_with_a_hosted_fork_fallback
             "{name} must ask for an approved capability/builder for trusted work and ubuntu-latest for fork PRs"
         );
         let header = body.split("steps:").next().unwrap();
-        if name.starts_with("build-") {
+        if name.starts_with("build-") || name == "test" {
             assert!(header.contains("builder:"));
             assert!(
                 !header.contains("linux-general"),

@@ -482,8 +482,12 @@ jobs:
 
   test:
     name: Test
+    # The general 8 GiB container OOM-killed cargo during workspace compilation.
+    # Use the same 24 GiB reservation as native builds; keep test tooling isolated.
     runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
-      == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+      == github.repository) && fromJSON('["self-hosted","linux","x64","builder:149e632fddb26ba06228"]') || 'ubuntu-latest' }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
     - uses: actions/checkout@v7
     - name: Isolate mutable tool state
@@ -562,30 +566,37 @@ jobs:
         echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/uhc/${RUNNER_NAME}/rustup" >> "$GITHUB_ENV"
 
         '
+    # Tailwind scans all Rust sources. Hash its output, not every backend change.
+    - name: Build Tailwind CSS
+      run: make css
+    - name: Restore final browser assets
+      id: cache-wasm
+      uses: actions/cache/restore@v6
+      with:
+        path: target/dx/unified-hifi-control/release/web/public
+        key: wasm-v5-${{ hashFiles('rust-toolchain.toml', '.github/actions/setup-rust/action.yml', 'build/prepared-builders/source.yml',
+          '.cargo/config.toml', 'scripts/check-wasm-release.py', '**/Cargo.lock', '**/Cargo.toml', 'Dioxus.toml', 'build.rs',
+          'src/main.rs', 'src/lib.rs', 'src/brand.rs', 'src/firmware/catalog.rs', 'src/firmware/settings.rs',
+          'src/app/**', 'src/components/**', 'src/adaptive/**', 'assets/**', 'public/**') }}
+    - name: Verify cache and determine if build needed
+      id: check-cache
+      env:
+        CACHE_HIT: ${{ steps.cache-wasm.outputs.cache-hit }}
+      run: |
+        public=target/dx/unified-hifi-control/release/web/public
+        if [[ "$CACHE_HIT" == true && -s "$public/index.html" ]] &&
+           python3 scripts/check-wasm-release.py "$public"; then
+          echo "needs_build=false" >> "$GITHUB_OUTPUT"
+        else
+          rm -rf target/dx/
+          echo "needs_build=true" >> "$GITHUB_OUTPUT"
+        fi
     - name: Setup Rust
+      if: steps.check-cache.outputs.needs_build == 'true'
       uses: ./.github/actions/setup-rust
       with:
         targets: wasm32-unknown-unknown
         components: llvm-tools-preview
-    - name: Cache WASM build output
-      id: cache-wasm
-      uses: actions/cache@v6
-      with:
-        path: |
-          target/dx/
-          target/wasm32-unknown-unknown/
-        key: wasm-v4-tw4.3.3-${{ hashFiles('rust-toolchain.toml', '.github/actions/setup-rust/action.yml', 'build/prepared-builders/source.yml',
-          'scripts/check-wasm-release.py', '**/Cargo.lock', '**/Cargo.toml', 'Dioxus.toml', 'src/lib.rs', 'src/app/**/*.rs', 'src/components/**/*.rs', 'src/adaptive/**/*.rs',
-          'assets/**', 'src/input.css', 'public/**') }}
-        restore-keys: |
-          wasm-v4-
-    - name: Verify cache and determine if build needed
-      id: check-cache
-      run: "if [ \"${{ steps.cache-wasm.outputs.cache-hit }}\" == \"true\" ] && \\\n   [ -d \"target/dx/unified-hifi-control/release/web/public\"\
-        \ ] && \\\n   [ -f \"target/dx/unified-hifi-control/release/web/public/index.html\" ]; then\n  echo \"WASM cache valid\
-        \ (exact key match)\"\n  echo \"needs_build=false\" >> $GITHUB_OUTPUT\nelse\n  echo \"WASM cache miss or partial restore\
-        \ \u2014 will rebuild\"\n  echo \"needs_build=true\" >> $GITHUB_OUTPUT\n  # Clear stale dx output but keep Rust deps\
-        \ (wasm32-unknown-unknown)\n  rm -rf target/dx/\nfi\n"
     - name: Restore Cargo state from NAS
       if: runner.environment == 'self-hosted' && steps.check-cache.outputs.needs_build == 'true'
       continue-on-error: true
@@ -597,16 +608,6 @@ jobs:
         shared-key: wasm-build
         cache-all-crates: true
         cache-on-failure: true
-    - name: Cache generated CSS
-      if: steps.check-cache.outputs.needs_build == 'true'
-      id: cache-css
-      uses: actions/cache@v6
-      with:
-        path: public/tailwind.css
-        key: css-v4.3.3-${{ hashFiles('src/input.css', 'src/app/pages/*.rs', 'src/app/components/*.rs') }}
-    - name: Build Tailwind CSS
-      if: steps.check-cache.outputs.needs_build == 'true'
-      run: make css
     - name: Build WASM assets (ADR 002)
       if: steps.check-cache.outputs.needs_build == 'true'
       run: |
@@ -615,7 +616,17 @@ jobs:
         echo "Generated assets:"
         find target/dx -name "*.wasm" -o -name "*.js" | head -10
     - name: Audit final browser assets
-      run: python3 scripts/check-wasm-release.py target/dx/unified-hifi-control/release/web/public
+      if: steps.check-cache.outputs.needs_build == 'true'
+      run: |
+        test -s target/dx/unified-hifi-control/release/web/public/index.html
+        python3 scripts/check-wasm-release.py target/dx/unified-hifi-control/release/web/public
+    # Save before Rust cache post-job cleanup removes Dioxus output.
+    - name: Save final browser assets
+      if: steps.cache-wasm.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: target/dx/unified-hifi-control/release/web/public
+        key: ${{ steps.cache-wasm.outputs.cache-primary-key }}
     - name: Report cache status
       run: |
         if [ "${{ steps.check-cache.outputs.needs_build }}" == "false" ]; then
