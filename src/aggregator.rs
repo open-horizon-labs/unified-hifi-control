@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{oneshot, watch, RwLock};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::adapters::hqplayer::outputs::HqpOutputProjection;
@@ -57,6 +58,7 @@ pub struct ZoneAggregator {
     provider_accounts: Arc<RwLock<HashMap<String, ProviderAccount>>>,
     adapter_errors: Arc<RwLock<HashMap<String, String>>>,
     observed_playback: PlaybackObservationHistory,
+    roon_native_write_grant: watch::Sender<Option<CancellationToken>>,
     bus: SharedBus,
 }
 
@@ -166,13 +168,7 @@ struct ProjectionCursor {
 
 impl ZoneAggregator {
     pub fn new(bus: SharedBus) -> Self {
-        Self {
-            state: Arc::new(RwLock::new(AggregateState::default())),
-            provider_accounts: Arc::new(RwLock::new(HashMap::new())),
-            adapter_errors: Arc::new(RwLock::new(HashMap::new())),
-            observed_playback: PlaybackObservationHistory::from_config(),
-            bus,
-        }
+        Self::new_with_observation_history(bus, PlaybackObservationHistory::from_config())
     }
 
     pub fn new_with_observation_history(
@@ -184,6 +180,7 @@ impl ZoneAggregator {
             provider_accounts: Arc::new(RwLock::new(HashMap::new())),
             adapter_errors: Arc::new(RwLock::new(HashMap::new())),
             observed_playback,
+            roon_native_write_grant: watch::Sender::new(None),
             bus,
         }
     }
@@ -770,13 +767,40 @@ impl ZoneAggregator {
         self.adapter_errors.read().await.get(adapter).cloned()
     }
 
+    /// An opt-in grants only this period of authorization. A later opt-in
+    /// never revives work admitted before a disable.
+    pub fn set_roon_native_writes(&self, enabled: bool) {
+        self.roon_native_write_grant.send_if_modified(|grant| {
+            if enabled == grant.is_some() {
+                return false;
+            }
+            if enabled {
+                *grant = Some(CancellationToken::new());
+            } else if let Some(previous) = grant.take() {
+                previous.cancel();
+            }
+            true
+        });
+    }
+
+    pub(crate) fn roon_native_write_grant(&self) -> Option<CancellationToken> {
+        self.roon_native_write_grant.borrow().clone()
+    }
+
     /// Read the private Roon supplemental projection; never part of zone/transport state.
+    /// The session supplies readiness, not write policy. Discovery overlays live authorization.
     pub async fn roon_supplemental(&self) -> Option<RoonSupplementalObservation> {
         let state = self.state.read().await;
-        match state.projection_entries.get(PROJECTION_KEY) {
-            Some((_, ProjectionPayload::RoonSupplemental(observation))) => observation.clone(),
-            _ => None,
+        let Some((_, ProjectionPayload::RoonSupplemental(observation))) =
+            state.projection_entries.get(PROJECTION_KEY)
+        else {
+            return None;
+        };
+        let mut observation = observation.clone();
+        if let Some(RoonSupplementalObservation::Ready { writes_enabled, .. }) = &mut observation {
+            *writes_enabled = self.roon_native_write_grant.borrow().is_some();
         }
+        observation
     }
 
     /// Return the aggregator-owned state for one configured HQPlayer instance.

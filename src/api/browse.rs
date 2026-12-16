@@ -64,13 +64,52 @@ pub async fn collections_handler(
     envelope_response(handle_collections(&state, args).await)
 }
 
-/// Shares the discovery, scope, reference and mutation checks of `hifi_music`.
-pub async fn music_handler(
-    State(state): State<AppState>,
-    Json(args): Json<crate::music_actions::HifiMusicTool>,
-) -> (StatusCode, Json<Value>) {
-    envelope_response(crate::music_actions::handle_music(&state, args).await)
+// Keep HTTP extraction typed and delegate to the same handlers as MCP.
+macro_rules! mirror {
+    ($handler:ident, $args:ident, $dispatch:path) => {
+        pub async fn $handler(
+            State(state): State<AppState>,
+            Json(args): Json<crate::mcp::tools::$args>,
+        ) -> (StatusCode, Json<Value>) {
+            envelope_response($dispatch(&state, args).await)
+        }
+    };
 }
+mirror!(
+    album_handler,
+    HifiAlbumTool,
+    crate::music_actions::domains::handle_album
+);
+mirror!(
+    artist_handler,
+    HifiArtistTool,
+    crate::music_actions::domains::handle_artist
+);
+mirror!(
+    library_handler,
+    HifiLibraryTool,
+    crate::music_actions::domains::handle_library
+);
+mirror!(
+    favorites_handler,
+    HifiFavoritesTool,
+    crate::music_actions::domains::handle_favorites
+);
+mirror!(
+    listen_later_handler,
+    HifiListenLaterTool,
+    crate::music_actions::domains::handle_listen_later
+);
+mirror!(
+    playlist_handler,
+    HifiPlaylistTool,
+    crate::music_actions::playlist::handle_playlist
+);
+mirror!(
+    profiles_handler,
+    HifiProfilesTool,
+    crate::music_actions::domains::handle_profiles
+);
 
 /// `POST /api/queue` -- read, jump, reorder, remove, clear, or transfer a
 /// zone's queue. Same verb vocabulary as the `hifi_queue` MCP tool.

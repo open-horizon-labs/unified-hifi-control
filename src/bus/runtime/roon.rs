@@ -25,12 +25,28 @@ pub(super) struct Route {
 pub(crate) struct NativeRoonWork {
     pub(crate) request: Request,
     pub(crate) deadlines: CommandDeadlines,
+    write_grant: Option<CancellationToken>,
     reply: oneshot::Sender<Result<Response>>,
 }
 
 impl NativeRoonWork {
     pub(crate) fn cancelled(&self) -> bool {
         self.reply.is_closed()
+    }
+
+    pub(crate) fn write_authorized(&self) -> bool {
+        !self.request.is_write()
+            || self
+                .write_grant
+                .as_ref()
+                .is_some_and(|grant| !grant.is_cancelled())
+    }
+
+    pub(crate) async fn write_revoked(&self) {
+        match &self.write_grant {
+            Some(grant) => grant.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     pub(crate) fn project(
@@ -114,16 +130,22 @@ impl CommandGateway {
             Instant::now() < deadlines.dispatch_by && deadlines.dispatch_by <= deadlines.confirm_by,
             "invalid or expired Roon request deadline"
         );
-        let Some(RoonSupplementalObservation::Ready {
-            epoch,
-            writes_enabled,
-            ..
-        }) = aggregate.roon_supplemental().await
+        let is_write = request.is_write();
+        let write_grant = if is_write {
+            aggregate.roon_native_write_grant()
+        } else {
+            None
+        };
+        let Some(RoonSupplementalObservation::Ready { epoch, .. }) =
+            aggregate.roon_supplemental().await
         else {
             anyhow::bail!("native Roon session is not ready")
         };
         ensure!(
-            writes_enabled || !request.is_write(),
+            !is_write
+                || write_grant
+                    .as_ref()
+                    .is_some_and(|grant| !grant.is_cancelled()),
             "native Roon writes are disabled by the owner"
         );
         let sender = lock(&self.roon_native)
@@ -135,10 +157,17 @@ impl CommandGateway {
             .await
             .context("Roon admission timed out")?
             .context("native Roon session stopped")?;
+        ensure!(
+            !write_grant
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled),
+            "native Roon write authorization was revoked"
+        );
         let (reply, rx) = oneshot::channel();
         let () = permit.send(NativeRoonWork {
             request,
             deadlines,
+            write_grant,
             reply,
         });
         timeout_at(deadlines.confirm_by, rx)

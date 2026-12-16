@@ -1,4 +1,76 @@
 {
+  "hifi_album": {
+    "annotations": {
+      "readOnlyHint": true
+    },
+    "description": "Album editions and credits. Use a catalog ref; find takes profile_id, title, service and optional artist.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "details, versions, credits, tracks, track_times, review, description, find.",
+          "type": "string"
+        },
+        "artist": {
+          "description": "Album artist.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "include_hidden": {
+          "description": "Include hidden tracks.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "language": {
+          "description": "Description locale, e.g. en-US.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Listener ID for find.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "description": "Album item_ref.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "tidal or qobuz.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Album title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Playback zone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action"
+      ],
+      "type": "object"
+    }
+  },
   "hifi_apple_music": {
     "description": "Paired Apple Music companion. Feedback must be explicit; never infer dislike from skips.",
     "inputSchema": {
@@ -136,11 +208,46 @@
       "type": "object"
     }
   },
+  "hifi_artist": {
+    "annotations": {
+      "readOnlyHint": true
+    },
+    "description": "Artist metadata, similar artists and album appearances.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "details or appearances.",
+          "type": "string"
+        },
+        "profile_id": {
+          "description": "Required for appearances.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "description": "Artist item_ref.",
+          "type": "string"
+        },
+        "zone_id": {
+          "description": "Playback zone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action",
+        "ref"
+      ],
+      "type": "object"
+    }
+  },
   "hifi_capabilities": {
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Base support by provider; check has_volume_control per device. Use hifi_music action=capabilities for live extensions.",
+    "description": "Provider baseline plus per-zone music_actions (live extensions take precedence) and has_volume_control.",
     "inputSchema": {
       "properties": {
         "zone_id": {
@@ -155,15 +262,22 @@
     }
   },
   "hifi_collections": {
-    "description": "Roon/LMS/Music Assistant libraries, playlists, favorites and radio. Play via hifi_play_ref.",
+    "description": "Browse libraries, playlists, favorites and radio. Use streaming_services to discover Roon's connected streaming catalogs. Play via hifi_play_ref.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "browse, playlists, favorites.",
+          "description": "browse, playlists, favorites; Roon only: streaming_services, streaming_browse, streaming_album, streaming_playlist, streaming_artist_albums, streaming_search_artist_albums.",
           "type": "string"
         },
+        "item_ref": {
+          "description": "Opaque streaming result ref. Required for streaming_album, streaming_playlist, streaming_artist_albums (from browse), streaming_search_artist_albums (from search), and TIDAL mood and genre drill-downs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "limit": {
-          "description": "Page size 1-50; default 20.",
+          "description": "Page size; default 20. Library browse accepts 1–50. Also used by streaming_browse, streaming_playlist and streaming_search_artist_albums.",
           "type": [
             "integer",
             "null"
@@ -184,7 +298,7 @@
           ]
         },
         "offset": {
-          "description": "Zero-based; default 0.",
+          "description": "Zero-based; default 0. Also used by streaming_browse, streaming_playlist and streaming_search_artist_albums.",
           "type": [
             "integer",
             "null"
@@ -192,6 +306,27 @@
         },
         "path": {
           "description": "Short-lived continuation instead of location.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Roon profile ID, required for streaming_playlist and streaming_search_artist_albums.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "section": {
+          "description": "streaming_browse section, default home. Both services offer new_albums, top_albums, playlists, new_playlists, favorites, favorite_artists, favorite_albums, and favorite_tracks.\nTIDAL also offers whats_new, albums, recommended_albums, high_resolution_albums, recommended_playlists, exclusive_playlists, tracks, new_tracks, recommended_tracks, top_tracks, rising, rising_albums, rising_tracks, moods, and genres. Use item_ref with mood_playlists, genre, genre_playlists, genre_albums, and genre_tracks.\nQobuz also offers new_releases, still_trending_albums, press_awards_albums, focus_playlists, listening_with_playlists, label_stories_playlists, mood_playlists, event_playlists, editorial, ideal_discography_albums, awarded_albums, and my_playlists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "Streaming service: tidal or qobuz. Required for streaming_browse and streaming_artist_albums.",
           "type": [
             "string",
             "null"
@@ -210,15 +345,38 @@
     }
   },
   "hifi_control": {
-    "description": "Transport and volume. Linked zones adjust device volume.",
+    "description": "Read native zone state and playback settings (status), or control transport and volume. Linked zones adjust device volume.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "play, pause, playpause, next, previous, repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. HQPlayer also: stop, mute. Seek: Roon/HQPlayer only.",
+          "description": "play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon: status, stop, set_repeat, set_shuffle, set_auto_radio. HQPlayer also: stop, mute. Seek: Roon/HQPlayer only.",
           "type": "string"
         },
+        "enabled": {
+          "description": "Required for set_shuffle and set_auto_radio: true to turn on, false to turn off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "description": "Required for set_repeat: off, all (repeat queue), or one (repeat current track).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seconds": {
+          "description": "Seek: absolute whole seconds from the track start. Supply either seconds or value.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "value": {
-          "description": "Seek: required finite, non-negative seconds. Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.",
+          "description": "Seek: finite, non-negative seconds (legacy form; omit when using seconds). Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.",
           "type": [
             "number",
             "null"
@@ -320,6 +478,52 @@
       },
       "required": [
         "action"
+      ],
+      "type": "object"
+    }
+  },
+  "hifi_favorites": {
+    "description": "List favorite albums or inspect and change album/track favorites.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "albums, status, add, remove.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Page size.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "First row, zero based.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Listener ID.",
+          "type": "string"
+        },
+        "ref": {
+          "description": "Album or track item_ref except for albums.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Playback zone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action",
+        "profile_id"
       ],
       "type": "object"
     }
@@ -572,6 +776,142 @@
       "type": "object"
     }
   },
+  "hifi_library": {
+    "description": "Browse a library or add an album. Supply profile_id except for genres.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "albums, tracks, tags, genres, status, add.",
+          "type": "string"
+        },
+        "album": {
+          "description": "Track album.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "album_artist": {
+          "description": "Track album artist.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Page size.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "First row, zero based.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Listener ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "description": "Album item_ref for status/add.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terms": {
+          "description": "Album search text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Track title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Playback zone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action"
+      ],
+      "type": "object"
+    }
+  },
+  "hifi_listen_later": {
+    "description": "Manage albums saved for later listening.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "list, status, add, played, remove.",
+          "type": "string"
+        },
+        "filter": {
+          "description": "all, pending or played.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "description": "Display language.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Page size.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "First row, zero based.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Listener ID.",
+          "type": "string"
+        },
+        "ref": {
+          "description": "Album item_ref except for list.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Playback zone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action",
+        "profile_id"
+      ],
+      "type": "object"
+    }
+  },
   "hifi_listening_history": {
     "annotations": {
       "destructiveHint": false,
@@ -686,38 +1026,6 @@
       "type": "object"
     }
   },
-  "hifi_music": {
-    "annotations": {
-      "destructiveHint": true,
-      "openWorldHint": true,
-      "readOnlyHint": false
-    },
-    "description": "Extended music controls. Discover actions and arguments per zone.",
-    "inputSchema": {
-      "properties": {
-        "action": {
-          "description": "capabilities first.",
-          "type": "string"
-        },
-        "args_json": {
-          "description": "JSON object as text.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "zone_id": {
-          "description": "From hifi_zones.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "zone_id",
-        "action"
-      ],
-      "type": "object"
-    }
-  },
   "hifi_music_details": {
     "annotations": {
       "destructiveHint": false,
@@ -747,9 +1055,16 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Read a zone’s current track, playback state, and volume.",
+    "description": "Read a zone’s current track, playback state, and volume. On native-ready Roon zones, use extended=true for detailed track metadata.",
     "inputSchema": {
       "properties": {
+        "extended": {
+          "description": "True to request native track metadata (e.g. credits and genres) instead of the basic state. Default: false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "zone_id": {
           "description": "Zone ID from hifi_zones.",
           "type": "string"
@@ -799,22 +1114,43 @@
     "annotations": {
       "readOnlyHint": false
     },
-    "description": "Play an exact search/collection ref. If expired, search or browse again. Never invent or edit refs.",
+    "description": "Play an exact search/collection ref. For Roon catalog and streaming refs, also provide kind and profile_id. If expired, search or browse again. Never invent or edit refs.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "play (default), queue, radio (Roon Radio), next (LMS only).",
+          "description": "play (default), next, queue, radio, or shuffle; availability depends on the provider and media kind.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "album_ref": {
+          "description": "Opaque parent album ref, required for album_version. Use ref for the selected version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Roon catalog or streaming media type: album, album_version, track, playlist, or artist. Tracks support play/next/queue; artists support shuffle/radio.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Roon profile ID, required with kind.",
           "type": [
             "string",
             "null"
           ]
         },
         "ref": {
-          "description": "Opaque search/collection ref.",
+          "description": "Opaque search/collection ref; use the returned item_ref for Roon catalog and streaming results.",
           "type": "string"
         },
         "zone_id": {
-          "description": "Zone with matching provider and Apple owner.",
+          "description": "Zone with matching provider and Apple owner; use the original zone for Roon catalog and streaming refs.",
           "type": "string"
         }
       },
@@ -825,25 +1161,1064 @@
       "type": "object"
     }
   },
-  "hifi_queue": {
-    "description": "Read queues (Roon: first 50); edit/transfer Music Assistant. For extended queue edits see hifi_music.",
+  "hifi_playlist": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Read and edit native playlists. Use opaque refs from the same zone; refresh the playlist and affected rows before editing. Use previews to inspect smart playlist changes without writing.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "read, jump, reorder, remove, clear, transfer.",
+          "description": "list, get, items, artists, genres, folders, create, rename, delete, append_tracks, append_albums, move_items, remove_items, create_smart, import_smart, update_smart, preview_smart, preview_smart_update. import_smart reuses an exact match and rejects a namesake with different settings.",
           "type": "string"
         },
+        "album_refs": {
+          "description": "Ordered opaque album refs for append_albums.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "change": {
+          "description": "Smart playlist edit for update_smart or preview_smart_update.",
+          "properties": {
+            "focus": {
+              "description": "Replacement criteria for replace.",
+              "properties": {
+                "bits": {
+                  "description": "Audio bit depths.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "integer"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "integer"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "decades": {
+                  "description": "Inclusive range of release decades.",
+                  "properties": {
+                    "first": {
+                      "description": "First decade start, e.g. 1970.",
+                      "type": "integer"
+                    },
+                    "last": {
+                      "description": "Last decade start, e.g. 1980 includes years through 1989.",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "first",
+                    "last"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "formats": {
+                  "description": "Flac, Aac, Alac, Mpeg, Wave, Ogg, Aiff, Wma, Tidal, Dsf, Dsdiff, Qobuz, or Kkbox. Required formats cannot be combined with streaming-only sources.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "genres": {
+                  "description": "Require or exclude opaque genre refs from genres.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "genres_mode": {
+                  "description": "Match All or Any required genres; defaults to Any.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "imported": {
+                  "description": "Import day windows.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Exclude events within this many days (positive integer).",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Include events within this many days (positive integer).",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "labels": {
+                  "description": "Require or exclude label names.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "labels_mode": {
+                  "description": "Match All or Any required labels; defaults to Any.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "order": {
+                  "description": "Sort order; defaults to Album, Ascending.",
+                  "properties": {
+                    "direction": {
+                      "description": "Default, Ascending, or Descending.",
+                      "type": "string"
+                    },
+                    "seed": {
+                      "description": "Optional random seed; only valid with Random.",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "sort": {
+                      "description": "Artist, Added, Year, Album, or Random.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sort",
+                    "direction"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "played": {
+                  "description": "Last-played day windows.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Exclude events within this many days (positive integer).",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Include events within this many days (positive integer).",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "sample_rates": {
+                  "description": "Sample rates in Hz.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "integer"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "integer"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "sources": {
+                  "description": "Local, Tidal, or Qobuz.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "types": {
+                  "description": "Album, Single, Live, Compilation, Other, Ep, or Soundtrack.",
+                  "properties": {
+                    "exclude": {
+                      "description": "Values to exclude.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "require": {
+                      "description": "Values to include.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "folder": {
+              "description": "Destination for move.",
+              "properties": {
+                "folder_ref": {
+                  "description": "Opaque folder ref from folders for existing.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "description": "root (no ref), existing (folder_ref), or same_as (playlist_ref).",
+                  "type": "string"
+                },
+                "playlist_ref": {
+                  "description": "Opaque ref of a playlist already in the destination folder for same_as.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "genres": {
+              "description": "New filter of opaque genre refs for genres.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "kind": {
+              "description": "replace (name and focus), order (order), genres (genres and mode), rename (name), or move (folder).",
+              "type": "string"
+            },
+            "mode": {
+              "description": "Match All or Any required genres for genres.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "New name for replace or rename.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "order": {
+              "description": "New sort order for order.",
+              "properties": {
+                "direction": {
+                  "description": "Default, Ascending, or Descending.",
+                  "type": "string"
+                },
+                "seed": {
+                  "description": "Optional random seed; only valid with Random.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "sort": {
+                  "description": "Artist, Added, Year, Album, or Random.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sort",
+                "direction"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "count": {
+          "description": "Observed total number of playlist items before move_items or remove_items.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "focus": {
+          "description": "Smart playlist criteria for create_smart, import_smart, or preview_smart. An empty object uses defaults.",
+          "properties": {
+            "bits": {
+              "description": "Audio bit depths.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "decades": {
+              "description": "Inclusive range of release decades.",
+              "properties": {
+                "first": {
+                  "description": "First decade start, e.g. 1970.",
+                  "type": "integer"
+                },
+                "last": {
+                  "description": "Last decade start, e.g. 1980 includes years through 1989.",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "first",
+                "last"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "formats": {
+              "description": "Flac, Aac, Alac, Mpeg, Wave, Ogg, Aiff, Wma, Tidal, Dsf, Dsdiff, Qobuz, or Kkbox. Required formats cannot be combined with streaming-only sources.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "genres": {
+              "description": "Require or exclude opaque genre refs from genres.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "genres_mode": {
+              "description": "Match All or Any required genres; defaults to Any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "imported": {
+              "description": "Import day windows.",
+              "properties": {
+                "exclude": {
+                  "description": "Exclude events within this many days (positive integer).",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Include events within this many days (positive integer).",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "labels": {
+              "description": "Require or exclude label names.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "labels_mode": {
+              "description": "Match All or Any required labels; defaults to Any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "order": {
+              "description": "Sort order; defaults to Album, Ascending.",
+              "properties": {
+                "direction": {
+                  "description": "Default, Ascending, or Descending.",
+                  "type": "string"
+                },
+                "seed": {
+                  "description": "Optional random seed; only valid with Random.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "sort": {
+                  "description": "Artist, Added, Year, Album, or Random.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sort",
+                "direction"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "played": {
+              "description": "Last-played day windows.",
+              "properties": {
+                "exclude": {
+                  "description": "Exclude events within this many days (positive integer).",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Include events within this many days (positive integer).",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "sample_rates": {
+              "description": "Sample rates in Hz.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "sources": {
+              "description": "Local, Tidal, or Qobuz.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "types": {
+              "description": "Album, Single, Live, Compilation, Other, Ep, or Soundtrack.",
+              "properties": {
+                "exclude": {
+                  "description": "Values to exclude.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "require": {
+                  "description": "Values to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "items": {
+          "description": "Playlist rows for move_items or remove_items, in ascending offset order.",
+          "items": {
+            "properties": {
+              "item_ref": {
+                "description": "Opaque item_ref from that row, not a track ref.",
+                "type": "string"
+              },
+              "offset": {
+                "description": "Zero-based position from the playlist item row.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "item_ref"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Playlist kind: Plain, Smart, or External. Optional for list; required for delete (Plain or Smart only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Page size (1–100) for list, items, or genres; defaults to 100.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tracks": {
+          "description": "Maximum tracks to sample for artists; defaults to 100.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Playlist name for create, rename (plain playlists only), create_smart, import_smart, or preview_smart.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Zero-based page offset for list, items, or genres; defaults to 0.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "placement": {
+          "description": "Place moved rows before or after the relative row.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "playlist_ref": {
+          "description": "Opaque playlist_ref from a recent playlist result; required for actions targeting an existing playlist.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Profile ID for list, genres, folders, create, create_smart, import_smart, or preview_smart.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relative": {
+          "description": "Anchor row for move_items; it must not be one of the moved rows.",
+          "properties": {
+            "item_ref": {
+              "description": "Opaque item_ref from that row, not a track ref.",
+              "type": "string"
+            },
+            "offset": {
+              "description": "Zero-based position from the playlist item row.",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "offset",
+            "item_ref"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "titles": {
+          "description": "Optional titles to align for artists; omit to sample playlist tracks.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "track_refs": {
+          "description": "Ordered opaque track refs for append_tracks.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Playback zone ID from hifi_zones.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action"
+      ],
+      "type": "object"
+    }
+  },
+  "hifi_profiles": {
+    "annotations": {
+      "readOnlyHint": true
+    },
+    "description": "List provider listeners. Use the selected id as profile_id.",
+    "inputSchema": {
+      "properties": {
+        "zone_id": {
+          "description": "Playback zone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id"
+      ],
+      "type": "object"
+    }
+  },
+  "hifi_queue": {
+    "description": "Read the queue. Native Roon supports paged reads and edits guarded by queue_ref and queue_revision from a fresh read; Music Assistant supports edits and transfers.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "read (default), jump, reorder, remove, clear, transfer. Native Roon clear removes upcoming items only; transfer is Music Assistant only.",
+          "type": "string"
+        },
+        "anchor_item_id": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^[0-9]+$",
+                  "type": "string"
+                }
+              ],
+              "description": "Native Roon reorder before/after: queue_item_id of the anchor. Use an integer or exact decimal string."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Native Roon reorder before/after: queue_item_id of the anchor. Use an integer or exact decimal string."
+        },
         "item_id": {
-          "description": "jump/reorder/remove: queue item ID.",
+          "description": "Music Assistant jump/reorder/remove: queue item ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Native Roon read: maximum items to return (1–100). Default: 50.",
+          "maximum": 100,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Native Roon read: zero-based offset from the currently playing item. Default: 0.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "placement": {
+          "description": "Native Roon reorder: next, end, before, or after. Before and after require anchor_item_id.",
           "type": [
             "string",
             "null"
           ]
         },
         "position": {
-          "description": "reorder: zero-based destination.",
+          "description": "Music Assistant reorder: zero-based destination.",
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "queue_item_id": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^[0-9]+$",
+                  "type": "string"
+                }
+              ],
+              "description": "Native Roon jump: queue_item_id of the current or an upcoming item. Use an integer or exact decimal string."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Native Roon jump: queue_item_id of the current or an upcoming item. Use an integer or exact decimal string."
+        },
+        "queue_item_ids": {
+          "description": "Native Roon remove/reorder: queue_item_id values of the upcoming items to edit.",
+          "items": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              }
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "queue_ref": {
+          "description": "Native Roon edits: opaque queue reference from a fresh read of this zone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queue_revision": {
+          "description": "Native Roon edits: queue revision from the same read that returned queue_ref.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -870,22 +2245,36 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Search library/catalog for short-lived exact playback refs (hifi_play_ref).",
+    "description": "Search for exact playback refs (hifi_play_ref). Use catalog or streaming mode for Roon catalogs.",
     "inputSchema": {
       "properties": {
+        "mode": {
+          "description": "Roon only: catalog for library and connected catalogs, streaming for grouped results. Omit for default search.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Roon profile ID, required with catalog or streaming mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "query": {
           "description": "Track, album, artist, or search text.",
           "type": "string"
         },
         "source": {
-          "description": "Roon only: library (default), tidal, qobuz.",
+          "description": "Default Roon search only: library (default), tidal, qobuz.",
           "type": [
             "string",
             "null"
           ]
         },
         "zone_id": {
-          "description": "Zone ID; omit for Roon.",
+          "description": "Zone ID; omit for default Roon search. Required with mode.",
           "type": [
             "string",
             "null"

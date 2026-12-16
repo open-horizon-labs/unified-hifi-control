@@ -15,7 +15,7 @@ use tokio::{
 use unified_hifi_control::{
     adapters::{
         roon::{
-            native::Request,
+            native::{playback, Request},
             supplemental::{NativeConfig, RoonSupplementalObservation},
             RoonAdapter, RoonRuntimeBridge,
         },
@@ -251,7 +251,7 @@ fn deadlines() -> CommandDeadlines {
 }
 
 fn config(core_id: String, address: std::net::SocketAddr) -> NativeConfig {
-    NativeConfig::new(core_id, address, [17; 16], false).unwrap()
+    NativeConfig::new(core_id, address, [17; 16]).unwrap()
 }
 
 #[tokio::test]
@@ -481,6 +481,85 @@ async fn stopping_during_native_connect_keeps_extension_browse_live() {
     assert_eq!(h.aggregate.roon_supplemental().await, None);
     assert!(h.aggregate.get_zone(ZONE).await.is_some());
     h.coordinator.stop_one(&h.extension).await;
+}
+
+#[tokio::test]
+async fn write_opt_in_updates_discovery_and_does_not_revive_queued_work() {
+    let core = FakeRoonCore::start().await;
+    let (address, peer) = listen().await;
+    let h = Harness::new(&core, None).await;
+    let worker = h
+        .adapter
+        .supplemental_worker(config(core.core_id().await, address))
+        .unwrap();
+    h.coordinator.register_companion("roon", worker).await;
+    assert!(h.coordinator.start_enabled(&h.extension).await.unwrap());
+
+    eventually("native session ready", async || {
+        matches!(
+            h.aggregate.roon_supplemental().await,
+            Some(RoonSupplementalObservation::Ready { .. })
+        )
+    })
+    .await;
+    let epoch = h
+        .commands
+        .request_roon_native(&h.aggregate, Request::Inventory, deadlines())
+        .await
+        .unwrap()
+        .epoch;
+    let assert_discovery = async |expected| {
+        assert!(matches!(
+            h.aggregate.roon_supplemental().await,
+            Some(RoonSupplementalObservation::Ready { epoch: actual, writes_enabled, .. })
+                if actual == epoch && writes_enabled == expected
+        ));
+    };
+    let write = || {
+        Request::Playback(playback::Action::Control {
+            zone_id: "missing".into(),
+            command: playback::Command::Pause,
+        })
+    };
+    assert_discovery(false).await;
+    let refused = h
+        .commands
+        .request_roon_native(&h.aggregate, write(), deadlines())
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("disabled by the owner"));
+
+    h.aggregate.set_roon_native_writes(true);
+    assert_discovery(true).await;
+    let mut queued = std::pin::pin!(h
+        .commands
+        .request_roon_native(&h.aggregate, write(), deadlines()));
+    // This current-thread test drives admission and both toggles in one poll.
+    assert!(futures::poll!(&mut queued).is_pending());
+    h.aggregate.set_roon_native_writes(false);
+    h.aggregate.set_roon_native_writes(true);
+    let refused = queued.await.unwrap_err();
+    assert!(refused.to_string().contains("authorization was revoked"));
+
+    // A fresh request reaches native target validation on the same session.
+    assert_discovery(true).await;
+    let fresh = h
+        .commands
+        .request_roon_native(&h.aggregate, write(), deadlines())
+        .await
+        .unwrap_err();
+    assert!(fresh.to_string().contains("no matching Roon Zone"), "{fresh}");
+    h.aggregate.set_roon_native_writes(false);
+    assert_discovery(false).await;
+    let read = h
+        .commands
+        .request_roon_native(&h.aggregate, Request::Inventory, deadlines())
+        .await
+        .unwrap();
+    assert_eq!(read.epoch, epoch);
+    h.coordinator.stop_one(&h.extension).await;
+    peer.abort();
+    let _ = peer.await;
 }
 
 #[tokio::test]

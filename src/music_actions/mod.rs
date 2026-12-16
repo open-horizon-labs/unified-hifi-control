@@ -1,10 +1,11 @@
 //! Shared HTTP/MCP music operations. Capability lists describe currently routable
 //! commands, not every operation a provider protocol could support.
 mod catalog;
+pub mod domains;
 mod lists;
 mod personal;
+pub mod playlist;
 mod references;
-mod standard;
 mod transport;
 
 use crate::{
@@ -15,37 +16,14 @@ use crate::{
     api::AppState,
     bus::runtime::CommandDeadlines,
     mcp::{
-        capabilities::provider_capabilities,
         envelope::{Envelope, Refusal, Scope},
         routing::ZoneTarget,
     },
 };
-use anyhow::{ensure, Context, Result};
-use rust_mcp_sdk::{
-    macros::{mcp_tool, JsonSchema},
-    schema::{schema_utils::CallToolError, CallToolResult},
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use anyhow::{Context, Result};
+use rust_mcp_sdk::schema::{schema_utils::CallToolError, CallToolResult};
+use serde_json::Value;
 use tokio::time::{Duration, Instant};
-
-#[mcp_tool(
-    name = "hifi_music",
-    description = "Extended music controls. Discover actions and arguments per zone.",
-    read_only_hint = false,
-    destructive_hint = true,
-    open_world_hint = true
-)]
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct HifiMusicTool {
-    /// From hifi_zones.
-    pub zone_id: String,
-    /// capabilities first.
-    pub action: String,
-    /// JSON object as text.
-    pub args_json: Option<String>,
-}
 
 fn text(args: &Value, key: &str) -> Result<String> {
     Ok(args[key]
@@ -96,33 +74,46 @@ const FAMILIES: &[Family] = &[
     family!(lists),
 ];
 
-fn parse(input: Option<&str>, zone: &str) -> Result<Value> {
-    let raw = input.unwrap_or("{}");
-    ensure!(raw.len() <= 65536, "arguments exceed 64 KiB");
-    let mut value: Value = serde_json::from_str(raw)?;
-    ensure!(value.is_object(), "expected an object");
-    references::resolve(&mut value, zone)?;
-    Ok(value)
+pub(crate) async fn ready(state: &AppState, zone: &str) -> Option<bool> {
+    if !zone.starts_with("roon:") || state.reliable_commands.is_none() {
+        return None;
+    }
+    match state.aggregator.roon_supplemental().await {
+        Some(RoonSupplementalObservation::Ready { writes_enabled, .. }) => Some(writes_enabled),
+        _ => None,
+    }
 }
 
-pub async fn handle_music(
+pub(crate) async fn native(
     state: &AppState,
-    args: HifiMusicTool,
+    tool: &'static str,
+    operation: &str,
+    zone: &str,
+    action: &str,
+    mut args: Value,
 ) -> Result<CallToolResult, CallToolError> {
-    let zone = &args.zone_id;
     let target = ZoneTarget::classify(zone);
-    let action = args.action.as_str();
     let family = FAMILIES
         .iter()
         .find(|f| f.read.contains(&action) || f.write.contains(&action));
     let write = family.is_some_and(|f| f.write.contains(&action));
     let env = if write {
-        Envelope::write("hifi_music", action)
+        Envelope::write(tool, operation)
     } else {
-        Envelope::read("hifi_music", action)
+        Envelope::read(tool, operation)
     }
-    .param("zone_id", zone.as_str())
-    .param("action", action)
+    .param("zone_id", zone)
+    .param_opt(
+        "action",
+        crate::mcp::tools::declared_params(tool)
+            .contains(&"action")
+            .then_some(match (tool, operation) {
+                ("hifi_queue", op) => op.strip_prefix("queue_").unwrap_or(op),
+                ("hifi_control", "zone_status") => "status",
+                ("hifi_control", "play_pause") => "playpause",
+                _ => operation,
+            }),
+    )
     .scope(Scope::for_zone(state, zone, target.provider()).await);
     if state.aggregator.get_zone(zone).await.is_none() {
         let detail = "Unknown zone; call hifi_zones";
@@ -135,46 +126,13 @@ pub async fn handle_music(
             },
         );
     }
-    let ready = if matches!(target, ZoneTarget::Roon) && state.reliable_commands.is_some() {
-        match state.aggregator.roon_supplemental().await {
-            Some(RoonSupplementalObservation::Ready { writes_enabled, .. }) => Some(writes_enabled),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let (mut read, mut writes) = standard::available(target);
-    let native = family.is_some() && ready.is_some_and(|allowed| !write || allowed);
-    if action == "capabilities" {
-        let mut guide = vec![standard::HELP];
-        if let Some(enabled) = ready {
-            for f in FAMILIES {
-                read.extend_from_slice(f.read);
-                if enabled {
-                    writes.extend_from_slice(f.write)
-                }
-                guide.push(f.help)
-            }
-        }
-        read.sort_unstable();
-        read.dedup();
-        writes.sort_unstable();
-        writes.dedup();
-        return Ok(env.json_result(&json!({"standard_tools":provider_capabilities(target),"read":read,"write":writes,"guide":guide})));
-    }
-    if !native && (read.contains(&action) || writes.contains(&action)) {
-        return standard::dispatch(state, &args).await;
-    }
     let Some(family) = family else {
         return env.refused(
             "Unknown music action",
-            Refusal::invalid_parameter(
-                "action",
-                &["capabilities"],
-                "Discover actions for this zone",
-            ),
+            Refusal::invalid_parameter("action", &[], "Discover actions for this zone"),
         );
     };
+    let ready = ready(state, zone).await;
     let Some((gateway, raw)) = state
         .reliable_commands
         .as_ref()
@@ -186,13 +144,16 @@ pub async fn handle_music(
             detail,
             Refusal::ProviderLimitation {
                 operation: action.to_owned(),
-                alternatives: vec!["hifi_music action=capabilities".into()],
+                alternatives: vec!["hifi_capabilities".into()],
                 detail: detail.into(),
             },
         );
     };
-    let request = match parse(args.args_json.as_deref(), zone)
-        .and_then(|v| (family.build)(action, raw, &v))
+    if let Some(fields) = args.as_object_mut() {
+        fields.retain(|_, v| !v.is_null());
+    }
+    let request = match references::resolve(&mut args, zone)
+        .and_then(|()| (family.build)(action, raw, &args))
     {
         Ok(req) if req.is_write() == write => req,
         Ok(_) => {
@@ -204,7 +165,15 @@ pub async fn handle_music(
         Err(e) => {
             return env.refused(
                 &e,
-                Refusal::invalid_parameter("args_json", &[family.help], e.to_string()),
+                Refusal::invalid_parameter(
+                    if crate::mcp::tools::declared_params(tool).contains(&"action") {
+                        "action"
+                    } else {
+                        "zone_id"
+                    },
+                    &[family.help],
+                    e.to_string(),
+                ),
             )
         }
     };

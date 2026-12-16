@@ -896,6 +896,9 @@ pub struct McpCapabilityZone {
     /// device — not the provider row — answers for volume, mute, power and input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linked_device: Option<McpLinkedDevice>,
+    /// Live extensions to the provider baseline, keyed by public tool.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub music_actions: crate::music_actions::domains::MusicActions,
 }
 
 /// A linked device as `hifi_capabilities` reports it.

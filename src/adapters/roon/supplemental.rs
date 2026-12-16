@@ -49,15 +49,9 @@ pub struct NativeConfig {
     core_id: String,
     address: SocketAddr,
     broker_id: [u8; 16],
-    writes_enabled: bool,
 }
 impl NativeConfig {
-    pub fn new(
-        core_id: String,
-        address: SocketAddr,
-        broker_id: [u8; 16],
-        writes_enabled: bool,
-    ) -> Result<Self> {
+    pub fn new(core_id: String, address: SocketAddr, broker_id: [u8; 16]) -> Result<Self> {
         let local = match address.ip() {
             IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
             IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
@@ -80,7 +74,6 @@ impl NativeConfig {
             core_id,
             address,
             broker_id,
-            writes_enabled,
         })
     }
 
@@ -105,8 +98,7 @@ impl NativeConfig {
                 .context("non-UUID Core requires UHC_ROON_NATIVE_BROKER_ID")?
                 .to_bytes_le(),
         };
-        let writes = std::env::var("UHC_ROON_NATIVE_WRITES").as_deref() == Ok("1");
-        Self::new(pin, SocketAddr::new(host, 9332), broker_id, writes).map(Some)
+        Self::new(pin, SocketAddr::new(host, 9332), broker_id).map(Some)
     }
 }
 
@@ -342,7 +334,8 @@ impl<'a> Publisher<'a> {
         self.status(Some(RoonSupplementalObservation::Ready {
             core_id: config.core_id.clone(),
             epoch: self.epoch,
-            writes_enabled: config.writes_enabled,
+            // Discovery overlays the owner's live policy; the session reports connectivity only.
+            writes_enabled: false,
         }))
         .await?;
         loop {
@@ -357,19 +350,22 @@ impl<'a> Publisher<'a> {
                 Err(anyhow::anyhow!(
                     "native Roon request expired before dispatch"
                 ))
-            } else if work.request.is_write() && !config.writes_enabled {
-                Err(anyhow::anyhow!("native Roon writes disabled"))
+            } else if !work.write_authorized() {
+                Err(anyhow::anyhow!(
+                    "native Roon write authorization was revoked"
+                ))
             } else {
-                // Dropping a dispatched future can leave a partially written frame,
-                // an unanswered call, or a retained page. Never reuse that socket.
-                match timeout_at(
-                    work.deadlines.confirm_by,
-                    work.request.execute(&mut session),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => bail!("native request timed out; outcome unknown"),
+                // Revocation also stops an in-progress operation that has more work to do.
+                // A partially written frame or unanswered call makes the session unsafe to reuse.
+                tokio::select! {
+                    biased;
+                    _ = work.write_revoked() => bail!("native Roon write revoked during dispatch; outcome unknown"),
+                    result = timeout_at(work.deadlines.confirm_by, work.request.execute(&mut session)) => {
+                        match result {
+                            Ok(result) => result,
+                            Err(_) => bail!("native request timed out; outcome unknown"),
+                        }
+                    }
                 }
             };
             self.publish(ProjectionPayload::RoonNativeReply(

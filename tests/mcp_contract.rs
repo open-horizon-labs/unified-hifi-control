@@ -274,8 +274,32 @@ impl TestApp {
         // The MCP routes and the HTTP mirror for music-action parity.
         let router = Router::new()
             .route(
-                "/api/music",
-                post(unified_hifi_control::api::browse::music_handler),
+                "/api/album",
+                post(unified_hifi_control::api::browse::album_handler),
+            )
+            .route(
+                "/api/artist",
+                post(unified_hifi_control::api::browse::artist_handler),
+            )
+            .route(
+                "/api/favorites",
+                post(unified_hifi_control::api::browse::favorites_handler),
+            )
+            .route(
+                "/api/library",
+                post(unified_hifi_control::api::browse::library_handler),
+            )
+            .route(
+                "/api/listen_later",
+                post(unified_hifi_control::api::browse::listen_later_handler),
+            )
+            .route(
+                "/api/playlist",
+                post(unified_hifi_control::api::browse::playlist_handler),
+            )
+            .route(
+                "/api/profiles",
+                post(unified_hifi_control::api::browse::profiles_handler),
             )
             .route("/mcp", get(mcp::handle_mcp_get))
             .route("/mcp", post(mcp::handle_mcp_post))
@@ -498,13 +522,25 @@ async fn music_actions_require_a_visible_target() {
     let app = TestApp::new().await;
     let result = app
         .call_tool(
-            "hifi_music",
-            serde_json::json!({"zone_id":"roon:missing","action":"capabilities"}),
+            "hifi_album",
+            serde_json::json!({"zone_id":"roon:missing","action":"versions","ref":"opaque"}),
         )
         .await;
     assert_eq!(
         result["structuredContent"]["outcome"], "invalid",
         "{result}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn native_permission_survives_settings_roundtrip() {
+    use unified_hifi_control::api::AppSettings;
+    let settings: AppSettings =
+        serde_json::from_value(json!({"capabilities":{"roon_native_writes":true}})).unwrap();
+    assert_eq!(
+        serde_json::to_value(settings).unwrap()["capabilities"]["roon_native_writes"],
+        true
     );
 }
 
@@ -522,8 +558,8 @@ async fn tools_list_matches_fixture() {
 
     assert_eq!(
         tools.len(),
-        23,
-        "expected 23 tools with HQPlayer enabled, got {}: {:?}",
+        29,
+        "expected 29 tools with HQPlayer enabled, got {}: {:?}",
         tools.len(),
         tool_names(tools)
     );
@@ -596,7 +632,13 @@ async fn tools_list_order_is_pinned() {
             "hifi_music_details",
             "hifi_devices",
             "hifi_listening_history",
-            "hifi_music",
+            "hifi_album",
+            "hifi_artist",
+            "hifi_library",
+            "hifi_favorites",
+            "hifi_listen_later",
+            "hifi_playlist",
+            "hifi_profiles",
         ],
         "tools/list order follows the tool_box! list in src/mcp/tools/mod.rs. \
          APPEND new tools rather than inserting, so this assertion grows by one \
@@ -647,7 +689,13 @@ async fn hqplayer_tools_filtered_when_adapter_disabled() {
             "hifi_music_details",
             "hifi_devices",
             "hifi_listening_history",
-            "hifi_music",
+            "hifi_album",
+            "hifi_artist",
+            "hifi_library",
+            "hifi_favorites",
+            "hifi_listen_later",
+            "hifi_playlist",
+            "hifi_profiles",
         ],
         "HQPlayer disabled must yield exactly the non-HQPlayer tools, in order"
     );
@@ -814,10 +862,95 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("sections", false),
         ],
     ),
-    ("hifi_now_playing", &[("zone_id", true)]),
     (
-        "hifi_music",
-        &[("zone_id", true), ("action", true), ("args_json", false)],
+        "hifi_now_playing",
+        &[("zone_id", true), ("extended", false)],
+    ),
+    (
+        "hifi_album",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("ref", false),
+            ("profile_id", false),
+            ("title", false),
+            ("artist", false),
+            ("service", false),
+            ("language", false),
+            ("include_hidden", false),
+        ],
+    ),
+    (
+        "hifi_artist",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("ref", true),
+            ("profile_id", false),
+        ],
+    ),
+    (
+        "hifi_library",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", false),
+            ("ref", false),
+            ("terms", false),
+            ("title", false),
+            ("album", false),
+            ("album_artist", false),
+            ("offset", false),
+            ("limit", false),
+        ],
+    ),
+    (
+        "hifi_favorites",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", true),
+            ("ref", false),
+            ("offset", false),
+            ("limit", false),
+        ],
+    ),
+    (
+        "hifi_listen_later",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", true),
+            ("ref", false),
+            ("offset", false),
+            ("limit", false),
+            ("filter", false),
+            ("language", false),
+        ],
+    ),
+    ("hifi_profiles", &[("zone_id", true)]),
+    (
+        "hifi_playlist",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", false),
+            ("playlist_ref", false),
+            ("kind", false),
+            ("offset", false),
+            ("limit", false),
+            ("titles", false),
+            ("max_tracks", false),
+            ("name", false),
+            ("track_refs", false),
+            ("album_refs", false),
+            ("count", false),
+            ("items", false),
+            ("placement", false),
+            ("relative", false),
+            ("focus", false),
+            ("change", false),
+        ],
     ),
     (
         "hifi_listening_history",
@@ -846,11 +979,24 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
     ("hifi_capabilities", &[("zone_id", false)]),
     (
         "hifi_control",
-        &[("zone_id", true), ("action", true), ("value", false)],
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("value", false),
+            ("seconds", false),
+            ("mode", false),
+            ("enabled", false),
+        ],
     ),
     (
         "hifi_search",
-        &[("query", true), ("zone_id", false), ("source", false)],
+        &[
+            ("query", true),
+            ("zone_id", false),
+            ("source", false),
+            ("profile_id", false),
+            ("mode", false),
+        ],
     ),
     (
         "hifi_play",
@@ -876,7 +1022,14 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
     // provider); `action` is optional and defaults to "play".
     (
         "hifi_play_ref",
-        &[("ref", true), ("zone_id", true), ("action", false)],
+        &[
+            ("ref", true),
+            ("zone_id", true),
+            ("action", false),
+            ("profile_id", false),
+            ("kind", false),
+            ("album_ref", false),
+        ],
     ),
     (
         "hifi_queue",
@@ -886,6 +1039,14 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("item_id", false),
             ("position", false),
             ("target_zone_id", false),
+            ("offset", false),
+            ("limit", false),
+            ("queue_ref", false),
+            ("queue_revision", false),
+            ("queue_item_id", false),
+            ("queue_item_ids", false),
+            ("placement", false),
+            ("anchor_item_id", false),
         ],
     ),
     (
@@ -932,6 +1093,10 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("path", false),
             ("location", false),
             ("media_type", false),
+            ("service", false),
+            ("section", false),
+            ("item_ref", false),
+            ("profile_id", false),
             ("limit", false),
             ("offset", false),
         ],
@@ -976,15 +1141,30 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
 ];
 
 /// Keep discovery affordable for clients that send the whole catalog to a model.
-/// The pre-compression catalog was about 24.5 KB; preserve a reduction of 30%+.
+/// Budget the typed domains separately so nested smart-playlist filters
+/// cannot hide regressions in the original catalog or vice versa.
 #[test]
 fn tool_catalog_stays_within_the_discovery_budget() {
-    let catalog = serde_json::to_vec(&mcp::tools::list_tools(true)).unwrap();
-    assert!(
-        catalog.len() <= 17_000,
-        "tool catalog is {} bytes; keep it within 17,000 bytes by removing duplicated guidance",
-        catalog.len()
-    );
+    let tools = mcp::tools::list_tools(true);
+    let (domains, base): (Vec<_>, Vec<_>) = tools.iter().partition(|t| {
+        matches!(
+            t.name.as_str(),
+            "hifi_album"
+                | "hifi_artist"
+                | "hifi_favorites"
+                | "hifi_library"
+                | "hifi_listen_later"
+                | "hifi_profiles"
+                | "hifi_playlist"
+        )
+    });
+    for (group, tools, budget) in [
+        ("base with typed extensions", base, 22_000),
+        ("new music domains", domains, 17_000),
+    ] {
+        let bytes = serde_json::to_vec(&tools).unwrap().len();
+        assert!(bytes <= budget, "{group}: {bytes} bytes exceeds {budget}");
+    }
 }
 
 #[test]
@@ -5758,9 +5938,32 @@ async fn populated_payloads_survive_sse_framing() {
 #[serial_test::serial(uhc_config_dir)]
 async fn music_actions_match_across_http_and_mcp_without_native_control() {
     let h = LmsHarness::start().await;
-    for action in ["capabilities", "now_playing", "queue_clear"] {
-        let args = json!({"zone_id":h.zone_id(),"action":action});
-        let result = h.app.call_tool("hifi_music", args.clone()).await;
+    for (domain, mut args) in [
+        ("album", json!({"action":"versions","ref":"album"})),
+        (
+            "artist",
+            json!({"action":"appearances","ref":"artist","profile_id":"listener"}),
+        ),
+        ("library", json!({"action":"genres"})),
+        (
+            "favorites",
+            json!({"action":"add","ref":"track","profile_id":"listener"}),
+        ),
+        (
+            "listen_later",
+            json!({"action":"played","ref":"album","profile_id":"listener"}),
+        ),
+        (
+            "playlist",
+            json!({"action":"preview_smart","name":"Local","profile_id":"listener","focus":{"sources":{"require":["Local"]}}}),
+        ),
+        ("profiles", json!({})),
+    ] {
+        args["zone_id"] = json!(h.zone_id());
+        let result = h
+            .app
+            .call_tool(&format!("hifi_{domain}"), args.clone())
+            .await;
         let body = h
             .app
             .router
@@ -5768,7 +5971,7 @@ async fn music_actions_match_across_http_and_mcp_without_native_control() {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/api/music")
+                    .uri(format!("/api/{domain}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(args.to_string()))
                     .unwrap(),
@@ -5782,25 +5985,8 @@ async fn music_actions_match_across_http_and_mcp_without_native_control() {
         )
         .unwrap();
         assert_eq!(http, result["structuredContent"]);
-        assert_eq!(
-            http["outcome"],
-            if action == "queue_clear" {
-                "unsupported"
-            } else {
-                "ok"
-            },
-            "{http}"
-        );
-        if action == "capabilities" {
-            assert!(http["data"]["read"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("search")));
-            assert!(!http["data"]["write"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("queue_clear")));
-        }
+        assert_eq!(http["outcome"], "unsupported", "{http}");
+        assert_eq!(http["tool"], format!("hifi_{domain}"));
     }
     h.stop().await;
 }
