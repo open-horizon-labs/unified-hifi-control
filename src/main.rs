@@ -300,15 +300,16 @@ mod server {
             Some(roon_runtime_bridge),
         ));
 
-        // An exact owner pin enables the read-only companion, and only while the normal Roon
-        // adapter is enabled. The worker never starts discovery or registers another extension.
-        if let Ok(core_id) = std::env::var("UHC_ROON_SUPPLEMENTAL_CORE_ID") {
-            let core_id = core_id.trim();
-            if !core_id.is_empty() {
-                if let Some(worker) = roon.supplemental_worker(core_id.to_owned()) {
+        // An invalid or unavailable optional native connection must not prevent
+        // the regular extension from starting.
+        match adapters::roon::supplemental::NativeConfig::from_owner() {
+            Ok(Some(config)) => {
+                if let Some(worker) = roon.supplemental_worker(config) {
                     coord.register_companion("roon", worker).await;
                 }
             }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Native Roon adapter disabled"),
         }
 
         // HQPlayer instance manager (multi-instance support, no settings toggle)

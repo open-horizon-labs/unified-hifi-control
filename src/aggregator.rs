@@ -1087,6 +1087,21 @@ impl ZoneAggregator {
                         .zones
                         .retain(|zone_id, _| !zone_id.starts_with("hqplayer:"));
                 }
+                ProjectionPayload::RoonNativeReply(reply) => {
+                    // A reply never replaces the session snapshot. A stale session, a
+                    // different projection source or a replay cannot deliver private data.
+                    if key == PROJECTION_KEY
+                        && update.source.adapter == "roon"
+                        && update.source.instance.as_deref() == Some("supplemental")
+                        && matches!(aggregate.projection_entries.get(PROJECTION_KEY),
+                            Some((_, ProjectionPayload::RoonSupplemental(Some(
+                                RoonSupplementalObservation::Ready { epoch, .. }
+                            )))) if *epoch == update.source.epoch)
+                    {
+                        reply.commit(update.source.epoch, revision);
+                    }
+                    continue;
+                }
                 ProjectionPayload::Marker(_) | ProjectionPayload::RoonSupplemental(_) => {}
             }
             aggregate

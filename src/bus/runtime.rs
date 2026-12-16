@@ -19,6 +19,9 @@ use crate::adapters::roon::supplemental::RoonSupplementalObservation;
 
 use super::{Command, PrefixedZoneId, Zone};
 
+mod roon;
+pub use roon::NativeRoonProjection;
+
 /// Stable internal identity for one admitted command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CommandId(u64);
@@ -515,6 +518,7 @@ struct CommandRecord {
 pub struct CommandGateway {
     inner: Arc<RuntimeState>,
     registry: EndpointRegistry,
+    roon_native: Arc<Mutex<Option<roon::Route>>>,
 }
 
 impl CommandGateway {
@@ -631,6 +635,8 @@ pub enum ProjectionPayload {
     RoonHistory(Option<Arc<Vec<crate::adapters::roon::history::RoonHistoryPlay>>>),
     /// Supplemental Core-scoped data, or retirement of only the supplemental projection.
     RoonSupplemental(Option<RoonSupplementalObservation>),
+    /// Private response, released by the aggregator rather than retained or broadcast.
+    RoonNativeReply(Arc<NativeRoonProjection>),
     /// A provider has authoritatively retired one zone.  Like [`Self::Zone`], this stays on the
     /// private reliable ingress so observers never mutate the aggregator through lossy broadcast
     /// events.  The aggregator emits the compatibility notification only after the removal commits.
@@ -841,6 +847,7 @@ pub fn build_runtime(
     let commands = CommandGateway {
         inner: inner.clone(),
         registry,
+        roon_native: Arc::default(),
     };
     RuntimeParts {
         commands,

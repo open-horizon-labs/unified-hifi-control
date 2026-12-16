@@ -194,7 +194,7 @@ async fn export(command: &mut Command, timeout: Duration) -> Option<Vec<RoonHist
 // Core.id is private in our roon-api revision. Its Registered event supplies
 // the live token and the matching Parsed::RoonState contains the token indexed
 // by Core id. A stale paired_core_id alone can refer to another registration.
-fn paired(pin: &str, token: &str, state: &roon_api::RoonState) -> bool {
+pub(super) fn paired(pin: &str, token: &str, state: &roon_api::RoonState) -> bool {
     !token.is_empty()
         && state.paired_core_id.as_deref() == Some(pin)
         && state.tokens.get(pin).is_some_and(|value| value == token)

@@ -6,19 +6,28 @@ mod roon_core;
 
 use std::{sync::Arc, time::Duration};
 
-use roon_core::{FakeItem, FakeLibrary, FakeRoonCore};
-use tokio::task::JoinHandle;
+use roon_core::FakeRoonCore;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
 use unified_hifi_control::{
     adapters::{
-        roon::{supplemental::RoonSupplementalObservation, RoonAdapter, RoonRuntimeBridge},
+        roon::{
+            native::Request,
+            supplemental::{NativeConfig, RoonSupplementalObservation},
+            RoonAdapter, RoonRuntimeBridge,
+        },
         Startable,
     },
     aggregator::ZoneAggregator,
     bus::{
         create_bus,
         runtime::{
-            build_runtime, ProjectionCommit, ProjectionEntry, ProjectionIngress, ProjectionKind,
-            ProjectionPayload, ProjectionSource, ProjectionUpdate,
+            build_runtime, CommandDeadlines, CommandGateway, ProjectionCommit, ProjectionEntry,
+            ProjectionIngress, ProjectionKind, ProjectionPayload, ProjectionSource,
+            ProjectionUpdate,
         },
     },
     coordinator::AdapterCoordinator,
@@ -68,6 +77,7 @@ struct Harness {
     coordinator: AdapterCoordinator,
     extension: Arc<dyn Startable>,
     adapter: Arc<RoonAdapter>,
+    commands: CommandGateway,
     ingress: ProjectionIngress,
     _state: tempfile::TempDir,
 }
@@ -80,7 +90,7 @@ impl Harness {
         tokio::spawn(runtime.projection_actor.run());
         let bridge = Arc::new(RoonRuntimeBridge::new(
             runtime.projection_ingress.clone(),
-            runtime.commands,
+            runtime.commands.clone(),
         ));
         let state = tempfile::tempdir().unwrap();
         let path = state.path().join("roon_state.json");
@@ -109,6 +119,7 @@ impl Harness {
             coordinator,
             extension,
             adapter,
+            commands: runtime.commands,
             ingress: runtime.projection_ingress,
             _state: state,
         }
@@ -125,51 +136,183 @@ async fn eventually(expected: &str, mut condition: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("projection did not reach {expected}"));
 }
 
+// Independent remoting peer. Never implemented in terms of the adapter's encoder.
+async fn read_number(peer: &mut TcpStream) -> std::io::Result<u32> {
+    let mut n = 0;
+    loop {
+        let b = peer.read_u8().await?;
+        n = n << 7 | u32::from(b & 127);
+        if b < 128 {
+            return Ok(n);
+        }
+    }
+}
+
+async fn read_frame(peer: &mut TcpStream) -> std::io::Result<(u8, u8, Vec<u8>)> {
+    let header = peer.read_u8().await?;
+    let id = if header & 0xc0 != 0 {
+        read_number(peer).await? as u8
+    } else {
+        0
+    };
+    let len = read_number(peer).await? as usize;
+    assert!(len <= 8192);
+    let mut body = vec![0; len];
+    peer.read_exact(&mut body).await?;
+    Ok((header & 63, id, body))
+}
+
+fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
+    let mut body = vec![id, name.len() as u8];
+    body.extend_from_slice(name.as_bytes());
+    body.push(fields.len() as u8);
+    for &(member, kind) in fields {
+        body.push(member.len() as u8);
+        body.extend_from_slice(member.as_bytes());
+        body.push(kind);
+    }
+    assert!(body.len() < 128);
+    out.extend([7, body.len() as u8]);
+    out.extend(body);
+}
+
+async fn native_peer(mut peer: TcpStream) -> std::io::Result<()> {
+    let mut hello = [0; 38];
+    peer.read_exact(&mut hello).await?;
+    assert_eq!(&hello[..6], b"ROON\x01\x04");
+    assert_eq!(&hello[6..22], &[17; 16]);
+    peer.write_all(b"ROON\x01\x80").await?;
+    peer.read_exact(&mut hello[..6]).await?;
+    assert_eq!(&hello[..6], b"ROON\x01\x02");
+    peer.write_all(b"ROON\x01\x82").await?;
+    peer.write_all(&[5; 16]).await?;
+    let (cmd, rid, _) = read_frame(&mut peer).await?;
+    assert_eq!(cmd, 7);
+    peer.write_all(&[0xc0, rid, 0]).await?;
+    loop {
+        let (cmd, id, body) = read_frame(&mut peer).await?;
+        match cmd {
+            1 => peer.write_all(&[0xc0, id, 0]).await?,
+            2 => {
+                assert_eq!(hex::encode(body), "bcd36e8478a3e111b2725b4a6188709b");
+                let mut out = Vec::new();
+                define(&mut out, 2, "Library", &[]);
+                define(
+                    &mut out,
+                    3,
+                    "Profile",
+                    &[
+                        ("System.Sooid Profile::ProfileId", 4),
+                        ("string Profile::Name", 20),
+                        ("string Profile::ScrobblerToken", 20),
+                    ],
+                );
+                define(
+                    &mut out,
+                    4,
+                    "Zone",
+                    &[("System.Sooid Zone::ZoneId", 4), ("string Zone::Name", 20)],
+                );
+                out.extend([3, 3, 2, 2, 0]);
+                out.extend_from_slice(
+                    b"\x03\x11\x03\x03\x01\x02\x11\x22\x02\x03Sam\x03\x03key\x00",
+                );
+                out.extend_from_slice(b"\x03\x0c\x04\x04\x01\x01\xaf\x02\x04Desk\x00");
+                out.extend([0xc0, id, 2, 0, 2]);
+                peer.write_all(&out).await?;
+            }
+            _ => panic!("unexpected native command: {cmd}"),
+        }
+    }
+}
+
+async fn listen() -> (std::net::SocketAddr, JoinHandle<()>) {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = socket.accept().await.unwrap();
+            let err = native_peer(stream).await.unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ));
+        }
+    });
+    (address, peer)
+}
+
+fn deadlines() -> CommandDeadlines {
+    let now = tokio::time::Instant::now();
+    CommandDeadlines {
+        dispatch_by: now + Duration::from_secs(1),
+        confirm_by: now + Duration::from_secs(2),
+    }
+}
+
+fn config(core_id: String, address: std::net::SocketAddr) -> NativeConfig {
+    NativeConfig::new(core_id, address, [17; 16], false).unwrap()
+}
+
 #[tokio::test]
 async fn paired_core_context_coexists_and_retires_independently() {
-    let core = FakeRoonCore::start_with(FakeLibrary {
-        root_items: vec![
-            FakeItem::action("Playlists"),
-            FakeItem::list("Playlists").with_children(
-                (0..40)
-                    .map(|i| FakeItem::list(&format!("Playlist {i}")))
-                    .collect(),
-            ),
-        ],
-        ..FakeLibrary::standard()
-    })
-    .await;
-    let core_id = core.core_id().await;
+    let core = FakeRoonCore::start().await;
+    let (address, peer) = listen().await;
     let h = Harness::new(&core, None).await;
-    let worker = h.adapter.supplemental_worker(core_id.clone()).unwrap();
+    let worker = h
+        .adapter
+        .supplemental_worker(config(core.core_id().await, address))
+        .unwrap();
     h.coordinator
         .register_companion("roon", worker.clone())
         .await;
     assert!(h.coordinator.start_enabled(&h.extension).await.unwrap());
 
-    let observed = RoonSupplementalObservation::SavedPlaylists {
-        core_id,
-        total_rows: 40,
-        rows: (0..32).map(|i| format!("Playlist {i}")).collect(),
-    };
-    eventually("playlist rows and extension zone", async || {
-        h.aggregate.get_zone(ZONE).await.is_some()
-            && h.aggregate.roon_supplemental().await == Some(observed.clone())
-    })
-    .await;
-    worker.stop().await;
-    assert_eq!(h.aggregate.roon_supplemental().await, None);
-    assert_eq!(h.aggregate.zone_count().await, 1);
-    assert!(h.aggregate.get_zone(ZONE).await.is_some());
-
-    h.coordinator
-        .start_adapter_and_track(worker.as_ref())
+    let mut previous = None;
+    for _ in 0..2 {
+        if previous.is_some() {
+            h.coordinator
+                .start_adapter_and_track(worker.as_ref())
+                .await
+                .unwrap();
+        }
+        eventually(
+            "paired native session and a single official zone",
+            async || {
+                h.aggregate.get_zone(ZONE).await.is_some()
+                    && matches!(
+                        h.aggregate.roon_supplemental().await,
+                        Some(RoonSupplementalObservation::Ready { .. })
+                    )
+            },
+        )
+        .await;
+        let response = h
+            .commands
+            .request_roon_native(&h.aggregate, Request::Inventory, deadlines())
+            .await
+            .unwrap();
+        assert_eq!(response.data["profiles"][0]["Name"], "Sam");
+        assert_eq!(response.data["zones"][0]["Name"], "Desk");
+        assert!(!response.data.to_string().contains("ScrobblerToken"));
+        assert!(response.revision > 0);
+        if let Some(epoch) = previous {
+            assert_ne!(response.epoch, epoch);
+        }
+        previous = Some(response.epoch);
+        worker.stop().await;
+        assert!(h
+            .commands
+            .request_roon_native(&h.aggregate, Request::Inventory, deadlines())
+            .await
+            .is_err());
+        assert_eq!(h.aggregate.roon_supplemental().await, None);
+        assert_eq!(h.aggregate.zone_count().await, 1);
+    }
+    tokio::time::timeout(Duration::from_secs(2), peer)
         .await
+        .unwrap()
         .unwrap();
-    eventually("fresh playlist rows after worker restart", async || {
-        h.aggregate.roon_supplemental().await == Some(observed.clone())
-    })
-    .await;
     assert_eq!(
         core.requests_named("com.roonlabs.registry:1/register")
             .await
@@ -182,50 +325,15 @@ async fn paired_core_context_coexists_and_retires_independently() {
             .len(),
         1
     );
-    let browses = core.browse_requests().await;
-    let loads = core.load_requests().await;
-    assert_eq!(browses.len(), 4);
-    assert_eq!(loads.len(), 4);
-    for (browse, load) in browses.chunks_exact(2).zip(loads.chunks_exact(2)) {
-        let session = &browse[0].body["multi_session_key"];
-        assert_eq!(browse[0].body["pop_all"], true);
-        assert!(browse[0].body["item_key"].is_null());
-        assert!(browse[0].body["input"].is_null());
-        assert!(browse[1].body["item_key"].is_string());
-        assert_eq!(browse[1].body["pop_all"], false);
-        assert!(browse[1].body["input"].is_null());
-        assert_eq!(&browse[1].body["multi_session_key"], session);
-        assert_eq!(&load[0].body["multi_session_key"], session);
-        assert_eq!(&load[1].body["multi_session_key"], session);
-        assert_eq!(load[0].body["level"], 0);
-        assert_eq!(load[1].body["level"], 1);
-        assert_eq!(load[1].body["count"], 32);
-    }
-    assert_ne!(
-        browses[0].body["multi_session_key"],
-        browses[2].body["multi_session_key"]
-    );
+    assert!(core.browse_requests().await.is_empty());
     core.assert_no_unhandled_requests().await;
-
-    core.disconnect().await;
-    eventually("Core-loss retirement", async || {
-        h.aggregate.roon_supplemental().await
-            == Some(RoonSupplementalObservation::AwaitingPairedCore)
-            && h.aggregate.get_zone(ZONE).await.is_none()
-    })
-    .await;
-    h.extension.start().await.unwrap();
-    eventually("playlist rows and extension zone", async || {
-        h.aggregate.get_zone(ZONE).await.is_some()
-            && h.aggregate.roon_supplemental().await == Some(observed.clone())
-    })
-    .await;
     h.coordinator.stop_one(&h.extension).await;
-    assert_eq!(h.aggregate.roon_supplemental().await, None);
 }
 
 #[tokio::test]
 async fn disabled_wrong_pin_and_wrong_pairing_leave_extension_zones_alone() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let core = FakeRoonCore::start().await;
     let h = Harness::new(&core, None).await;
     h.coordinator.start_enabled(&h.extension).await.unwrap();
@@ -241,7 +349,7 @@ async fn disabled_wrong_pin_and_wrong_pairing_leave_extension_zones_alone() {
     let h = Harness::new(&pin_core, None).await;
     let wrong_pin = h
         .adapter
-        .supplemental_worker("not-this-core".into())
+        .supplemental_worker(config("not-this-core".into(), address))
         .unwrap();
     h.coordinator.register_companion("roon", wrong_pin).await;
     h.coordinator.start_enabled(&h.extension).await.unwrap();
@@ -269,7 +377,10 @@ async fn disabled_wrong_pin_and_wrong_pairing_leave_extension_zones_alone() {
         })),
     )
     .await;
-    let worker = wrong_pair.adapter.supplemental_worker(unpaired_id).unwrap();
+    let worker = wrong_pair
+        .adapter
+        .supplemental_worker(config(unpaired_id, address))
+        .unwrap();
     wrong_pair
         .coordinator
         .register_companion("roon", worker)
@@ -290,73 +401,76 @@ async fn disabled_wrong_pin_and_wrong_pairing_leave_extension_zones_alone() {
     assert!(unpaired_core.browse_requests().await.is_empty());
     assert!(unpaired_core.load_requests().await.is_empty());
     wrong_pair.coordinator.stop_one(&wrong_pair.extension).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
-async fn empty_is_observed_but_a_refused_read_is_unavailable() {
-    let core = FakeRoonCore::start_with(FakeLibrary {
-        root_items: vec![FakeItem::list("Playlists")],
-        ..FakeLibrary::standard()
-    })
-    .await;
-    let core_id = core.core_id().await;
+async fn native_refusal_does_not_hide_extension_zones_or_claim_empty_results() {
+    let core = FakeRoonCore::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h = Harness::new(&core, None).await;
-    let worker = h.adapter.supplemental_worker(core_id.clone()).unwrap();
-    h.coordinator
-        .register_companion("roon", worker.clone())
-        .await;
-    h.coordinator.start_enabled(&h.extension).await.unwrap();
-    eventually("Core-confirmed empty collection", async || {
-        h.aggregate.roon_supplemental().await
-            == Some(RoonSupplementalObservation::SavedPlaylists {
-                core_id: core_id.clone(),
-                total_rows: 0,
-                rows: vec![],
-            })
-    })
-    .await;
-
-    worker.stop().await;
-    core.reject_next_browse().await;
-    h.coordinator
-        .start_adapter_and_track(worker.as_ref())
-        .await
+    let worker = h
+        .adapter
+        .supplemental_worker(config(core.core_id().await, listener.local_addr().unwrap()))
         .unwrap();
-    eventually("Core-refused collection", async || {
-        h.aggregate.roon_supplemental().await
-            == Some(RoonSupplementalObservation::PlaylistsUnavailable {
-                core_id: core_id.clone(),
-            })
+    h.coordinator.register_companion("roon", worker).await;
+    h.coordinator.start_enabled(&h.extension).await.unwrap();
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    peer.write_all(b"ROON\x01\x81").await.unwrap();
+    drop(peer);
+    eventually("native refused, extension live", async || {
+        h.aggregate.get_zone(ZONE).await.is_some()
+            && matches!(
+                h.aggregate.roon_supplemental().await,
+                Some(RoonSupplementalObservation::Unavailable { .. })
+            )
     })
     .await;
-    assert_eq!(core.load_requests().await.len(), 2);
-    assert!(h.aggregate.get_zone(ZONE).await.is_some());
-    core.assert_no_unhandled_requests().await;
+    assert!(h
+        .commands
+        .request_roon_native(&h.aggregate, Request::Inventory, deadlines())
+        .await
+        .is_err());
+    core.disconnect().await;
+    eventually("revoke on core loss", async || {
+        h.aggregate.roon_supplemental().await
+            == Some(RoonSupplementalObservation::AwaitingPairedCore)
+            && h.aggregate.get_zone(ZONE).await.is_none()
+    })
+    .await;
     h.coordinator.stop_one(&h.extension).await;
 }
 
 #[tokio::test]
-async fn stopping_during_a_read_retires_without_waiting_for_the_core() {
+async fn stopping_during_native_connect_keeps_extension_browse_live() {
     let core = FakeRoonCore::start().await;
-    core.set_delay_for_load_level(0, Duration::from_secs(20))
-        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h = Harness::new(&core, None).await;
-    let worker = h.adapter.supplemental_worker(core.core_id().await).unwrap();
+    let worker = h
+        .adapter
+        .supplemental_worker(config(core.core_id().await, listener.local_addr().unwrap()))
+        .unwrap();
     h.coordinator
         .register_companion("roon", worker.clone())
         .await;
     h.coordinator.start_enabled(&h.extension).await.unwrap();
-    eventually("in-flight root load", async || {
-        !core.load_requests().await.is_empty()
-    })
-    .await;
-    // The extension's normal Browse session can finish while the supplemental load is pending.
-    let extension_browse = roon_api::browse::BrowseOpts {
+    let (_peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let opts = roon_api::browse::BrowseOpts {
         multi_session_key: Some("extension_browse".into()),
         pop_all: true,
         ..Default::default()
     };
-    let reply = tokio::time::timeout(Duration::from_secs(1), h.adapter.browse(extension_browse))
+    let reply = tokio::time::timeout(Duration::from_secs(1), h.adapter.browse(opts))
         .await
         .unwrap()
         .unwrap();
@@ -366,19 +480,6 @@ async fn stopping_during_a_read_retires_without_waiting_for_the_core() {
         .unwrap();
     assert_eq!(h.aggregate.roon_supplemental().await, None);
     assert!(h.aggregate.get_zone(ZONE).await.is_some());
-    assert_eq!(
-        core.browse_requests()
-            .await
-            .iter()
-            .filter(|request| {
-                request.body["multi_session_key"]
-                    .as_str()
-                    .is_some_and(|key| key.starts_with("supplemental_"))
-            })
-            .count(),
-        1,
-        "stop must prevent the next supplemental Browse step"
-    );
     h.coordinator.stop_one(&h.extension).await;
 }
 
@@ -402,13 +503,8 @@ async fn late_observations_cannot_restore_retired_or_replaced_core_context() {
             }],
         })
     };
-    let observation = |id: &str| {
-        Some(RoonSupplementalObservation::SavedPlaylists {
-            core_id: id.into(),
-            total_rows: 1,
-            rows: vec![id.into()],
-        })
-    };
+    let observation =
+        |id: &str| Some(RoonSupplementalObservation::Unavailable { core_id: id.into() });
     assert!(matches!(
         submit(1, 1, observation("old")).await.unwrap(),
         ProjectionCommit::Committed { .. }
