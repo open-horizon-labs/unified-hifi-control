@@ -2,6 +2,8 @@
 //!
 //! Connects to Roon Core via SOOD discovery and WebSocket protocol.
 
+pub mod supplemental;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use roon_api::{
@@ -1257,6 +1259,7 @@ pub struct RoonRuntimeBridge {
     publication: Arc<Mutex<u64>>,
     publication_gate: Arc<Semaphore>,
     pending: Arc<Mutex<Option<PendingRoonCommand>>>,
+    supplemental: Arc<supplemental::Pairing>,
 }
 
 struct PendingRoonCommand {
@@ -1338,6 +1341,7 @@ impl RoonRuntimeBridge {
             publication: Arc::new(Mutex::new(0)),
             publication_gate: Arc::new(Semaphore::new(1)),
             pending: Arc::new(Mutex::new(None)),
+            supplemental: Arc::new(supplemental::Pairing::default()),
         }
     }
 
@@ -1533,6 +1537,14 @@ impl RoonAdapter {
             state_path: get_roon_state_path(),
             image_flights: ImageFlights::default(),
         }
+    }
+
+    /// Compose the optional read-only worker for one owner-pinned Core. No connection is opened.
+    pub fn supplemental_worker(
+        &self,
+        core_id: String,
+    ) -> Option<Arc<dyn crate::adapters::Startable>> {
+        supplemental::Worker::build(self, core_id)
     }
 
     /// Test seam (issue #554): point this adapter's pairing-state persistence at a
@@ -4763,6 +4775,9 @@ async fn run_roon_loop(
     let queue_notify = state.read().await.queue_notify.clone();
     handles.spawn(async move {
         let mut active_queue: Option<ActiveQueueRead> = None;
+        let mut supplemental_registration: Option<supplemental::Registration> = None;
+        let mut sole_core_id = None;
+        let mut multiple_cores = false;
         loop {
             let queue_deadline = active_queue.as_ref().map(|active| active.request.deadline);
             // Use select! to allow cancellation and handle channel close
@@ -4829,9 +4844,24 @@ async fn run_roon_loop(
             };
 
             match event {
+                CoreEvent::Discovered(_, _)
+                    if runtime_bridge_for_events.as_ref().is_some_and(|bridge| bridge.supplemental.enabled()) =>
+                {
+                    // The SDK does not tag parsed Browse replies with a connection identity.
+                    // Once it multiplexes Cores, request IDs alone cannot establish provenance.
+                    if sole_core_id.is_some() {
+                        multiple_cores = true;
+                        supplemental_registration.take();
+                    } else {
+                        sole_core_id = msg.as_ref().and_then(|(raw, _)| {
+                            raw["body"]["core_id"].as_str().map(str::to_owned)
+                        });
+                    }
+                }
                 CoreEvent::Registered(mut core, token) => {
+                    supplemental_registration.take();
                     if let Some(history) = history.as_mut() {
-                        history.registered(token);
+                        history.registered(token.clone());
                     }
                     let core_name = core.display_name.clone();
                     let core_version = core.display_version.clone();
@@ -4889,6 +4919,14 @@ async fn run_roon_loop(
                         tracing::info!("Roon Browse service available");
                     }
 
+                    if !multiple_cores {
+                        if let (Some(bridge), Some(id)) = (&runtime_bridge_for_events, sole_core_id.as_deref()) {
+                            supplemental_registration = bridge.supplemental.registered(
+                                &shutdown_for_events, id, &token, msg.as_ref(), browse,
+                            );
+                        }
+                    }
+
                     // Publish connected event (after lock released)
                     bus_for_events.publish(BusEvent::RoonConnected {
                         core_name: core_name.clone(),
@@ -4896,8 +4934,9 @@ async fn run_roon_loop(
                     });
                 }
                 CoreEvent::Lost(mut core) => {
-                    // Revoke before waiting on queue cleanup or extension callbacks.
+                    // Revoke both independent reads before waiting on extension callbacks.
                     drop(history.take());
+                    supplemental_registration.take();
                     if let Some(active) = active_queue.take() {
                         active.finish(Err(anyhow::anyhow!("Roon disconnected during queue read"))).await;
                     }
@@ -4959,6 +4998,11 @@ async fn run_roon_loop(
                     Parsed::RoonState(roon_state) => {
                         if let Some(history) = history.as_ref() {
                             history.pairing(&roon_state);
+                        }
+                        if supplemental_registration.as_ref().is_some_and(|registration| {
+                            !registration.still_paired(&roon_state)
+                        }) {
+                            supplemental_registration.take();
                         }
                         // Persist pairing state to data directory
                         if let Err(e) = RoonApi::save_roon_state(&state_path_for_events, roon_state)
@@ -5296,6 +5340,7 @@ async fn run_roon_loop(
                 }
             }
         }
+        drop(supplemental_registration);
         if let Some(active) = active_queue.take() {
             active.finish(Err(anyhow::anyhow!("Roon queue read interrupted"))).await;
         }

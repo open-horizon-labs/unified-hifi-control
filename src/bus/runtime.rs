@@ -15,6 +15,7 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::adapters::hqplayer::outputs::{HqpOutputCommandRequest, HqpOutputProjection};
 use crate::adapters::hqplayer::{HqpAdvancedOptionsSnapshot, HqpNativeObservation, HqpProfile};
+use crate::adapters::roon::supplemental::RoonSupplementalObservation;
 
 use super::{Command, PrefixedZoneId, Zone};
 
@@ -628,6 +629,8 @@ pub enum ProjectionPayload {
     /// Private, profile-scoped snapshot. None revokes a previous read; an empty
     /// snapshot means the authorised Core returned no resolvable plays.
     RoonHistory(Option<Arc<Vec<crate::adapters::roon::history::RoonHistoryPlay>>>),
+    /// Supplemental Core-scoped data, or retirement of only the supplemental projection.
+    RoonSupplemental(Option<RoonSupplementalObservation>),
     /// A provider has authoritatively retired one zone.  Like [`Self::Zone`], this stays on the
     /// private reliable ingress so observers never mutate the aggregator through lossy broadcast
     /// events.  The aggregator emits the compatibility notification only after the removal commits.
