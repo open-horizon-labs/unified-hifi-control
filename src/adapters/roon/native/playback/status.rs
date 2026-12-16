@@ -108,6 +108,30 @@ fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
         "two_line":{"line1":line(title),"line2":line(&names)},
         "three_line":{"line1":line(title),"line2":line(&names),"line3":line(album_name)},
     });
+    if now {
+        out["title"] = json!(title);
+        out["artist"] = json!(names);
+        out["album"] = json!(album_name);
+        out["duration_seconds"] = out["length"].clone();
+        out["year"] = field(album, "Year").as_u64().into();
+        out["label"] = field(album, "Label").as_str().into();
+        out["genres"] = json!(items(g, field(album, "Genres"), 20)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>());
+        let mut credits = Vec::new();
+        for credit in items(g, field(t, "Credits"), 23)?.iter() {
+            let c = fields(g, credit)?;
+            let performer = field(c, "Performer");
+            if performer.is_null() {
+                continue;
+            }
+            if let Some(name) = field(fields(g, performer)?, "Name").as_str() {
+                credits.push(json!({"name": name, "role": field(c, "Type").as_u64()}));
+            }
+        }
+        out["credits"] = Value::Array(credits);
+    }
     let image = field(album, "Image");
     if !image.is_null() {
         if let Some((key, _)) = field(fields(g, image)?, "Url")

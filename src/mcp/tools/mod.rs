@@ -37,6 +37,7 @@ pub mod zones;
 use rust_mcp_sdk::schema::Tool;
 use rust_mcp_sdk::tool_box;
 
+pub use crate::music_actions::HifiMusicTool;
 pub use apple_music::HifiAppleMusicTool;
 pub use capabilities::HifiCapabilitiesTool;
 pub use collections::HifiCollectionsTool;
@@ -94,7 +95,8 @@ tool_box!(
         HifiMusicDetailsTool,
         // Appended by #774 (alpha): playback devices linked to zones.
         HifiDevicesTool,
-        HifiListeningHistoryTool
+        HifiListeningHistoryTool,
+        HifiMusicTool
     ]
 );
 
@@ -127,6 +129,7 @@ pub fn static_name(name: &str) -> Option<&'static str> {
         "hifi_apple_music" => "hifi_apple_music",
         "hifi_devices" => "hifi_devices",
         "hifi_listening_history" => "hifi_listening_history",
+        "hifi_music" => "hifi_music",
         "hifi_collections" => "hifi_collections",
         "hifi_zone_group" => "hifi_zone_group",
         "hifi_hqplayer_outputs" => "hifi_hqplayer_outputs",
@@ -150,6 +153,7 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
         "hifi_hqplayer_status" | "hifi_hqplayer_profiles" => &["zone_id"],
         "hifi_now_playing" => &["zone_id"],
         "hifi_music_details" => &["zone_id", "language"],
+        "hifi_music" => &["zone_id", "action", "args_json"],
         "hifi_listening_history" => &[
             "zone_id",
             "provider",

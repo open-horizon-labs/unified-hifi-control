@@ -284,6 +284,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
 | `hifi_play_ref` | Play or queue an exact search result |
 | `hifi_queue` | Read the current provider queue (including Roon); edit Music Assistant queues |
+| `hifi_music` | Discover and use room-specific music actions, including exact playback, catalog, credits, favorites, Listen Later, playlists and queue controls |
 | `hifi_spotify` | Access Spotify playlists/liked tracks and create/edit playlists |
 | `hifi_status` | Overall bridge status |
 | `hifi_hqplayer_status` | HQPlayer Embedded status and pipeline |
@@ -293,7 +294,15 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 *Spotify is a controller for existing Spotify Connect devices, not a receiver. Spotify search, exact play/queue-add, queue read, playlists, liked tracks, repeat, and shuffle require the corresponding OAuth scopes. New Development Mode applications cannot use the removed categories, featured-playlists, or new-releases browse endpoints; UHC defaults to that mode. Existing Extended Quota applications can explicitly retain those legacy browse calls with `UHC_SPOTIFY_QUOTA_MODE=extended`. Spotify exposes no active-queue jump/reorder/remove/clear/transfer operations, and Transfer Playback selects one device rather than synchronizing a multiroom group. Transport controls work with all enabled adapters.*
 
-Roon queue reads return a fresh snapshot of up to 50 items using Roon's transport queue subscription. `truncated: true` means more items were omitted; `total` is then `null` because the subscription does not supply the full count. An empty queue returns an empty list; disconnection or timeout returns an error. Roon queue jump and mutations remain unavailable.
+`hifi_queue` reads up to 50 items using Roon's extension subscription. `truncated: true` means more items were omitted and `total` is unknown. For queue edits use `hifi_music` instead.
+
+### Extended music controls
+
+`POST /api/music` and `hifi_music` accept the same request. Start with `{"zone_id":"roon:room","action":"capabilities"}` using a real ID from `hifi_zones`. The `read` and `write` lists are authoritative for this tool. `guide` describes arguments; `standard_tools` describes the separate baseline tools. For example: `{"zone_id":"roon:room","action":"search","args_json":"{\"query\":\"Keith Jarrett\"}"}`. Pass the arguments as JSON text. Reads can still require provider authorization or HiPhi pairing.
+
+For the optional native Roon connection, set `UHC_ROON_NATIVE_CORE_ID` to the paired Core ID and `UHC_ROON_NATIVE_HOST` to its LAN IP (TCP 9332). For non-UUID Core IDs supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits). Native mutations require `UHC_ROON_NATIVE_WRITES=1`. Enabling them lets trusted controllers edit playback and collections. Standard extension controls remain available independently.
+
+Use `profiles` to find the listener's `id` for `profile_id`. Copy `item_ref`, `playlist_ref` or `queue_ref` from fresh results in the same zone. Use `queue_revision` with its matching `queue_ref`; `queue_clear` keeps the current item. Refresh after a reconnect or concurrent edit. An accepted write is not confirmation: check state before acting again. Do not retry a timed-out mutation blindly.
 
 **The local MCP endpoint is unauthenticated by default.** Only expose it to people and clients you trust with playback and listening history. To require [controller authentication](docs/controller-auth.md), set `UHC_REQUIRE_CONTROLLER_AUTH=1`. See [Security and Network Exposure](#security-and-network-exposure).
 

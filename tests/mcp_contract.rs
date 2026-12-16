@@ -271,8 +271,12 @@ impl TestApp {
     }
 
     fn with_state(state: AppState) -> Self {
-        // Exactly the three MCP routes from main.rs, nothing else.
+        // The MCP routes and the HTTP mirror for music-action parity.
         let router = Router::new()
+            .route(
+                "/api/music",
+                post(unified_hifi_control::api::browse::music_handler),
+            )
             .route("/mcp", get(mcp::handle_mcp_get))
             .route("/mcp", post(mcp::handle_mcp_post))
             .route("/mcp", delete(mcp::handle_mcp_delete))
@@ -489,6 +493,23 @@ fn result_text(result: &Value) -> String {
 /// [`tools_list_order_is_pinned`], so order and content fail independently.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
+async fn music_actions_require_a_visible_target() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    let result = app
+        .call_tool(
+            "hifi_music",
+            serde_json::json!({"zone_id":"roon:missing","action":"capabilities"}),
+        )
+        .await;
+    assert_eq!(
+        result["structuredContent"]["outcome"], "invalid",
+        "{result}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
 async fn tools_list_matches_fixture() {
     let _settings = SettingsFixture::with_hqplayer(true);
     let app = TestApp::new().await;
@@ -501,8 +522,8 @@ async fn tools_list_matches_fixture() {
 
     assert_eq!(
         tools.len(),
-        22,
-        "expected 22 tools with HQPlayer enabled, got {}: {:?}",
+        23,
+        "expected 23 tools with HQPlayer enabled, got {}: {:?}",
         tools.len(),
         tool_names(tools)
     );
@@ -575,6 +596,7 @@ async fn tools_list_order_is_pinned() {
             "hifi_music_details",
             "hifi_devices",
             "hifi_listening_history",
+            "hifi_music",
         ],
         "tools/list order follows the tool_box! list in src/mcp/tools/mod.rs. \
          APPEND new tools rather than inserting, so this assertion grows by one \
@@ -625,6 +647,7 @@ async fn hqplayer_tools_filtered_when_adapter_disabled() {
             "hifi_music_details",
             "hifi_devices",
             "hifi_listening_history",
+            "hifi_music",
         ],
         "HQPlayer disabled must yield exactly the non-HQPlayer tools, in order"
     );
@@ -792,6 +815,10 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     ("hifi_now_playing", &[("zone_id", true)]),
+    (
+        "hifi_music",
+        &[("zone_id", true), ("action", true), ("args_json", false)],
+    ),
     (
         "hifi_listening_history",
         &[
@@ -5727,6 +5754,57 @@ async fn populated_payloads_survive_sse_framing() {
 /// declaration order is `zone_id, zone_name, state, volume, is_muted`, which is
 /// *not* alphabetical, so rendering the text from `serde_json::to_value` would
 /// change these bytes.
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn music_actions_match_across_http_and_mcp_without_native_control() {
+    let h = LmsHarness::start().await;
+    for action in ["capabilities", "now_playing", "queue_clear"] {
+        let args = json!({"zone_id":h.zone_id(),"action":action});
+        let result = h.app.call_tool("hifi_music", args.clone()).await;
+        let body = h
+            .app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(args.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let http: Value = serde_json::from_slice(
+            &axum::body::to_bytes(body.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(http, result["structuredContent"]);
+        assert_eq!(
+            http["outcome"],
+            if action == "queue_clear" {
+                "unsupported"
+            } else {
+                "ok"
+            },
+            "{http}"
+        );
+        if action == "capabilities" {
+            assert!(http["data"]["read"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("search")));
+            assert!(!http["data"]["write"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("queue_clear")));
+        }
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
 async fn populated_zone_payload_keeps_declaration_order_in_the_text() {

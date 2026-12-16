@@ -1,6 +1,6 @@
 {
   "hifi_apple_music": {
-    "description": "Apple Music content via a paired companion; authorization stays on-device. For exact playback use hifi_search/hifi_play_ref. Feedback must be explicit; never infer dislike from skips.",
+    "description": "Paired Apple Music companion. Feedback must be explicit; never infer dislike from skips.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -140,7 +140,7 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Check support: supported = wired; unsupported = protocol limit, do not retry; not_implemented = UHC gap (tracked_by). Check has_volume_control separately for device volume.",
+    "description": "Base support by provider; check has_volume_control per device. Use hifi_music action=capabilities for live extensions.",
     "inputSchema": {
       "properties": {
         "zone_id": {
@@ -155,7 +155,7 @@
     }
   },
   "hifi_collections": {
-    "description": "Browse Roon/LMS/Music Assistant libraries, playlists, favorites and live radio. Navigate via location/path; play refs via hifi_play_ref. For Spotify/Apple Music use provider tools.",
+    "description": "Roon/LMS/Music Assistant libraries, playlists, favorites and radio. Play via hifi_play_ref.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -210,7 +210,7 @@
     }
   },
   "hifi_control": {
-    "description": "Control zone transport or volume. Check hifi_capabilities for provider support. Linked-zone volume controls the linked device.",
+    "description": "Transport and volume. Linked zones adjust device volume.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -237,7 +237,7 @@
     }
   },
   "hifi_devices": {
-    "description": "Inspect amplifiers/receivers, link zones, or control power, input, and volume. Linking redirects zone volume to the device. Inputs switch only on select_input; success requires device confirmation. Diagnostics stay local; report returns a redacted preview for the user to submit.",
+    "description": "Amplifiers/receivers. Linking redirects zone volume. Only select_input changes inputs. Require device confirmation. Reports stay local until submitted.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -686,13 +686,45 @@
       "type": "object"
     }
   },
+  "hifi_music": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Extended music controls. Discover actions and arguments per zone.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "capabilities first.",
+          "type": "string"
+        },
+        "args_json": {
+          "description": "JSON object as text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "From hifi_zones.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action"
+      ],
+      "type": "object"
+    }
+  },
   "hifi_music_details": {
     "annotations": {
       "destructiveHint": false,
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Read HiPhi Cloud source facts with provenance and attribution for current music; requires Cloud pairing. The first read can be slow. Check identity and stale/partial results; never present ambiguous candidate facts as certain.",
+    "description": "Paired HiPhi Cloud source facts with provenance and attribution; first read can be slow. Never present ambiguous candidate facts as certain.",
     "inputSchema": {
       "properties": {
         "language": {
@@ -794,7 +826,7 @@
     }
   },
   "hifi_queue": {
-    "description": "Read queues (Roon: first 50, truncation flagged); edit Music Assistant with readback. Transfer between Music Assistant zones. Add via hifi_play_ref or hifi_play action=queue.",
+    "description": "Read queues (Roon: first 50); edit/transfer Music Assistant. For extended queue edits see hifi_music.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -867,7 +899,7 @@
     }
   },
   "hifi_spotify": {
-    "description": "Spotify playlists and saved tracks; writes need matching scopes. Browse requires Extended Quota (UHC_SPOTIFY_QUOTA_MODE=extended); unavailable in Development Mode. Search/play with hifi_search/hifi_play_ref.",
+    "description": "Spotify playlists and saved tracks; writes need scopes. Browse requires Extended Quota (UHC_SPOTIFY_QUOTA_MODE=extended).",
     "inputSchema": {
       "properties": {
         "action": {

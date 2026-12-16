@@ -99,7 +99,7 @@ pub fn collections_tabs_for_zone(zone_id: &str) -> Vec<&'static str> {
 
 #[mcp_tool(
     name = "hifi_collections",
-    description = "Browse Roon/LMS/Music Assistant libraries, playlists, favorites and live radio. Navigate via location/path; play refs via hifi_play_ref. For Spotify/Apple Music use provider tools."
+    description = "Roon/LMS/Music Assistant libraries, playlists, favorites and radio. Play via hifi_play_ref."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiCollectionsTool {

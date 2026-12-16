@@ -76,7 +76,7 @@ use serde::{Deserialize, Serialize};
 /// Control playback across the shared adapters, including direct HQPlayer zones.
 #[mcp_tool(
     name = "hifi_control",
-    description = "Control zone transport or volume. Check hifi_capabilities for provider support. Linked-zone volume controls the linked device."
+    description = "Transport and volume. Linked zones adjust device volume."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiControlTool {

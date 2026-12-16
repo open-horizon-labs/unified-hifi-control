@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 /// Discover what each zone's provider can and cannot do
 #[mcp_tool(
     name = "hifi_capabilities",
-    description = "Check support: supported = wired; unsupported = protocol limit, do not retry; not_implemented = UHC gap (tracked_by). Check has_volume_control separately for device volume.",
+    description = "Base support by provider; check has_volume_control per device. Use hifi_music action=capabilities for live extensions.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

@@ -61,6 +61,7 @@ impl HifiMcpHandler {
 
         match tool {
             HifiTools::HifiZonesTool(_) => tools::zones::handle_zones(state).await,
+            HifiTools::HifiMusicTool(args) => crate::music_actions::handle_music(state, args).await,
             HifiTools::HifiNowPlayingTool(args) => {
                 tools::zones::handle_now_playing(state, args).await
             }

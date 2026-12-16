@@ -64,6 +64,14 @@ pub async fn collections_handler(
     envelope_response(handle_collections(&state, args).await)
 }
 
+/// Shares the discovery, scope, reference and mutation checks of `hifi_music`.
+pub async fn music_handler(
+    State(state): State<AppState>,
+    Json(args): Json<crate::music_actions::HifiMusicTool>,
+) -> (StatusCode, Json<Value>) {
+    envelope_response(crate::music_actions::handle_music(&state, args).await)
+}
+
 /// `POST /api/queue` -- read, jump, reorder, remove, clear, or transfer a
 /// zone's queue. Same verb vocabulary as the `hifi_queue` MCP tool.
 pub async fn queue_handler(

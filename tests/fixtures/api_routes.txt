@@ -116,6 +116,7 @@ POST /api/hiphi/pairing/complete
 POST /api/hiphi/pairing/initiate
 POST /api/hiphi/pairing/prepare
 POST /api/mqtt/configure
+POST /api/music
 POST /api/play_ref
 POST /api/providers/{provider}/configure
 POST /api/providers/{provider}/oauth/revoke

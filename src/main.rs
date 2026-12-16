@@ -1146,6 +1146,7 @@ mod server {
             // /roon/image and /now_playing/image but resolves an opaque ref
             // minted by hifi_collections instead of a live zone's own state.
             .route("/api/collections/image", get(api::collections_image_handler))
+            .route("/api/music", post(api::browse::music_handler))
             .route("/api/queue", post(api::browse::queue_handler))
             .route("/api/play_ref", post(api::browse::play_ref_handler))
             .route("/api/search", post(api::browse::search_handler))
