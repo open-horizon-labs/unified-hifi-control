@@ -46,6 +46,12 @@ struct PairedCore {
     id: String,
     browse: Option<Browse>,
     revoked: CancellationToken,
+    pending: Mutex<Option<PendingReply>>,
+}
+
+struct PendingReply {
+    session: String,
+    sender: oneshot::Sender<(usize, Parsed)>,
 }
 
 /// Lives only as long as the extension event loop owns this registration.
@@ -55,6 +61,41 @@ pub(super) struct Registration {
 }
 
 impl Registration {
+    /// Route only the worker's unique Browse session. Ordinary extension calls retain their
+    /// existing reply path. The SDK's raw request ID is checked again by the initiating read.
+    pub(super) async fn route_reply(&self, raw: &Value, message: Parsed) -> Option<Parsed> {
+        let session = match &message {
+            Parsed::BrowseResult(_, session) | Parsed::LoadResult(_, session) => session.as_deref(),
+            Parsed::Error(
+                RoonApiError::BrowseInvalidItemKey((_, session))
+                | RoonApiError::BrowseInvalidLevels((_, session))
+                | RoonApiError::BrowseUnexpectedError((_, session))
+                | RoonApiError::BrowseZoneNotFound((_, session)),
+            ) => session.as_deref(),
+            _ => None,
+        };
+        if let (Some(session), Some(id)) = (session, moo_request_id(raw)) {
+            if session.starts_with("supplemental_") {
+                let reply = {
+                    let mut pending = self.core.pending.lock().await;
+                    if pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.session == session)
+                    {
+                        pending.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(reply) = reply {
+                    let _ = reply.sender.send((id, message));
+                    return None;
+                }
+            }
+        }
+        Some(message)
+    }
+
     pub(super) fn still_paired(&self, state: &roon_api::RoonState) -> bool {
         state.paired_core_id.as_ref() == Some(&self.core.id)
             && state.tokens.contains_key(&self.core.id)
@@ -107,6 +148,7 @@ impl Pairing {
             id: id.to_owned(),
             browse,
             revoked: shutdown.child_token(),
+            pending: Mutex::new(None),
         });
         if let Some(previous) = sender.send_replace(Some(core.clone())) {
             previous.revoked.cancel();
@@ -119,9 +161,9 @@ impl Pairing {
 }
 
 pub(super) struct Worker {
-    state: Arc<RwLock<RoonState>>,
     bridge: Arc<RoonRuntimeBridge>,
     pin: String,
+    lifecycle: Semaphore,
     run: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
 }
 
@@ -137,14 +179,15 @@ impl Worker {
             .set(watch::channel(None).0)
             .ok()?;
         Some(Arc::new(Self {
-            state: adapter.state.clone(),
             bridge,
             pin,
+            lifecycle: Semaphore::new(1),
             run: Mutex::new(None),
         }))
     }
 
     async fn start_internal(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle.acquire().await?;
         let mut run = self.run.lock().await;
         if run.is_some() {
             return Ok(());
@@ -159,7 +202,6 @@ impl Worker {
         let shutdown = CancellationToken::new();
         let cancel = shutdown.clone();
         let bridge = self.bridge.clone();
-        let state = self.state.clone();
         let pin = self.pin.clone();
         let task = tokio::spawn(async move {
             while !cancel.is_cancelled() {
@@ -181,12 +223,11 @@ impl Worker {
                     {
                         break;
                     }
-                    let observed =
-                        read_playlists(&state, &core, &cancel)
-                            .await
-                            .unwrap_or_else(|| RoonSupplementalObservation::PlaylistsUnavailable {
-                                core_id: core.id.clone(),
-                            });
+                    let observed = read_playlists(&core, &cancel).await.unwrap_or_else(|| {
+                        RoonSupplementalObservation::PlaylistsUnavailable {
+                            core_id: core.id.clone(),
+                        }
+                    });
                     if cancel.is_cancelled() || core.revoked.is_cancelled() {
                         continue;
                     }
@@ -226,8 +267,13 @@ impl Worker {
     }
 
     async fn stop_internal(&self) {
-        let mut run = self.run.lock().await;
-        if let Some((cancel, task)) = run.take() {
+        // Serialize replacement across the join, but take the handle out of the data lock
+        // before waiting for the task or its final ordered projection acknowledgement.
+        let Ok(_lifecycle) = self.lifecycle.acquire().await else {
+            return;
+        };
+        let run = self.run.lock().await.take();
+        if let Some((cancel, task)) = run {
             cancel.cancel();
             if let Err(error) = task.await {
                 tracing::warn!(%error, "Roon supplemental worker did not stop cleanly");
@@ -269,7 +315,6 @@ async fn publish(
 }
 
 async fn read_playlists(
-    state: &RwLock<RoonState>,
     core: &PairedCore,
     stop: &CancellationToken,
 ) -> Option<RoonSupplementalObservation> {
@@ -284,15 +329,11 @@ async fn read_playlists(
         };
         let session = &session;
         async move {
-            let result = request(
-                state,
-                core,
-                stop,
-                session,
-                |s| &mut s.pending_browses,
-                browse.browse(&opts),
-            )
-            .await?;
+            let Parsed::BrowseResult(result, _) =
+                request(core, stop, session, browse.browse(&opts)).await?
+            else {
+                return None;
+            };
             let list = result.list?;
             (result.action == BrowseAction::List
                 && result.is_error != Some(true)
@@ -310,15 +351,11 @@ async fn read_playlists(
         };
         let session = &session;
         async move {
-            let page = request(
-                state,
-                core,
-                stop,
-                session,
-                |s| &mut s.pending_loads,
-                browse.load(&opts),
-            )
-            .await?;
+            let Parsed::LoadResult(page, _) =
+                request(core, stop, session, browse.load(&opts)).await?
+            else {
+                return None;
+            };
             (page.offset == 0
                 && page.list.level == level
                 && page.list.hint != Some(ListHint::ActionList)
@@ -361,46 +398,30 @@ async fn read_playlists(
     })
 }
 
-type Pending<T> = HashMap<usize, (Option<String>, oneshot::Sender<Result<T>>)>;
-
-/// Reuse the extension's reply correlation, but never resolve the target through its mutable
-/// current Browse service. Register the waiter before allowing the callback to take the lock.
-async fn request<T>(
-    state: &RwLock<RoonState>,
+/// Arm the session before dispatch, without holding either the extension state lock or the
+/// reply slot across I/O. This worker performs only one request at a time per registration.
+async fn request(
     core: &PairedCore,
     stop: &CancellationToken,
     session: &str,
-    pending: impl Fn(&mut RoonState) -> &mut Pending<T>,
     send: impl Future<Output = Option<usize>>,
-) -> Option<T> {
+) -> Option<Parsed> {
     let deadline = tokio::time::Instant::now() + BROWSE_TIMEOUT;
-    let (reply, response) = oneshot::channel();
-    let id = tokio::select! {
-        biased;
-        _ = stop.cancelled() => return None,
-        _ = core.revoked.cancelled() => return None,
-        result = tokio::time::timeout(SEND_TIMEOUT, async {
-            let mut state = state.write().await;
-            let id = send.await?;
-            pending(&mut state).insert(id, (Some(session.to_owned()), reply));
-            Some(id)
-        }) => result.ok().flatten()?,
-    };
+    let (sender, response) = oneshot::channel();
+    *core.pending.lock().await = Some(PendingReply {
+        session: session.to_owned(),
+        sender,
+    });
     let result = tokio::select! {
         biased;
         _ = stop.cancelled() => None,
         _ = core.revoked.cancelled() => None,
-        result = timeout_at(deadline, response) => result.ok().and_then(Result::ok).and_then(Result::ok),
+        result = async {
+            let sent = tokio::time::timeout(SEND_TIMEOUT, send).await.ok()??;
+            let (received, parsed) = timeout_at(deadline, response).await.ok()?.ok()?;
+            (sent == received).then_some(parsed)
+        } => result,
     };
-    if result.is_none() {
-        let mut state = state.write().await;
-        let pending = pending(&mut state);
-        if pending
-            .get(&id)
-            .is_some_and(|(key, _)| key.as_deref() == Some(session))
-        {
-            pending.remove(&id);
-        }
-    }
+    core.pending.lock().await.take();
     result
 }

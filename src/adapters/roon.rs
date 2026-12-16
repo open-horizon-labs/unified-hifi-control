@@ -4994,6 +4994,14 @@ async fn run_roon_loop(
             // carries the `request_id` the browse/load result arms correlate on
             // (issue #416); before them it was discarded here.
             if let Some((raw_msg, parsed)) = msg {
+                let parsed = if let Some(registration) = supplemental_registration.as_ref() {
+                    let Some(parsed) = registration.route_reply(&raw_msg, parsed).await else {
+                        continue;
+                    };
+                    parsed
+                } else {
+                    parsed
+                };
                 match parsed {
                     Parsed::RoonState(roon_state) => {
                         if let Some(history) = history.as_ref() {

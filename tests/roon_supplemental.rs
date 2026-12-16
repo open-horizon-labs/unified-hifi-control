@@ -350,15 +350,34 @@ async fn stopping_during_a_read_retires_without_waiting_for_the_core() {
         !core.load_requests().await.is_empty()
     })
     .await;
+    // The extension's normal Browse session can finish while the supplemental load is pending.
+    let extension_browse = roon_api::browse::BrowseOpts {
+        multi_session_key: Some("extension_browse".into()),
+        pop_all: true,
+        ..Default::default()
+    };
+    let reply = tokio::time::timeout(Duration::from_secs(1), h.adapter.browse(extension_browse))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.list.unwrap().title, "Explore");
     tokio::time::timeout(Duration::from_secs(1), worker.stop())
         .await
         .unwrap();
     assert_eq!(h.aggregate.roon_supplemental().await, None);
     assert!(h.aggregate.get_zone(ZONE).await.is_some());
     assert_eq!(
-        core.browse_requests().await.len(),
+        core.browse_requests()
+            .await
+            .iter()
+            .filter(|request| {
+                request.body["multi_session_key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("supplemental_"))
+            })
+            .count(),
         1,
-        "stop must prevent the next Browse step"
+        "stop must prevent the next supplemental Browse step"
     );
     h.coordinator.stop_one(&h.extension).await;
 }
