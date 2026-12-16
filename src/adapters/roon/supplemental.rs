@@ -188,8 +188,7 @@ impl Worker {
 
     async fn start_internal(&self) -> Result<()> {
         let _lifecycle = self.lifecycle.acquire().await?;
-        let mut run = self.run.lock().await;
-        if run.is_some() {
+        if self.run.lock().await.is_some() {
             return Ok(());
         }
         let mut current = self
@@ -262,7 +261,7 @@ impl Worker {
             // even a delayed snapshot carrying a larger sequence from the previous Core.
             publish(&bridge, next_epoch(&bridge), 1, None).await;
         });
-        *run = Some((shutdown, task));
+        *self.run.lock().await = Some((shutdown, task));
         Ok(())
     }
 
