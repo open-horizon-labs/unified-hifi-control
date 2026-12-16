@@ -68,7 +68,10 @@ check_assistant_launch() (
     root=$(mktemp -d)
     trap 'rm -rf "$root"' EXIT
     mkdir "$root/config"
-    ln -s /usr/bin/env "$root/unified-hifi-control"
+    # Multicall coreutils selects the applet by argv[0]; a renamed symlink
+    # to env is not a portable substitute for invoking env by its own name.
+    printf '%s\n' '#!/bin/sh' 'exec /usr/bin/env' > "$root/unified-hifi-control"
+    chmod 700 "$root/unified-hifi-control"
     {
         # Wait for the launcher child to finish writing its environment before
         # checking the log, regardless of how the service script exits.
@@ -78,7 +81,10 @@ check_assistant_launch() (
     } > "$root/service"
     launch() {
         /usr/bin/env -i PATH=/usr/bin:/bin ROOT="$root" /bin/sh "$root/service" start >/dev/null
-        grep -Fqx "UHC_CONFIG_DIR=$root/config" "$root/unified-hifi-control-launcher.log"
+        grep -Fqx "UHC_CONFIG_DIR=$root/config" "$root/unified-hifi-control-launcher.log" || {
+            head -c 512 "$root/unified-hifi-control-launcher.log" >&2
+            exit 1
+        }
     }
     off() {
         launch
