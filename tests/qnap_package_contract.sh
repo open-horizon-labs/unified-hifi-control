@@ -60,6 +60,52 @@ for script in "${QNAP_DIR}/shared"/*.sh; do
     sh -n "$script" || fail "$(basename "$script") has invalid POSIX shell syntax"
 done
 
+# Exercise the service as installed: supply QTS's two getcfg answers and use
+# env in place of the daemon to observe what the child actually inherits.
+check_assistant_launch() (
+    set -eu
+    root=$(mktemp -d)
+    trap 'rm -rf "$root"' EXIT
+    mkdir "$root/config"
+    ln -s "$(type -P env)" "$root/unified-hifi-control"
+    {
+        echo 'getcfg() { case "$2" in Install_Path) echo "$ROOT";; Enable) echo TRUE;; esac; }'
+        sed -e 's|/sbin/getcfg|getcfg|g' -e '$i wait' "${QNAP_DIR}/shared/unified-hifi-control.sh"
+    } > "$root/service"
+    launch() {
+        env -i PATH="$PATH" ROOT="$root" sh "$root/service" start >/dev/null
+        grep -Fqx "UHC_CONFIG_DIR=$root/config" "$root/unified-hifi-control-launcher.log"
+    }
+    off() {
+        launch
+        if grep -q '^UHC_CHATGPT_' "$root/unified-hifi-control-launcher.log"; then
+            exit 1
+        fi
+    }
+    config="$root/config/assistant.env"
+    off
+    printf '%s\n' UHC_CHATGPT_ASSISTANT=1 UHC_CHATGPT_CALLBACK_PORT=1455 > "$config"
+    launch
+    grep -qx 'UHC_CHATGPT_ASSISTANT=1' "$root/unified-hifi-control-launcher.log"
+    grep -qx 'UHC_CHATGPT_CALLBACK_PORT=1455' "$root/unified-hifi-control-launcher.log"
+    mv "$config" "$root/other"
+    ln -s "$root/other" "$config"
+    off
+    unlink "$config"
+    for bad in 'UHC_CHATGPT_CALLBACK_PORT=0' 'UHC_CHATGPT_CALLBACK_PORT=65536' \
+               'UHC_CHATGPT_CALLBACK_PORT=$(touch executed)' 'UHC_BIND_ADDRESS=0.0.0.0'; do
+        printf '%s\n' UHC_CHATGPT_ASSISTANT=1 "$bad" > "$config"
+        off
+        test ! -e "$root/executed"
+    done
+    printf '%s\n' UHC_CHATGPT_ASSISTANT=1 UHC_CHATGPT_CALLBACK_PORT=1455 UHC_CHATGPT_CALLBACK_PORT=1456 > "$config"
+    off
+)
+check_assistant_launch
+if [[ $? != 0 ]]; then
+    fail "QNAP must pass only explicit, valid assistant settings and still start the bridge on error"
+fi
+
 # Keep the x86_64 package tied to the hardened static Linux artifact.  These
 # checks catch accidental ARM/host-binary substitutions before QDK packaging.
 assert_contains "$WORKFLOW" 'build-qnap-x64:' \

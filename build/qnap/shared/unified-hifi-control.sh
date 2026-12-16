@@ -80,6 +80,35 @@ load_hiphi_config() {
     done < "$HIPHI_ENV_FILE"
 }
 
+# A fixed loopback callback lets the owner forward both ports over SSH.
+# Never source the file or let an invalid optional feature stop LAN playback.
+load_assistant_config() {
+    ASSISTANT_FILE="${UHC_CONFIG_DIR}/assistant.env"
+    [ ! -L "$ASSISTANT_FILE" ] || return 1
+    [ -e "$ASSISTANT_FILE" ] || return 0
+    [ -f "$ASSISTANT_FILE" ] || return 1
+    ASSISTANT_ENABLED=
+    CALLBACK_PORT=
+    while IFS= read -r LINE || [ -n "$LINE" ]; do
+        case "$LINE" in
+            ''|'#'*) continue ;;
+            UHC_CHATGPT_ASSISTANT=1)
+                [ -z "$ASSISTANT_ENABLED" ] || return 1
+                ASSISTANT_ENABLED=1
+                ;;
+            UHC_CHATGPT_CALLBACK_PORT=*)
+                [ -z "$CALLBACK_PORT" ] || return 1
+                CALLBACK_PORT=${LINE#*=}
+                case "$CALLBACK_PORT" in ''|0*|*[!0-9]*|??????*) return 1 ;; esac
+                [ "$CALLBACK_PORT" -ge 1024 ] && [ "$CALLBACK_PORT" -le 65535 ] || return 1
+                ;;
+            *) return 1 ;;
+        esac
+    done < "$ASSISTANT_FILE" || return 1
+    [ -n "$ASSISTANT_ENABLED" ] && [ -n "$CALLBACK_PORT" ] || return 1
+    export UHC_CHATGPT_ASSISTANT=1 UHC_CHATGPT_CALLBACK_PORT="$CALLBACK_PORT"
+}
+
 # A PID file is only a hint: after a crash or reboot its numeric PID can be reused by an
 # unrelated process. Refuse to signal unless /proc still identifies the package binary.
 is_our_pid() {
@@ -105,6 +134,10 @@ case "$1" in
     cd "$QPKG_ROOT" || { echo "Failed to cd to $QPKG_ROOT"; exit 1; }
 
     load_hiphi_config || { echo "Failed to load HiPhi connector configuration"; exit 1; }
+    if ! load_assistant_config; then
+        unset UHC_CHATGPT_ASSISTANT UHC_CHATGPT_CALLBACK_PORT
+        echo "Invalid assistant.env; starting with ChatGPT disabled." >&2
+    fi
 
     # UHC owns daily rotation inside UHC_LOG_DIR. This small launcher file is
     # truncated on each start and captures only failures before logging starts.
