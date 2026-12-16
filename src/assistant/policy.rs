@@ -108,7 +108,7 @@ fn classify(name: &str, action: &str) -> Option<Effect> {
         (
             "hifi_apple_music",
             "catalog_search" | "library" | "playlists" | "playlist_tracks" | "recent"
-            | "recommendations" | "favorites" | "queue_plan" | "context",
+            | "recommendations" | "favorites" | "context",
         ) => Read,
         ("hifi_play", "play" | "queue" | "radio" | "")
         | ("hifi_play_ref", "play" | "queue" | "radio" | "next" | "")
@@ -120,7 +120,7 @@ fn classify(name: &str, action: &str) -> Option<Effect> {
             | "volume_set" | "volume_up" | "volume_down",
         )
         | ("hifi_devices", "control")
-        | ("hifi_apple_music", "play_next" | "queue_append") => Room,
+        | ("hifi_apple_music", "play_next" | "queue_append" | "queue_plan") => Room,
         ("hifi_devices", "link" | "unlink")
         | ("hifi_hqplayer_load_profile" | "hifi_hqplayer_set_pipeline", _)
         | ("hifi_hqplayer_output_control", "select" | "stop" | "route_remove") => Configure,
@@ -191,6 +191,15 @@ pub(super) fn prepare(
 }
 
 pub(super) async fn execute(state: &AppState, mut call: Call, confirmation: Option<&str>) -> Value {
+    if let Some(zone) = call.args.get("zone_id").and_then(Value::as_str) {
+        if !crate::zone_list::visible_zones(state)
+            .await
+            .iter()
+            .any(|known| known.zone_id == zone)
+        {
+            return refusal("That room is unavailable to the assistant.");
+        }
+    }
     if call.effect != Effect::Read {
         let Some(id) = confirmation else {
             return refusal("A local confirmation is required.");
@@ -223,20 +232,23 @@ pub(super) fn refusal(message: &'static str) -> Value {
     json!({"source":"assistant_policy", "outcome":"denied", "detail":message})
 }
 
-static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+static SECRET: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)\bbearer\s+\S+|\b(?:password|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|authorization|cookie)\s*[:=]\s*\S+",
     r"|\bsk-[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
     r"|\bhttps?://[^\s/@]+:[^\s/@]+@[^\s]+|-----BEGIN [^-]*PRIVATE KEY-----"
-)).expect("static credential pattern")
+)).ok()
 });
 
 pub(super) fn sensitive(text: &str) -> bool {
-    SECRET.is_match(text)
+    SECRET.as_ref().is_none_or(|pattern| pattern.is_match(text))
 }
 
 pub(super) fn safe_text(text: &str) -> String {
-    SECRET.replace_all(text, "[redacted]").into_owned()
+    SECRET.as_ref().map_or_else(
+        || "[redacted]".into(),
+        |pattern| pattern.replace_all(text, "[redacted]").into_owned(),
+    )
 }
 
 fn contains_secret(value: &Value) -> bool {
@@ -363,6 +375,18 @@ mod tests {
             json!({"action":"future_write"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn apple_queue_plan_is_a_write_even_without_a_confirm_parameter() {
+        let plan = json!({"action":"queue_plan", "zone_id":"roon:a", "items":["ref1"]});
+        assert!(prepare_call(Access::Read, "hifi_apple_music", plan.clone()).is_err());
+        assert_eq!(
+            prepare_call(Access::Control, "hifi_apple_music", plan)
+                .unwrap()
+                .effect,
+            Effect::Room
+        );
     }
 
     #[test]

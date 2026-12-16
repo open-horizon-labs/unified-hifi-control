@@ -298,15 +298,37 @@ The MCP endpoint is unauthenticated like the rest of the bridge — see [Securit
 
 ### Built-in ChatGPT assistant (preview)
 
-For a single-user local installation, start UHC with
-`UHC_CHATGPT_ASSISTANT=1` and `UHC_BIND_ADDRESS=127.0.0.1`. Open the bridge in
-a browser **on the same machine**, at `http://127.0.0.1:8088` (use your port),
-then choose **Settings → ChatGPT assistant**. Unlock UHC with its existing
-owner token and choose **Continue with ChatGPT**. Only the user should open
-OpenAI's consent page. Eligible users can use their own ChatGPT plan, without
-an API key or an external MCP setup. Do not expose this runtime through a
-proxy, shared account, or tunnel. The OAuth connection ends when UHC restarts;
-UHC retains the locally issued registration, not the access or refresh token.
+Eligible users can use their own ChatGPT plan without an API key or external
+MCP setup. Unlock UHC with its existing owner token, then choose **Settings →
+ChatGPT assistant → Continue with ChatGPT**. Only the user should open OpenAI's
+consent page. UHC keeps the issued registration on disk; the OAuth connection
+does not survive a UHC restart.
+
+- **Browser on the UHC host:** Start UHC with `UHC_CHATGPT_ASSISTANT=1` and
+  `UHC_BIND_ADDRESS=127.0.0.1`, then open `http://127.0.0.1:8088` in the
+  browser (use your UHC port). UHC picks an available loopback callback port.
+- **Owner's laptop and QNAP:** On the single-user NAS you control, create
+  `config/assistant.env` under `QPKG_ROOT` with the two lines below and restart
+  the package. Ordinary LAN playback can keep using the LAN address. For
+  ChatGPT, open both loopback forwards through one SSH connection from your
+  laptop, then open `http://127.0.0.1:8088` in your laptop browser.
+
+```sh
+UHC_CHATGPT_ASSISTANT=1
+UHC_CHATGPT_CALLBACK_PORT=1455
+```
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:8088:127.0.0.1:8088 \
+  -L 127.0.0.1:1455:127.0.0.1:1455 user@nas
+```
+
+Use the same two ports on both ends; the callback port must be free and
+different from UHC's HTTP port. Only loopback is accepted for the assistant and
+OAuth callback, never a LAN URL, HA ingress or HTTP proxy. Keep the SSH
+connection open during sign-in and usage. Do not share this UHC owner session
+or use the assistant on a shared or managed runtime.
 
 The assistant sends the request and relevant, filtered tool results to OpenAI,
 which may include room names, listening activity, and configuration. Do not

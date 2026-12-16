@@ -55,6 +55,27 @@ pub(crate) struct AssistantOwner {
     expires_at: u64,
 }
 
+pub(crate) enum AssistantAuthError {
+    MissingOwner,
+    Csrf,
+}
+
+impl IntoResponse for AssistantAuthError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::MissingOwner => unauthorized(),
+            Self::Csrf => (
+                StatusCode::FORBIDDEN,
+                Json(AuthError {
+                    error: "Controller request is not authorized",
+                    code: "csrf_failed",
+                }),
+            )
+                .into_response(),
+        }
+    }
+}
+
 impl AssistantOwner {
     pub(crate) fn expired(self) -> bool {
         self.expires_at <= now_secs()
@@ -184,18 +205,14 @@ impl ControllerAuthState {
         &self,
         headers: &HeaderMap,
         write: bool,
-    ) -> Result<AssistantOwner, Response> {
-        let token = session_cookie(headers).ok_or_else(unauthorized)?;
-        let session = self.session(headers).await.ok_or_else(unauthorized)?;
+    ) -> Result<AssistantOwner, AssistantAuthError> {
+        let token = session_cookie(headers).ok_or(AssistantAuthError::MissingOwner)?;
+        let session = self
+            .session(headers)
+            .await
+            .ok_or(AssistantAuthError::MissingOwner)?;
         if write && (!same_origin(headers) || !csrf_matches(headers, &session.csrf)) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(AuthError {
-                    error: "Controller request is not authorized",
-                    code: "csrf_failed",
-                }),
-            )
-                .into_response());
+            return Err(AssistantAuthError::Csrf);
         }
         Ok(AssistantOwner {
             session: hash_token(token),
@@ -562,6 +579,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap()
+                .into_response()
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -575,6 +593,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap()
+                .into_response()
                 .status(),
             StatusCode::FORBIDDEN
         );
@@ -594,6 +613,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap()
+                .into_response()
                 .status(),
             StatusCode::FORBIDDEN
         );

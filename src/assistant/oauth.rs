@@ -2,6 +2,7 @@
 //! listener is not part of UHC's main router and never receives its owner cookie.
 
 use std::{
+    future::IntoFuture,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -52,7 +53,7 @@ struct Registration {
 #[derive(Deserialize)]
 struct Grant {
     access_token: String,
-    refresh_token: Option<String>,
+    refresh_token: String,
     id_token: Option<String>,
     expires_in: u64,
     token_type: String,
@@ -67,15 +68,11 @@ struct Session {
     expires: Instant,
 }
 
-struct Pending {
-    cancel: CancellationToken,
-    job: JoinHandle<Result<Session, &'static str>>,
-}
+struct Pending(JoinHandle<Result<Session, &'static str>>);
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        self.job.abort();
+        self.0.abort();
     }
 }
 
@@ -99,13 +96,8 @@ impl OAuth {
     }
 
     pub(super) async fn status(&mut self) -> (Connection, Option<String>, Option<&'static str>) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|attempt| attempt.job.is_finished())
-        {
-            let mut attempt = self.pending.take().expect("finished attempt");
-            match (&mut attempt.job).await {
+        if let Some(mut attempt) = self.pending.take_if(|attempt| attempt.0.is_finished()) {
+            match (&mut attempt.0).await {
                 Ok(Ok(session)) => {
                     self.session = Some(session);
                     self.state = Connection::Connected;
@@ -132,6 +124,7 @@ impl OAuth {
         &mut self,
         http: &reqwest::Client,
         different: bool,
+        callback_port: u16,
     ) -> Result<String, &'static str> {
         self.status().await;
         if self.pending.is_some() || self.session.is_some() {
@@ -139,9 +132,15 @@ impl OAuth {
         }
         let local = load_or_create(&self.path)
             .map_err(|_| "Could not open local ChatGPT registration storage.")?;
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, callback_port))
             .await
-            .map_err(|_| "Could not start the local sign-in listener.")?;
+            .map_err(|_| {
+                if callback_port == 0 {
+                    "Could not start the local sign-in listener."
+                } else {
+                    "Could not bind the configured ChatGPT callback port. Free the port or update both SSH forwards and UHC."
+                }
+            })?;
         let host = listener
             .local_addr()
             .map_err(|_| "Could not start the local sign-in listener.")?
@@ -151,7 +150,8 @@ impl OAuth {
         let state = random_value();
         let nonce = random_value();
         let client = (!different).then_some(local.account.as_ref()).flatten();
-        let mut authorize = Url::parse(AUTHORIZE).expect("static authorization URL");
+        let mut authorize =
+            Url::parse(AUTHORIZE).map_err(|_| "OpenAI authorization is unavailable.")?;
         authorize.query_pairs_mut().extend_pairs([
             (
                 "client_id",
@@ -175,7 +175,6 @@ impl OAuth {
                 .query_pairs_mut()
                 .append_pair("agent_name_hint", "Unified Hi-Fi Control");
         }
-        let cancel = CancellationToken::new();
         let attempt = Attempt {
             state,
             nonce,
@@ -185,27 +184,26 @@ impl OAuth {
             local,
             different,
         };
-        let (http, path, lifetime) = (http.clone(), self.path.clone(), cancel.clone());
+        let (http, path) = (http.clone(), self.path.clone());
         let job = tokio::spawn(async move {
             let flow = async {
-                let query =
-                    callback(listener, &attempt.state, &attempt.host, lifetime.clone()).await?;
+                let query = callback(listener, &attempt.state, &attempt.host).await?;
                 exchange(&http, attempt, query, &path).await
             };
-            let result = tokio::time::timeout(WAIT_LIMIT, flow)
+            tokio::time::timeout(WAIT_LIMIT, flow)
                 .await
-                .unwrap_or(Err("Sign-in timed out. Start again."));
-            lifetime.cancel();
-            result
+                .unwrap_or(Err("Sign-in timed out. Start again."))
         });
-        self.pending = Some(Pending { cancel, job });
+        self.pending = Some(Pending(job));
         self.state = Connection::Waiting;
         self.notice = None;
         Ok(authorize.into())
     }
 
-    pub(super) fn cancel(&mut self) {
-        if self.pending.take().is_some() {
+    pub(super) async fn cancel(&mut self) {
+        if let Some(mut attempt) = self.pending.take() {
+            attempt.0.abort();
+            let _ = (&mut attempt.0).await;
             self.state = Connection::SignedOut;
             self.notice = Some("Sign-in canceled.");
         }
@@ -229,7 +227,7 @@ impl OAuth {
                 Ok(grant) if grant.valid(true) => {
                     session.expires = grant.expiry();
                     session.access = grant.access_token;
-                    session.refresh = grant.refresh_token.expect("validated refresh token");
+                    session.refresh = grant.refresh_token;
                 }
                 Ok(_) | Err(TokenError::Invalid) => {
                     self.require_reconnect();
@@ -240,7 +238,10 @@ impl OAuth {
                 }
             }
         }
-        Ok(&self.session.as_ref().expect("active session").access)
+        self.session
+            .as_ref()
+            .map(|session| session.access.as_str())
+            .ok_or("Connect ChatGPT first.")
     }
 
     pub(super) fn require_reconnect(&mut self) {
@@ -251,7 +252,7 @@ impl OAuth {
 
     pub(super) async fn sign_out(&mut self, http: &reqwest::Client) {
         self.status().await;
-        self.cancel();
+        self.cancel().await;
         self.state = Connection::SignedOut;
         self.notice = None;
         if let Some(session) = self.session.take() {
@@ -307,7 +308,6 @@ async fn callback(
     listener: TcpListener,
     expected: &str,
     host: &str,
-    lifetime: CancellationToken,
 ) -> Result<Callback, &'static str> {
     let (tx, rx) = oneshot::channel();
     let tx = std::sync::Arc::new(Mutex::new(Some(tx)));
@@ -315,7 +315,7 @@ async fn callback(
     let router = Router::new().route("/auth/callback", get(move |headers: HeaderMap, Query(query): Query<Callback>| {
         let (tx, expected, host) = (tx.clone(), expected.clone(), host.clone());
         async move {
-            let (code, message) = if headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(&host) || !valid_callback(&query, &expected) {
+            let (code, message) = if !super::loopback_headers(&headers, &host) || !valid_callback(&query, &expected) {
                 (StatusCode::BAD_REQUEST, "This sign-in response does not match the local request.")
             } else if let Some(tx) = tx.lock().await.take() {
                 let _ = tx.send(query);
@@ -326,12 +326,18 @@ async fn callback(
             (code, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], message).into_response()
         }
     }));
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(lifetime.cancelled_owned())
-            .await;
-    });
-    rx.await.map_err(|_| "The local sign-in listener stopped.")
+    let close = CancellationToken::new();
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(close.clone().cancelled_owned())
+        .into_future();
+    tokio::pin!(server);
+    let result = tokio::select! {
+        query = rx => query.map_err(|_| "The local sign-in listener stopped."),
+        _ = &mut server => return Err("The local sign-in listener stopped."),
+    };
+    close.cancel();
+    let _ = tokio::time::timeout(Duration::from_millis(500), server).await;
+    result
 }
 
 async fn exchange(
@@ -387,10 +393,7 @@ async fn exchange(
     if !grant.valid(false) {
         return Err("ChatGPT plan usage was not granted. Connect again and allow it.");
     }
-    let refresh = grant
-        .refresh_token
-        .filter(|token| !token.is_empty())
-        .ok_or("ChatGPT did not grant a renewable session. Connect again.")?;
+    let refresh = grant.refresh_token;
     let session = Session {
         client_id: client.to_owned(),
         label: identity
@@ -422,10 +425,7 @@ impl Grant {
         self.token_type.eq_ignore_ascii_case("bearer")
             && !self.access_token.is_empty()
             && self.expires_in > 0
-            && self
-                .refresh_token
-                .as_deref()
-                .is_some_and(|token| !token.is_empty())
+            && !self.refresh_token.is_empty()
             && self.scope.as_deref().map_or(refreshing, |scope| {
                 ["resource.invoke", "chatgpt.tokens.use.direct"]
                     .iter()
@@ -610,6 +610,34 @@ mod tests {
         assert!(!valid_callback(&query, "current"));
     }
 
+    #[tokio::test]
+    async fn sign_out_invalidates_access_even_if_revocation_is_unreachable() {
+        crate::tls::install_crypto_provider();
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .resolve("auth.openai.com", address)
+            .build()
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut oauth = OAuth::new(temp.path().join("registration"));
+        oauth.state = Connection::Connected;
+        oauth.session = Some(Session {
+            client_id: "oaiapp_fixture".into(),
+            label: "Fixture".into(),
+            access: "fixture-access".into(),
+            refresh: "fixture-refresh".into(),
+            expires: Instant::now() + Duration::from_secs(600),
+        });
+        assert_eq!(oauth.access(&http).await.unwrap(), "fixture-access");
+        oauth.sign_out(&http).await;
+        assert_eq!(oauth.status().await.0, Connection::SignedOut);
+        assert!(oauth.status().await.2.unwrap().contains("not confirmed"));
+        assert!(oauth.access(&http).await.is_err());
+    }
+
     #[test]
     fn identity_requires_audience_nonce_and_unexpired_claims() {
         let mut identity: Identity = serde_json::from_value(
@@ -630,7 +658,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut oauth = OAuth::new(temp.path().join("registration"));
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let url = Url::parse(&oauth.start(&http, false).await.unwrap()).unwrap();
+        let url = Url::parse(&oauth.start(&http, false, 0).await.unwrap()).unwrap();
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
         let redirect = &pairs["redirect_uri"];
         let invalid = http
@@ -666,13 +694,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_port_refuses_collision_and_is_reusable_after_cancellation() {
+        crate::tls::install_crypto_provider();
+        let temp = tempfile::tempdir().unwrap();
+        let mut oauth = OAuth::new(temp.path().join("registration"));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let occupied = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let error = oauth.start(&http, false, port).await.unwrap_err();
+        assert!(error.contains("configured ChatGPT callback port"));
+        assert_eq!(oauth.status().await.0, Connection::SignedOut);
+        drop(occupied);
+        let url = Url::parse(&oauth.start(&http, false, port).await.unwrap()).unwrap();
+        let expected = format!("http://127.0.0.1:{port}/auth/callback");
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "redirect_uri")
+                .unwrap()
+                .1,
+            expected
+        );
+        oauth.cancel().await;
+        let _rebound = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn start_and_cancel_do_not_contact_openai() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("registration");
         let mut oauth = OAuth::new(path.clone());
         crate::tls::install_crypto_provider();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let url = Url::parse(&oauth.start(&http, false).await.unwrap()).unwrap();
+        let url = Url::parse(&oauth.start(&http, false, 0).await.unwrap()).unwrap();
         assert_eq!(url.origin().ascii_serialization(), ISSUER);
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
         assert_eq!(pairs["client_id"], DYNAMIC);
@@ -680,7 +737,7 @@ mod tests {
         assert!(pairs["redirect_uri"].starts_with("http://127.0.0.1:"));
         assert!(pairs["redirect_uri"].ends_with("/auth/callback"));
         let host = pairs["ext_agent_host_id"].to_string();
-        oauth.cancel();
+        oauth.cancel().await;
         assert_eq!(oauth.status().await.0, Connection::SignedOut);
         assert_eq!(load_or_create(&path).unwrap().host, host);
         assert!(oauth.access(&http).await.is_err());

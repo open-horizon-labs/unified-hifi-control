@@ -18,7 +18,7 @@ use axum::{
     Extension, Json,
 };
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -40,7 +40,7 @@ const APPROVAL_TTL: Duration = Duration::from_secs(120);
 pub struct Assistant(Option<Arc<Runtime>>);
 
 struct Runtime {
-    local: SocketAddr,
+    boundary: Loopback,
     http: reqwest::Client,
     owner: Mutex<Option<OwnerSession>>,
     turn: Mutex<()>,
@@ -66,52 +66,84 @@ struct Pending {
     call: Call,
 }
 
+struct Loopback {
+    authority: String,
+    callback_port: u16,
+}
+
+impl Loopback {
+    fn new(local: SocketAddr, callback_port: Option<&str>) -> Result<Self, &'static str> {
+        let callback_port = match callback_port {
+            Some(port) => port.parse::<u16>().ok().filter(|p| *p >= 1024 && *p != local.port())
+                .ok_or("UHC_CHATGPT_CALLBACK_PORT must be an unprivileged port different from the UHC HTTP port")?,
+            None if local.ip() == Ipv4Addr::LOCALHOST => 0,
+            None => return Err("A fixed UHC_CHATGPT_CALLBACK_PORT is required for SSH loopback forwarding"),
+        };
+        if local.ip() != Ipv4Addr::LOCALHOST && local.ip() != Ipv4Addr::UNSPECIFIED {
+            return Err("The assistant requires an IPv4 loopback or wildcard listener");
+        }
+        Ok(Self {
+            authority: SocketAddr::from((Ipv4Addr::LOCALHOST, local.port())).to_string(),
+            callback_port,
+        })
+    }
+
+    fn allows(&self, peer: SocketAddr, headers: &HeaderMap) -> bool {
+        peer.ip() == Ipv4Addr::LOCALHOST && loopback_headers(headers, &self.authority)
+    }
+}
+
+fn loopback_headers(headers: &HeaderMap, authority: &str) -> bool {
+    let mut host = headers.get_all(header::HOST).iter();
+    host.next()
+        .is_some_and(|host| host.as_bytes() == authority.as_bytes())
+        && host.next().is_none()
+        && !headers.keys().any(|name| {
+            name == "forwarded"
+                || name == "x-ingress-path"
+                || name.as_str().starts_with("x-forwarded-")
+        })
+}
+
 impl Assistant {
     pub fn for_listener(local: SocketAddr) -> Self {
-        // A remotely reachable, shared or proxy-facing instance must never
-        // offer plan sharing through the locally registered client.
-        let enabled = std::env::var("UHC_CHATGPT_ASSISTANT").as_deref() == Ok("1")
-            && local.ip() == Ipv4Addr::LOCALHOST;
-        Self(enabled.then(|| {
-            Arc::new(Runtime {
-                local,
-                http: reqwest::Client::builder()
-                    .https_only(true)
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(5))
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .expect("static OpenAI HTTPS client"),
-                owner: Mutex::new(None),
-                turn: Mutex::new(()),
-            })
-        }))
+        if std::env::var("UHC_CHATGPT_ASSISTANT").as_deref() != Ok("1") {
+            return Self(None);
+        }
+        let port = std::env::var_os("UHC_CHATGPT_CALLBACK_PORT");
+        let boundary = match Loopback::new(
+            local,
+            port.as_deref().map(|port| port.to_str().unwrap_or("")),
+        ) {
+            Ok(boundary) => boundary,
+            Err(message) => {
+                tracing::warn!("ChatGPT assistant disabled: {message}");
+                return Self(None);
+            }
+        };
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .build();
+        let Ok(http) = http else {
+            tracing::warn!("ChatGPT assistant disabled: OpenAI HTTPS client could not start");
+            return Self(None);
+        };
+        Self(Some(Arc::new(Runtime {
+            boundary,
+            http,
+            owner: Mutex::new(None),
+            turn: Mutex::new(()),
+        })))
     }
 
     fn local_runtime(&self, peer: SocketAddr, headers: &HeaderMap) -> Option<&Runtime> {
-        let runtime = self.0.as_deref()?;
-        if !peer.ip().is_loopback()
-            || headers
-                .get(header::HOST)
-                .and_then(|host| host.to_str().ok())
-                != Some(&runtime.local.to_string())
-        {
-            return None;
-        }
-        if [
-            "forwarded",
-            "x-forwarded-for",
-            "x-forwarded-host",
-            "x-forwarded-proto",
-            "x-ingress-path",
-        ]
-        .iter()
-        .any(|name| headers.contains_key(*name))
-        {
-            return None;
-        }
-        Some(runtime)
+        self.0
+            .as_deref()
+            .filter(|runtime| runtime.boundary.allows(peer, headers))
     }
 }
 
@@ -119,7 +151,7 @@ impl Runtime {
     async fn owner(
         &self,
         identity: AssistantOwner,
-    ) -> Result<MutexGuard<'_, Option<OwnerSession>>, &'static str> {
+    ) -> Result<MappedMutexGuard<'_, OwnerSession>, &'static str> {
         let mut owner = self.owner.lock().await;
         if owner
             .as_ref()
@@ -146,7 +178,7 @@ impl Runtime {
                 })
             }
         }
-        Ok(owner)
+        MutexGuard::try_map(owner, Option::as_mut).map_err(|_| "Unlock UHC owner access again.")
     }
 }
 
@@ -162,7 +194,7 @@ fn response(reply: Reply) -> Response {
 }
 
 fn disabled() -> Response {
-    response(Reply { notice: Some("ChatGPT is off here. It is available only on the opted-in owner's browser at the bridge's 127.0.0.1 address.".into()), ..Reply::default() })
+    response(Reply { notice: Some("ChatGPT is off here. Enable the assistant and open the bridge at its numeric 127.0.0.1 address, locally or through the owner-only SSH forwards.".into()), ..Reply::default() })
 }
 
 pub async fn status(
@@ -176,10 +208,10 @@ pub async fn status(
     };
     let identity = match state.controller_auth.assistant_owner(&headers, false).await {
         Ok(owner) => owner,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     match runtime.owner(identity).await {
-        Ok(mut owner) => response(reply(owner.as_mut().expect("current owner"), &state).await),
+        Ok(mut owner) => response(reply(&mut owner, &state).await),
         Err(message) => (StatusCode::FORBIDDEN, message).into_response(),
     }
 }
@@ -196,24 +228,32 @@ pub async fn command(
     };
     let identity = match state.controller_auth.assistant_owner(&headers, true).await {
         Ok(owner) => owner,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let mut owner = match runtime.owner(identity).await {
         Ok(owner) => owner,
         Err(message) => return (StatusCode::FORBIDDEN, message).into_response(),
     };
-    let session = owner.as_mut().expect("current owner");
+    let session = &mut owner;
     let mut notice = None;
     let mut authorization_url = None;
     let mut receipts = Vec::new();
     match request {
         Request::Start { different_account } => {
-            match session.oauth.start(&runtime.http, different_account).await {
+            match session
+                .oauth
+                .start(
+                    &runtime.http,
+                    different_account,
+                    runtime.boundary.callback_port,
+                )
+                .await
+            {
                 Ok(url) => authorization_url = Some(url),
                 Err(message) => notice = Some(message),
             }
         }
-        Request::Cancel => session.oauth.cancel(),
+        Request::Cancel => session.oauth.cancel().await,
         Request::SignOut => {
             session.lifetime.cancel();
             session.proposal = None;
@@ -272,13 +312,14 @@ async fn reply(session: &mut OwnerSession, state: &AppState) -> Reply {
 }
 
 fn take_proposal(pending: &mut Option<Pending>, id: &str) -> Result<Pending, &'static str> {
-    if pending
+    const EXPIRED: &str = "That confirmation has expired or was already used. Ask again.";
+    if !pending
         .as_ref()
         .is_some_and(|pending| pending.id == id && pending.expires_at > Instant::now())
     {
-        return Ok(pending.take().expect("matching proposal"));
+        return Err(EXPIRED);
     }
-    Err("That confirmation has expired or was already used. Ask again.")
+    pending.take().ok_or(EXPIRED)
 }
 
 async fn valid_room(state: &AppState, grant: &Grant) -> Result<(), &'static str> {
@@ -353,10 +394,11 @@ async fn chat(
             Ok(owner) => owner,
             Err(message) => return error(message),
         };
-        let session = owner.as_mut().expect("current owner");
+        let session = &mut owner;
         session.proposal = None;
+        let lifetime = session.lifetime.clone();
         match session.oauth.access(&runtime.http).await {
-            Ok(token) => (session.lifetime.clone(), token.to_owned()),
+            Ok(token) => (lifetime, token.to_owned()),
             Err(message) => {
                 let mut result = reply(session, state).await;
                 result.notice = Some(message.into());
@@ -382,7 +424,7 @@ async fn chat(
     if lifetime.is_cancelled() {
         return canceled();
     }
-    let session = owner.as_mut().expect("current owner");
+    let session = &mut owner;
     match finished {
         Ok(turn) => {
             let mut result = reply(session, state).await;
@@ -518,6 +560,35 @@ mod tests {
                 args: Default::default(),
                 effect: Effect::Configure,
             },
+        }
+    }
+
+    #[test]
+    fn loopback_assistant_rejects_network_proxy_and_invalid_callback_configuration() {
+        let local = "127.0.0.1:8088".parse().unwrap();
+        let wildcard = "0.0.0.0:8088".parse().unwrap();
+        assert_eq!(Loopback::new(local, None).unwrap().callback_port, 0);
+        assert!(Loopback::new(wildcard, None).is_err());
+        for invalid in ["", "0", "443", "65536", "8088", "port"] {
+            assert!(Loopback::new(local, Some(invalid)).is_err());
+            assert!(Loopback::new(wildcard, Some(invalid)).is_err());
+        }
+        let boundary = Loopback::new(wildcard, Some("1455")).unwrap();
+        assert_eq!(boundary.callback_port, 1455);
+        let mut headers = HeaderMap::new();
+        let forwarded = "127.0.0.1:45912".parse().unwrap();
+        let network = "192.168.1.2:45912".parse().unwrap();
+        for forbidden in ["localhost:8088", "0.0.0.0:8088", "127.0.0.1:1455"] {
+            headers.insert(header::HOST, HeaderValue::from_static(forbidden));
+            assert!(!boundary.allows(forwarded, &headers));
+        }
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8088"));
+        assert!(!boundary.allows(network, &headers));
+        assert!(boundary.allows(forwarded, &headers));
+        for name in ["forwarded", "x-ingress-path", "x-forwarded-port"] {
+            headers.insert(name, HeaderValue::from_static("ignored"));
+            assert!(!boundary.allows(forwarded, &headers));
+            headers.remove(name);
         }
     }
 

@@ -252,6 +252,14 @@ pub fn ChatAssistant() -> Element {
                         } else if connection.is_none() {
                             button { class: "btn btn-outline", onclick: move |_| refresh.call(()), "Check connection" }
                         }
+                        if connection == Some(Connection::Disabled) {
+                            details { class: "space-y-2 text-sm",
+                                summary { class: "cursor-pointer font-medium", "Using a QNAP and a laptop?" }
+                                p { "In the package’s config/assistant.env, set UHC_CHATGPT_ASSISTANT=1 and UHC_CHATGPT_CALLBACK_PORT=1455 on separate lines, then restart UHC. On your laptop, forward both loopback ports over one SSH connection:" }
+                                pre { class: "overflow-auto whitespace-pre-wrap break-words", "ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:8088:127.0.0.1:8088 -L 127.0.0.1:1455:127.0.0.1:1455 user@nas" }
+                                p { "While the connection is open, visit http://127.0.0.1:8088 on your laptop. Use the same ports on both ends. Do not sign in from the NAS’s LAN address." }
+                            }
+                        }
                         p { class: "text-sm text-secondary", "Playback and Settings still work without ChatGPT."
                             " " Link { to: Route::Settings {}, class: "underline", "Open Settings" }
                         }
