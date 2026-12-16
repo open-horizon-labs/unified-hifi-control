@@ -187,15 +187,15 @@ impl ZoneAggregator {
         }
     }
 
-    pub async fn observed_playback_history(
+    pub fn observed_playback_history(
         &self,
         zone_id: &str,
         limit: usize,
     ) -> Vec<crate::mcp::observation_history::PlaybackObservation> {
-        self.observed_playback.recent(zone_id, limit).await
+        self.observed_playback.recent(zone_id, limit)
     }
 
-    pub(crate) async fn listening_history(
+    pub(crate) fn listening_history(
         &self,
         zone: Option<&str>,
         provider: Option<&str>,
@@ -203,16 +203,15 @@ impl ZoneAggregator {
     ) -> crate::mcp::observation_history::ListeningSnapshot {
         self.observed_playback
             .scoped_snapshot(zone, provider, observation_now(), allowed)
-            .await
     }
 
-    pub(crate) async fn enrich_listening_history(
+    pub(crate) fn enrich_listening_history(
         &self,
         zone: &str,
         identity: &crate::cloud_connector::music::MusicIdentity,
         details: &crate::cloud_connector::music::MusicDetails,
     ) {
-        self.observed_playback.enrich(zone, identity, details).await;
+        self.observed_playback.enrich(zone, identity, details);
     }
 
     /// Start the aggregator's event processing loop
@@ -262,9 +261,7 @@ impl ZoneAggregator {
                     debug!("Zone discovered: {}", zone.zone_id);
                     let mut aggregate = self.state.write().await;
                     if !aggregate.projected(&zone.zone_id) {
-                        self.observed_playback
-                            .record_zone(&zone, observation_now())
-                            .await;
+                        self.observed_playback.record_zone(&zone, observation_now());
                     }
                     aggregate
                         .volume_capabilities
@@ -286,9 +283,11 @@ impl ZoneAggregator {
                         if !projected {
                             // State and metadata arrive separately. On a new Play
                             // the existing title can still be the stopped track.
-                            self.observed_playback
-                                .record_state(zone_id.as_str(), zone.state, observation_now())
-                                .await;
+                            self.observed_playback.record_state(
+                                zone_id.as_str(),
+                                zone.state,
+                                observation_now(),
+                            );
                         }
                     }
                 }
@@ -298,8 +297,7 @@ impl ZoneAggregator {
                     let mut aggregate = self.state.write().await;
                     if !aggregate.projected(zone_id.as_str()) {
                         self.observed_playback
-                            .remove_zone(zone_id.as_str(), observation_now())
-                            .await;
+                            .remove_zone(zone_id.as_str(), observation_now());
                     }
                     aggregate.zones.remove(zone_id.as_str());
                     aggregate.volume_capabilities.remove(zone_id.as_str());
@@ -311,7 +309,7 @@ impl ZoneAggregator {
                     if account.is_none()
                         || accounts.get(&provider).map(|a| &a.id) != account.as_ref().map(|a| &a.id)
                     {
-                        self.observed_playback.clear_provider(&provider).await;
+                        self.observed_playback.clear_provider(&provider);
                     }
                     if let Some(account) = account {
                         accounts.insert(provider, account);
@@ -385,9 +383,7 @@ impl ZoneAggregator {
                             });
                         }
                         if !projected {
-                            self.observed_playback
-                                .record_zone(zone, observation_now())
-                                .await;
+                            self.observed_playback.record_zone(zone, observation_now());
                         }
                     }
                 }
@@ -521,9 +517,7 @@ impl ZoneAggregator {
                         if let Some(np) = &mut zone.now_playing {
                             np.seek_position = Some(position as f64);
                             if !projected {
-                                self.observed_playback
-                                    .record_zone(zone, observation_now())
-                                    .await;
+                                self.observed_playback.record_zone(zone, observation_now());
                             }
                         }
                     }
@@ -550,7 +544,7 @@ impl ZoneAggregator {
                         zone_ids
                     };
 
-                    self.observed_playback.clear_provider(&adapter).await;
+                    self.observed_playback.clear_provider(&adapter);
 
                     // Publish flush acknowledgment
                     self.bus.publish(BusEvent::ZonesFlushed {
@@ -913,16 +907,14 @@ impl ZoneAggregator {
             match &payload {
                 ProjectionPayload::RoonHistory(_) => {
                     if let Some(rows) = history.take() {
-                        self.observed_playback.replace_roon(rows).await;
+                        self.observed_playback.replace_roon(rows);
                     }
                     // The scoped, expiring copy is the only retained copy. Never
                     // retain raw profile identifiers in projection_entries.
                     continue;
                 }
                 ProjectionPayload::Zone(zone) => {
-                    self.observed_playback
-                        .record_zone(zone, observation_now())
-                        .await;
+                    self.observed_playback.record_zone(zone, observation_now());
                     aggregate
                         .zones
                         .insert(zone.zone_id.clone(), (**zone).clone());
@@ -930,8 +922,7 @@ impl ZoneAggregator {
                 }
                 ProjectionPayload::ZoneRemoved { zone_id } => {
                     self.observed_playback
-                        .remove_zone(zone_id.as_str(), observation_now())
-                        .await;
+                        .remove_zone(zone_id.as_str(), observation_now());
                     if aggregate.zones.remove(&zone_id.to_string()).is_some() {
                         removed_zones.push(zone_id.clone());
                     }
@@ -1030,8 +1021,7 @@ impl ZoneAggregator {
                         aggregate.hqplayer_snapshots.remove(instance_name);
                         let zone_id = format!("hqplayer:{instance_name}");
                         self.observed_playback
-                            .remove_zone(&zone_id, observation_now())
-                            .await;
+                            .remove_zone(&zone_id, observation_now());
                         if aggregate.zones.remove(&zone_id).is_some() {
                             removed_zones.push(PrefixedZoneId::hqplayer(instance_name));
                         }
@@ -1066,7 +1056,7 @@ impl ZoneAggregator {
                     }
                 }
                 ProjectionPayload::HqpManagerStopped => {
-                    self.observed_playback.clear_provider("hqplayer").await;
+                    self.observed_playback.clear_provider("hqplayer");
                     for snapshot in aggregate.hqplayer_snapshots.values_mut() {
                         snapshot.presence = HqpSnapshotPresence::LastKnown;
                         snapshot.revision = snapshot.revision.saturating_add(1);

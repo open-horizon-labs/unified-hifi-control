@@ -169,9 +169,7 @@ impl MusicContextService {
         {
             return Err(MusicContextError::Unavailable);
         }
-        aggregator
-            .enrich_listening_history(zone_id, &identity, &details)
-            .await;
+        aggregator.enrich_listening_history(zone_id, &identity, &details);
         Ok(MusicContext {
             version: 1,
             zone_id: zone_id.into(),
@@ -324,9 +322,7 @@ mod tests {
                 .read_context(&agg, Path::new("/unused"), "roon:test", "en")
                 .await
                 .unwrap();
-            let data = agg
-                .listening_history(Some("roon:test"), None, |_| true)
-                .await;
+            let data = agg.listening_history(Some("roon:test"), None, |_| true);
             assert_eq!(data.plays.len(), 1);
             if status == "complete" && !stale {
                 assert_eq!(data.plays[0].genres, ["Jazz"]);
@@ -339,9 +335,7 @@ mod tests {
             }
         }
         publish(&bus, &agg, "B").await;
-        let data = agg
-            .listening_history(Some("roon:test"), None, |_| true)
-            .await;
+        let data = agg.listening_history(Some("roon:test"), None, |_| true);
         assert!(data
             .plays
             .iter()

@@ -39,6 +39,7 @@ pub struct ListeningSnapshot {
 
 #[derive(Default)]
 pub(super) struct Store {
+    pub(super) records: HashMap<String, Vec<super::PlaybackObservation>>,
     pub(super) zones: HashMap<String, Room>,
     roon: Option<Vec<Arc<ListeningPlay>>>,
 }
@@ -206,19 +207,16 @@ impl Store {
 }
 
 impl PlaybackObservationHistory {
-    pub(crate) async fn remove_zone(&self, id: &str, at: u64) {
+    pub(crate) fn remove_zone(&self, id: &str, at: u64) {
         if is_applemusic_zone_id(id) || id.starts_with("spotify:") {
-            self.clear_zone(id).await;
+            self.clear_zone(id);
         } else {
-            self.plays
-                .write()
-                .await
-                .state(id, PlaybackState::Stopped, at);
+            self.store().state(id, PlaybackState::Stopped, at);
         }
     }
 
-    pub(crate) async fn clear_provider(&self, provider: &str) {
-        let mut store = self.plays.write().await;
+    pub(crate) fn clear_provider(&self, provider: &str) {
+        let mut store = self.store();
         store
             .zones
             .retain(|id, _| id.split_once(':').is_none_or(|(p, _)| p != provider));
@@ -226,19 +224,18 @@ impl PlaybackObservationHistory {
             store.roon = None;
         }
         if provider == "applemusic" {
-            self.records.write().await.clear();
+            store.records.clear();
         }
     }
 
     #[cfg(test)]
-    pub(super) async fn hydrate_roon(&self, rows: Option<&[RoonHistoryPlay]>, now: u64) {
-        self.replace_roon(rows.map(|rows| Self::prepare_roon(rows, now)))
-            .await;
+    pub(super) fn hydrate_roon(&self, rows: Option<&[RoonHistoryPlay]>, now: u64) {
+        self.replace_roon(rows.map(|rows| Self::prepare_roon(rows, now)));
     }
 
     /// Replace rather than append: refreshes and reconnects replay rows.
-    pub(crate) async fn replace_roon(&self, rows: Option<Vec<Arc<ListeningPlay>>>) {
-        self.plays.write().await.roon = rows;
+    pub(crate) fn replace_roon(&self, rows: Option<Vec<Arc<ListeningPlay>>>) {
+        self.store().roon = rows;
     }
 
     pub(crate) fn prepare_roon(rows: &[RoonHistoryPlay], now: u64) -> Vec<Arc<ListeningPlay>> {
@@ -277,7 +274,7 @@ impl PlaybackObservationHistory {
 
     /// Only reuse attributed facts from an explicit request for this exact item.
     /// No background lookup, candidate selection or cross-owner propagation.
-    pub(crate) async fn enrich(&self, id: &str, identity: &MusicIdentity, details: &MusicDetails) {
+    pub(crate) fn enrich(&self, id: &str, identity: &MusicIdentity, details: &MusicDetails) {
         if details.status != "complete"
             || details
                 .sections
@@ -294,7 +291,7 @@ impl PlaybackObservationHistory {
         let Some(genres) = details.sections.get("genres").and_then(Value::as_array) else {
             return;
         };
-        let mut store = self.plays.write().await;
+        let mut store = self.store();
         let Some(last) = store
             .zones
             .get_mut(id)
@@ -329,16 +326,16 @@ impl PlaybackObservationHistory {
     }
 
     #[cfg(test)]
-    pub(super) async fn snapshot(
+    pub(super) fn snapshot(
         &self,
         zone: Option<&str>,
         provider: Option<&str>,
         now: u64,
     ) -> ListeningSnapshot {
-        self.scoped_snapshot(zone, provider, now, |_| true).await
+        self.scoped_snapshot(zone, provider, now, |_| true)
     }
 
-    pub(crate) async fn scoped_snapshot(
+    pub(crate) fn scoped_snapshot(
         &self,
         zone: Option<&str>,
         provider: Option<&str>,
@@ -346,7 +343,7 @@ impl PlaybackObservationHistory {
         allowed: impl Fn(&str) -> bool,
     ) -> ListeningSnapshot {
         let since = now.saturating_sub(WINDOW);
-        let mut store = self.plays.write().await;
+        let mut store = self.store();
         let mut plays = Vec::new();
         let mut limited = false;
         for (id, room) in &mut store.zones {

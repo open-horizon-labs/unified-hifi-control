@@ -229,9 +229,7 @@ impl MusicDetailsClient {
         if music != MusicIdentity::from_now_playing(&after) {
             return Err(MusicError::Unavailable);
         }
-        aggregator
-            .enrich_listening_history(zone_id, &music, &details)
-            .await;
+        aggregator.enrich_listening_history(zone_id, &music, &details);
         Ok(details)
     }
 }
