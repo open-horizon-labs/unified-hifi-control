@@ -1158,23 +1158,6 @@ fn spotify_capability_truth_distinguishes_removed_and_unsupported_operations() {
     }
 }
 
-#[test]
-fn spotify_tool_source_marks_legacy_browse_actions_as_extended_only() {
-    let contract: serde_json::Value =
-        serde_json::from_str(SPOTIFY_2026_CONTRACT).expect("Spotify contract fixture");
-    let source = include_str!("../src/mcp/tools/spotify.rs");
-    for action in contract["removed_development_mode_browse_actions"]
-        .as_array()
-        .expect("removed browse actions")
-    {
-        let action = action.as_str().expect("action name");
-        assert!(source.contains(&format!("\"{action}\"")), "{action}");
-    }
-    assert!(source.contains("Development Mode"));
-    assert!(source.contains("Extended Quota"));
-    assert!(source.contains("UHC_SPOTIFY_QUOTA_MODE=extended"));
-}
-
 #[tokio::test]
 async fn playlists_saved_tracks_and_playlist_edits_use_current_spotify_endpoints() {
     let (base_url, mock, server) = mock_server().await;

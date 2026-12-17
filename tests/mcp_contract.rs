@@ -584,6 +584,29 @@ async fn tools_list_matches_fixture() {
         );
     }
 
+    let spotify = &by_name["hifi_spotify"];
+    let description = spotify["description"].as_str().unwrap();
+    assert!(description.contains("Extended Quota"));
+    assert!(description.contains("UHC_SPOTIFY_QUOTA_MODE=extended"));
+    let extended = spotify["inputSchema"]["properties"]["action"]["description"]
+        .as_str()
+        .unwrap()
+        .split_once("extended mode:")
+        .expect("Spotify must distinguish extended-only actions")
+        .1;
+    let contract: Value =
+        serde_json::from_str(include_str!("fixtures/spotify/web_api_2026_contract.json")).unwrap();
+    for action in contract["removed_development_mode_browse_actions"]
+        .as_array()
+        .unwrap()
+    {
+        let action = action.as_str().unwrap();
+        assert!(
+            extended.split([',', '.']).any(|s| s.trim() == action),
+            "{action}"
+        );
+    }
+
     assert_matches_fixture("mcp_tools.json", &Value::Object(by_name));
 }
 
@@ -6147,6 +6170,15 @@ async fn hifi_capabilities_reports_three_states_for_every_provider() {
 
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
 
+    // mcp_refs exercises the round trip. Agents must also discover it.
+    for provider in ["roon", "lms"] {
+        assert_eq!(
+            support_of(&capabilities_of(&payload, provider)["play_by_ref"]),
+            "supported",
+            "{provider} search returns playable refs"
+        );
+    }
+
     let providers: Vec<&str> = payload
         .get("providers")
         .and_then(Value::as_array)
@@ -6570,9 +6602,7 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
             let text = result_text(&app.call_tool(tool, args).await);
             let expected = if *provider == "musicassistant" && capability == "play_next" {
                 "supports action='play' or action='queue'"
-            } else if matches!(*provider, "spotify" | "musicassistant")
-                && capability == "play_by_ref"
-            {
+            } else if capability == "play_by_ref" {
                 "unknown or expired"
             } else if *provider == "roon" && capability == "multiroom_sync" {
                 // The disconnected fake never populates a zone, so
@@ -6593,21 +6623,15 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
             proved += 1;
         }
     }
-    // The routed Spotify content and mode cells plus Music Assistant's queue
-    // mutations, mode, collections, and zone-group cells add twenty-three probes to the
-    // original provider transport set, plus one more for Music Assistant's
-    // queue_transfer (#507), plus two more for Roon and LMS multiroom_sync,
-    // generalized from the Music Assistant-only original (#517), plus five
-    // for #531's LMS (browse, saved_playlists, favorites) and Roon (browse,
-    // saved_playlists) hifi_collections cells, plus one for Roon's seek (#740) and one for Roon queue reads (#877).
-    // Apple Music's transport/skip/volume
+    // Includes Roon and LMS exact refs, whose successful adapter round trips
+    // are tested in mcp_refs. Apple Music's transport/skip/volume
     // cells remain gated until signed physical companion validation (#465).
     // Asserted exactly, not as a floor: a floor would pass while a cell silently
     // stopped being reported as supported, which is the direction that hides a
     // capability rather than inventing one.
     assert_eq!(
-        proved, 57,
-        "{proved} supported cells were proved end to end, expected 57. If a capability was deliberately wired or unwired, change this number in the same commit."
+        proved, 59,
+        "{proved} supported cells exercised, expected 59. Update the count when support changes."
     );
 }
 
