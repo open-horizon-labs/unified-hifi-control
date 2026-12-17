@@ -4061,7 +4061,7 @@ fn save_settings_locked(settings: &impl Serialize) -> bool {
         let path = settings_path();
         let parent = path
             .parent()
-            .expect("settings path is inside the config directory");
+            .ok_or_else(|| anyhow::anyhow!("Settings path has no parent directory"))?;
         std::fs::create_dir_all(parent)?;
         // A private sibling file keeps the rename atomic and is cleaned up on failure.
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
