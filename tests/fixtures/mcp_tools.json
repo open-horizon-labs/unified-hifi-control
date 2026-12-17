@@ -349,7 +349,7 @@
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon: status, stop, set_repeat, set_shuffle, set_auto_radio. HQPlayer also: stop, mute. Seek: Roon/HQPlayer only.",
+          "description": "play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon and LMS: status, stop, set_repeat, set_shuffle. Native Roon: set_auto_radio. HQPlayer also: stop, mute.",
           "type": "string"
         },
         "enabled": {
@@ -1055,7 +1055,7 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Read a zone’s current track, playback state, and volume. On native-ready Roon zones, use extended=true for detailed track metadata.",
+    "description": "Read track, playback state and volume. Use extended=true for details where advertised in music_actions.",
     "inputSchema": {
       "properties": {
         "extended": {
@@ -1081,7 +1081,7 @@
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "play (default), queue, radio (Roon Radio, not live stations).",
+          "description": "play (default), queue, next (LMS alias: insert), radio (Roon Radio, not live stations).",
           "type": [
             "string",
             "null"
@@ -2087,7 +2087,7 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "List provider listeners. Use the selected id as profile_id.",
+    "description": "List listeners for profile_id. Lyrion uses a shared server profile.",
     "inputSchema": {
       "properties": {
         "zone_id": {
@@ -2102,11 +2102,11 @@
     }
   },
   "hifi_queue": {
-    "description": "Read the queue. Native Roon supports paged reads and edits guarded by queue_ref and queue_revision from a fresh read; Music Assistant supports edits and transfers.",
+    "description": "Read or edit a queue. Native Roon and LMS edits need fresh guards. For occupied LMS targets, confirm replacement before sending the target's guards.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "read (default), jump, reorder, remove, clear, transfer. Native Roon clear removes upcoming items only; transfer is Music Assistant only.",
+          "description": "read (default), jump, reorder, remove, clear (guarded: upcoming only), transfer (move); LMS also copy, swap.",
           "type": "string"
         },
         "anchor_item_id": {
@@ -2122,13 +2122,13 @@
                   "type": "string"
                 }
               ],
-              "description": "Native Roon reorder before/after: queue_item_id of the anchor. Use an integer or exact decimal string."
+              "description": "Guarded reorder before/after: anchor queue_item_id. Integer or exact decimal string."
             },
             {
               "type": "null"
             }
           ],
-          "description": "Native Roon reorder before/after: queue_item_id of the anchor. Use an integer or exact decimal string."
+          "description": "Guarded reorder before/after: anchor queue_item_id. Integer or exact decimal string."
         },
         "item_id": {
           "description": "Music Assistant jump/reorder/remove: queue item ID.",
@@ -2138,7 +2138,7 @@
           ]
         },
         "limit": {
-          "description": "Native Roon read: maximum items to return (1–100). Default: 50.",
+          "description": "Paged read: maximum items to return (1–100). Default: 50.",
           "maximum": 100,
           "minimum": 1,
           "type": [
@@ -2147,7 +2147,7 @@
           ]
         },
         "offset": {
-          "description": "Native Roon read: zero-based offset from the currently playing item. Default: 0.",
+          "description": "Paged read: offset from the current item. Default: 0.",
           "minimum": 0,
           "type": [
             "integer",
@@ -2155,7 +2155,7 @@
           ]
         },
         "placement": {
-          "description": "Native Roon reorder: next, end, before, or after. Before and after require anchor_item_id.",
+          "description": "Guarded reorder: next, end, before, or after. Before and after require anchor_item_id.",
           "type": [
             "string",
             "null"
@@ -2181,16 +2181,16 @@
                   "type": "string"
                 }
               ],
-              "description": "Native Roon jump: queue_item_id of the current or an upcoming item. Use an integer or exact decimal string."
+              "description": "Guarded jump: ID of the current or an upcoming item. Integer or exact decimal string."
             },
             {
               "type": "null"
             }
           ],
-          "description": "Native Roon jump: queue_item_id of the current or an upcoming item. Use an integer or exact decimal string."
+          "description": "Guarded jump: ID of the current or an upcoming item. Integer or exact decimal string."
         },
         "queue_item_ids": {
-          "description": "Native Roon remove/reorder: queue_item_id values of the upcoming items to edit.",
+          "description": "Guarded remove/reorder: queue_item_id values of upcoming items.",
           "items": {
             "anyOf": [
               {
@@ -2209,21 +2209,21 @@
           ]
         },
         "queue_ref": {
-          "description": "Native Roon edits: opaque queue reference from a fresh read of this zone.",
+          "description": "Fresh read's guard. LMS room actions: read target_zone_id, not source.",
           "type": [
             "string",
             "null"
           ]
         },
         "queue_revision": {
-          "description": "Native Roon edits: queue revision from the same read that returned queue_ref.",
+          "description": "Revision paired with queue_ref.",
           "type": [
             "string",
             "null"
           ]
         },
         "target_zone_id": {
-          "description": "transfer: Music Assistant destination.",
+          "description": "Room actions: another zone on the same provider (LMS or Music Assistant).",
           "type": [
             "string",
             "null"

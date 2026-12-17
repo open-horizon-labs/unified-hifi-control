@@ -4,8 +4,8 @@
 //! transport, volume, and (for Music Assistant) an embedded library browse
 //! panel. #550 inverts that -- the Library page is now home, and this strip
 //! is what replaces the *play-target* half of a zone card: which zone is
-//! armed, its now-playing state, transport/volume, and (Music Assistant
-//! only) queue transfer. Full zone management (rename, hide, reorder) stays
+//! armed, its now-playing state, transport/volume, and queue handoff.
+//! Full zone management (rename, hide, reorder) stays
 //! on the dedicated Zones page; this strip only picks a target and drives it.
 
 use crate::app::api::{NowPlaying, QueueRequest, Zone};
@@ -28,12 +28,192 @@ pub struct ZonesStripProps {
     pub on_control: EventHandler<(String, String)>,
 }
 
-/// Queue transfer is a Music Assistant-only capability today (the backend
-/// refuses any pair that isn't both Music Assistant zones -- see
-/// `src/mcp/tools/queue.rs`), so the strip only offers it when the armed
-/// zone is one.
-fn is_musicassistant(zone: &Zone) -> bool {
-    zone.zone_id.starts_with("musicassistant:")
+fn transfer_provider(id: &str) -> Option<&str> {
+    let (provider, player) = id.split_once(':')?;
+    (!player.is_empty() && matches!(provider, "musicassistant" | "lms")).then_some(provider)
+}
+
+fn eligible_pair(source: &str, target: &str) -> bool {
+    source != target
+        && transfer_provider(source).is_some_and(|p| transfer_provider(target) == Some(p))
+}
+
+#[derive(Default)]
+enum Step {
+    #[default]
+    Idle,
+    Reading(&'static str),
+    Confirm {
+        request: QueueRequest,
+        count: u64,
+    },
+    Sending,
+    Message(String),
+}
+
+#[derive(serde::Deserialize)]
+struct Destination {
+    zone_id: String,
+    count: u64,
+    queue_ref: String,
+    queue_revision: String,
+}
+
+#[derive(Default)]
+struct Handoff {
+    source: String,
+    target: String,
+    epoch: u64,
+    step: Step,
+}
+
+impl Handoff {
+    fn select(&mut self, source: &str, target: &str) {
+        source.clone_into(&mut self.source);
+        target.clone_into(&mut self.target);
+        self.invalidate();
+    }
+
+    fn invalidate(&mut self) {
+        // Even switching away and back must invalidate an outstanding read.
+        self.epoch += 1;
+        // A submitted write cannot be canceled. Keep the lock until it returns.
+        if !matches!(self.step, Step::Sending) {
+            self.step = Step::Idle;
+        }
+    }
+
+    fn request(&self, action: &str) -> QueueRequest {
+        QueueRequest {
+            action: action.into(),
+            zone_id: self.source.clone(),
+            target_zone_id: Some(self.target.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn start(&mut self, action: &'static str) -> Option<QueueRequest> {
+        if !matches!(self.step, Step::Idle | Step::Message(_))
+            || !eligible_pair(&self.source, &self.target)
+        {
+            return None;
+        }
+        if transfer_provider(&self.source) == Some("lms") {
+            self.step = Step::Reading(action);
+            Some(QueueRequest {
+                zone_id: self.target.clone(),
+                action: "read".into(),
+                // count covers the entire queue, regardless of page size.
+                limit: Some(1),
+                ..Default::default()
+            })
+        } else if action == "transfer" {
+            self.step = Step::Sending;
+            Some(self.request(action))
+        } else {
+            None
+        }
+    }
+
+    fn finish_read(
+        &mut self,
+        epoch: u64,
+        result: Result<serde_json::Value, String>,
+    ) -> Option<QueueRequest> {
+        let Step::Reading(action) = self.step else {
+            return None;
+        };
+        if epoch != self.epoch {
+            return None;
+        }
+        let snapshot = match result.and_then(|data| {
+            serde_json::from_value::<Destination>(data)
+                .ok()
+                .filter(|d| {
+                    d.zone_id == self.target
+                        && !d.queue_ref.trim().is_empty()
+                        && !d.queue_revision.trim().is_empty()
+                })
+                .ok_or_else(|| {
+                    "Could not verify the destination queue. Check the room and try again.".into()
+                })
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(message) => {
+                self.step = Step::Message(message);
+                return None;
+            }
+        };
+        if snapshot.count == 0 {
+            if action == "swap" {
+                self.step = Step::Message("Both rooms need a queue to swap.".into());
+                return None;
+            }
+            self.step = Step::Sending;
+            return Some(self.request(action));
+        }
+        self.step = Step::Confirm {
+            request: QueueRequest {
+                queue_ref: Some(snapshot.queue_ref),
+                queue_revision: Some(snapshot.queue_revision),
+                ..self.request(action)
+            },
+            count: snapshot.count,
+        };
+        None
+    }
+
+    fn confirm(&mut self) -> Option<QueueRequest> {
+        if !matches!(self.step, Step::Confirm { .. }) {
+            return None;
+        }
+        let Step::Confirm { request, .. } = std::mem::replace(&mut self.step, Step::Sending) else {
+            unreachable!()
+        };
+        Some(request)
+    }
+}
+
+async fn run_handoff(mut picker: Signal<Handoff>, epoch: u64, mut request: QueueRequest) {
+    use crate::app::api::post_queue_action;
+
+    if request.action == "read" {
+        let result = post_queue_action(&request).await.and_then(|env| {
+            if env.outcome != "ok" {
+                return Err(env.error_detail());
+            }
+            env.data
+                .ok_or_else(|| "No destination queue returned.".into())
+        });
+        let Some(write) = picker.write().finish_read(epoch, result) else {
+            return;
+        };
+        request = write;
+    }
+
+    let result = post_queue_action(&request).await;
+    let mut state = picker.write();
+    if state.epoch != epoch {
+        state.step = Step::Idle;
+        return;
+    }
+    state.step = Step::Message(match result {
+        Err(message) => message,
+        Ok(env) if !env.is_ok() => env.error_detail(),
+        Ok(env) if transfer_provider(&request.zone_id) == Some("lms") => {
+            if env.data.as_ref().and_then(|d| d["status"].as_str()) != Some("confirmed") {
+                "Not confirmed. Check both rooms before trying again.".into()
+            } else {
+                match request.action.as_str() {
+                    "copy" => "Queue copied",
+                    "swap" => "Queues swapped",
+                    _ => "Queue moved",
+                }
+                .into()
+            }
+        }
+        Ok(_) => "Queue transferred".into(),
+    });
 }
 
 /// Verbatim-URL contract, same as the armed target's art: `image_url` is
@@ -102,17 +282,150 @@ fn row_now_playing(np: Option<&NowPlaying>) -> Option<RowNowPlaying> {
     })
 }
 
+fn handoff_controls<'a>(
+    mut picker: Signal<Handoff>,
+    source: &Zone,
+    target: &Zone,
+    targets: impl Iterator<Item = &'a Zone>,
+) -> Element {
+    let state = picker.read();
+    let epoch = state.epoch;
+    let busy = matches!(state.step, Step::Reading(_) | Step::Sending);
+    let lms = transfer_provider(&source.zone_id) == Some("lms");
+    let submit = move |action: Option<&'static str>| {
+        move |_: Event<MouseData>| {
+            let mut current = picker.write();
+            if current.epoch != epoch {
+                return;
+            }
+            let request = match action {
+                Some(action) => current.start(action),
+                None => current.confirm(),
+            };
+            drop(current);
+            if let Some(request) = request {
+                spawn(run_handoff(picker, epoch, request));
+            }
+        }
+    };
+    let message = match &state.step {
+        Step::Idle => String::new(),
+        Step::Reading(_) => format!("Checking {}…", target.zone_name),
+        Step::Sending => "Updating queues…".into(),
+        Step::Message(message) => message.clone(),
+        Step::Confirm { request, count } => {
+            let from = &source.zone_name;
+            let to = &target.zone_name;
+            let tracks = if *count == 1 { "track" } else { "tracks" };
+            match request.action.as_str() {
+                "swap" => format!("Swap the queue in {from} with {count} {tracks} in {to}?"),
+                "copy" => {
+                    format!("Replace {count} {tracks} in {to} with a copy of the queue in {from}?")
+                }
+                _ => {
+                    format!("Move the queue from {from} to {to}, replacing {count} {tracks} there?")
+                }
+            }
+        }
+    };
+
+    rsx! {
+        div { class: "zones-strip-transfer",
+            span { class: "text-sm text-muted", if lms { "Queue destination:" } else { "Transfer queue to:" } }
+            select {
+                class: "form-select text-sm max-w-full",
+                aria_label: "Queue destination",
+                value: "{target.zone_id}",
+                disabled: busy,
+                onchange: move |evt| {
+                    let mut current = picker.write();
+                    if current.epoch == epoch && !matches!(current.step, Step::Sending) {
+                        current.target = evt.value();
+                        current.invalidate();
+                    }
+                },
+                for zone in targets {
+                    option { key: "{zone.zone_id}", value: "{zone.zone_id}", "{zone.zone_name}" }
+                }
+            }
+            if !matches!(state.step, Step::Confirm { .. }) {
+                button {
+                    class: "btn btn-ghost text-sm",
+                    r#type: "button",
+                    disabled: busy,
+                    onclick: submit(Some("transfer")),
+                    if lms { "Move" } else { "Transfer" }
+                }
+                if lms {
+                    button {
+                        class: "btn btn-ghost text-sm",
+                        r#type: "button",
+                        disabled: busy,
+                        onclick: submit(Some("copy")),
+                        "Copy"
+                    }
+                    button {
+                        class: "btn btn-ghost text-sm",
+                        r#type: "button",
+                        disabled: busy,
+                        onclick: submit(Some("swap")),
+                        "Swap"
+                    }
+                }
+            }
+            span { class: "text-sm min-w-0 break-words", role: "status", "{message}" }
+            if let Step::Confirm { request, .. } = &state.step {
+                button {
+                    class: "btn btn-ghost text-sm",
+                    r#type: "button",
+                    onclick: move |_| {
+                        let mut current = picker.write();
+                        if current.epoch == epoch && matches!(current.step, Step::Confirm { .. }) {
+                            current.invalidate();
+                        }
+                    },
+                    "Cancel"
+                }
+                button {
+                    class: "btn btn-primary text-sm",
+                    r#type: "button",
+                    onclick: submit(None),
+                    if request.action == "swap" { "Confirm swap" } else { "Replace queue" }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn ZonesStrip(props: ZonesStripProps) -> Element {
     let mut picker_open = use_signal(|| false);
-    let mut transfer_target = use_signal(|| None::<String>);
-    let mut transfer_status = use_signal(|| None::<String>);
+    let mut picker = use_signal(Handoff::default);
 
     let armed = props
         .armed_zone_id
         .as_ref()
         .and_then(|id| props.zones.iter().find(|z| &z.zone_id == id));
 
+    let source = armed
+        .filter(|_| picker_open())
+        .map_or("", |z| z.zone_id.as_str());
+    let targets = || {
+        props
+            .zones
+            .iter()
+            .filter(|z| eligible_pair(source, &z.zone_id))
+    };
+    let target = transfer_provider(source).and_then(|_| {
+        let state = picker.read();
+        targets()
+            .find(|z| z.zone_id == state.target)
+            .or_else(|| targets().next())
+    });
+    let target_id = target.map_or("", |z| z.zone_id.as_str());
+    if picker.peek().source != source || picker.peek().target != target_id {
+        picker.write().select(source, target_id);
+    }
     let Some(armed) = armed else {
         // No zones at all -- nothing to arm. The Library page's own empty
         // state already explains this; the strip just stays out of the way.
@@ -143,48 +456,10 @@ pub fn ZonesStrip(props: ZonesStripProps) -> Element {
     let volume_step = np.and_then(|n| n.volume_step);
 
     let armed_id = armed.zone_id.clone();
-    let armed_id_transfer = armed_id.clone();
-
-    let can_transfer = is_musicassistant(armed);
-    let transfer_targets: Vec<(String, String)> = if can_transfer {
-        props
-            .zones
-            .iter()
-            .filter(|z| is_musicassistant(z) && z.zone_id != armed.zone_id)
-            .map(|z| (z.zone_id.clone(), z.zone_name.clone()))
-            .collect()
-    } else {
-        Vec::new()
+    let mut close_picker = move || {
+        picker.write().select("", "");
+        picker_open.set(false);
     };
-    if can_transfer && transfer_target.read().is_none() {
-        if let Some((id, _)) = transfer_targets.first() {
-            transfer_target.set(Some(id.clone()));
-        }
-    }
-
-    let do_transfer = move |_| {
-        let Some(target) = transfer_target() else {
-            return;
-        };
-        let zone_id = armed_id_transfer.clone();
-        transfer_status.set(Some("Transferring…".to_string()));
-        spawn(async move {
-            let req = QueueRequest {
-                zone_id,
-                action: "transfer".to_string(),
-                item_id: None,
-                position: None,
-                target_zone_id: Some(target),
-            };
-            let message = match crate::app::api::post_queue_action(&req).await {
-                Ok(env) if env.is_ok() => "Queue transferred".to_string(),
-                Ok(env) => env.error_detail(),
-                Err(message) => message,
-            };
-            transfer_status.set(Some(message));
-        });
-    };
-
     let on_control = props.on_control;
     let on_arm = props.on_arm;
     // #596: one handler factory per event shape instead of a cloned zone-id
@@ -212,7 +487,7 @@ pub fn ZonesStrip(props: ZonesStripProps) -> Element {
             // strip container is the one place that hears them all.
             onkeydown: move |evt| {
                 if evt.key() == Key::Escape {
-                    picker_open.set(false);
+                    close_picker();
                 }
             },
             div { class: "zones-strip-inner",
@@ -229,7 +504,13 @@ pub fn ZonesStrip(props: ZonesStripProps) -> Element {
                     aria_label: if picker_open() { "Collapse zone picker" } else { "Expand zone picker" },
                     title: if picker_open() { "Collapse" } else { "Expand" },
                     aria_expanded: picker_open(),
-                    onclick: move |_| picker_open.toggle(),
+                    onclick: move |_| {
+                        if picker_open() {
+                            close_picker();
+                        } else {
+                            picker_open.set(true);
+                        }
+                    },
                     if has_image {
                         img {
                             class: "zones-strip-art",
@@ -359,8 +640,8 @@ pub fn ZonesStrip(props: ZonesStripProps) -> Element {
                                                     class: "zones-strip-picker-item",
                                                     r#type: "button",
                                                     onclick: move |_| {
+                                                        close_picker();
                                                         on_arm.call(zone_id_arm.clone());
-                                                        picker_open.set(false);
                                                     },
                                                     if let Some(np) = &row_np {
                                                         if np.has_image {
@@ -439,29 +720,122 @@ pub fn ZonesStrip(props: ZonesStripProps) -> Element {
                             }
                         }
                     }
-                    if can_transfer && !transfer_targets.is_empty() {
-                        div { class: "zones-strip-transfer",
-                            span { class: "text-sm text-muted", "Transfer queue to:" }
-                            select {
-                                class: "form-select text-sm",
-                                onchange: move |evt| transfer_target.set(Some(evt.value())),
-                                for (target_id, target_name) in transfer_targets.iter().cloned() {
-                                    option { key: "{target_id}", value: "{target_id}", "{target_name}" }
-                                }
-                            }
-                            button {
-                                class: "btn btn-ghost text-sm",
-                                r#type: "button",
-                                onclick: do_transfer,
-                                "Transfer"
-                            }
-                            if let Some(message) = transfer_status() {
-                                span { class: "text-xs text-muted", "{message}" }
-                            }
-                        }
+                    if let Some(target) = target {
+                        {handoff_controls(picker, armed, target, targets())}
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot(count: u64) -> serde_json::Value {
+        json!({
+            "zone_id": "lms:b", "count": count,
+            "items": if count == 0 { vec![] } else { vec!["track"] },
+            "queue_ref": "target-ref", "queue_revision": "target-revision"
+        })
+    }
+
+    #[test]
+    fn occupied_target_requires_single_use_confirmation_even_for_a_partial_page() {
+        for action in ["transfer", "copy", "swap"] {
+            let mut picker = Handoff::default();
+            picker.select("lms:a", "lms:b");
+            let read = picker.start(action).unwrap();
+            assert_eq!(
+                serde_json::to_value(read).unwrap(),
+                json!({"action":"read","zone_id":"lms:b","limit":1})
+            );
+            assert!(picker.start(action).is_none());
+            assert!(picker.finish_read(picker.epoch, Ok(snapshot(52))).is_none());
+            assert!(matches!(picker.step, Step::Confirm { count: 52, .. }));
+            assert!(picker.start(action).is_none());
+            let req = picker.confirm().unwrap();
+            assert_eq!(
+                serde_json::to_value(req).unwrap(),
+                json!({
+                    "action": action, "zone_id":"lms:a", "target_zone_id":"lms:b",
+                    "queue_ref":"target-ref", "queue_revision":"target-revision"
+                })
+            );
+            assert!(picker.confirm().is_none());
+            assert!(picker.start(action).is_none());
+        }
+    }
+
+    #[test]
+    fn changing_either_room_invalidates_inflight_reads_and_approval() {
+        for pair in [("lms:c", "lms:b"), ("lms:a", "lms:c")] {
+            let mut picker = Handoff::default();
+            picker.select("lms:a", "lms:b");
+            picker.start("transfer").unwrap();
+            let old = picker.epoch;
+            picker.select(pair.0, pair.1);
+            picker.select("lms:a", "lms:b");
+            picker.start("copy").unwrap();
+            assert!(picker.finish_read(old, Ok(snapshot(0))).is_none());
+            assert!(picker.finish_read(picker.epoch, Ok(snapshot(1))).is_none());
+            assert!(matches!(picker.step, Step::Confirm { .. }));
+            picker.select(pair.0, pair.1);
+            assert!(picker.confirm().is_none());
+        }
+    }
+
+    #[test]
+    fn only_empty_move_and_copy_proceed_unguarded() {
+        for action in ["transfer", "copy", "swap"] {
+            let mut picker = Handoff::default();
+            picker.select("lms:a", "lms:b");
+            picker.start(action).unwrap();
+            let req = picker.finish_read(picker.epoch, Ok(snapshot(0)));
+            if action == "swap" {
+                assert!(req.is_none());
+                assert!(matches!(picker.step, Step::Message(_)));
+            } else {
+                assert_eq!(
+                    serde_json::to_value(req.unwrap()).unwrap(),
+                    json!({
+                        "action":action, "zone_id":"lms:a", "target_zone_id":"lms:b"
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn never_authorize_an_incomplete_or_mismatched_read() {
+        for key in ["zone_id", "count", "queue_ref", "queue_revision"] {
+            let mut data = snapshot(1);
+            data[key] = json!(if key == "zone_id" { "lms:a" } else { "" });
+            let mut picker = Handoff::default();
+            picker.select("lms:a", "lms:b");
+            picker.start("transfer").unwrap();
+            assert!(picker.finish_read(picker.epoch, Ok(data)).is_none());
+            assert!(picker.confirm().is_none());
+        }
+    }
+
+    #[test]
+    fn music_assistant_only_moves_with_no_lms_preflight() {
+        let mut picker = Handoff::default();
+        picker.select("musicassistant:a", "lms:b");
+        assert!(picker.start("transfer").is_none());
+        picker.select("musicassistant:a", "musicassistant:a");
+        assert!(picker.start("transfer").is_none());
+        picker.select("musicassistant:a", "musicassistant:b");
+        assert!(picker.start("copy").is_none());
+        assert!(picker.start("swap").is_none());
+        assert_eq!(
+            serde_json::to_value(picker.start("transfer").unwrap()).unwrap(),
+            json!({
+                "action":"transfer", "zone_id":"musicassistant:a", "target_zone_id":"musicassistant:b"
+            })
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Zone discovery and now-playing.
 //!
 //! Read-only. Zone discovery and basic now-playing read the aggregator; extended
-//! now-playing uses the shared native music dispatcher.
+//! now-playing reads the requested provider's native recording snapshot.
 //!
 //! Both report [`Outcome::Ok`](crate::mcp::envelope::Outcome::Ok) on success and
 //! carry no `observed` block: for a read, the payload *is* the observation, and
@@ -20,6 +20,7 @@
 
 use crate::api::AppState;
 use crate::mcp::envelope::{Envelope, Refusal, Scope};
+use crate::mcp::routing::ZoneTarget;
 use crate::mcp::types::{now_playing_from_zone, McpNowPlaying, McpZone};
 use rust_mcp_sdk::{
     macros::{mcp_tool, JsonSchema},
@@ -39,7 +40,7 @@ pub struct HifiZonesTool {}
 /// Get current playback state for a zone
 #[mcp_tool(
     name = "hifi_now_playing",
-    description = "Read a zone’s current track, playback state, and volume. On native-ready Roon zones, use extended=true for detailed track metadata.",
+    description = "Read track, playback state and volume. Use extended=true for details where advertised in music_actions.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -108,7 +109,9 @@ pub async fn handle_now_playing(
     state: &AppState,
     args: HifiNowPlayingTool,
 ) -> Result<CallToolResult, CallToolError> {
-    if args.extended == Some(true) {
+    let target = ZoneTarget::classify(&args.zone_id);
+    let extended = args.extended == Some(true);
+    if extended && target != ZoneTarget::Lms {
         return crate::music_actions::native(
             state,
             "hifi_now_playing",
@@ -119,7 +122,6 @@ pub async fn handle_now_playing(
         )
         .await;
     }
-    let target = crate::mcp::routing::ZoneTarget::classify(&args.zone_id);
     let env =
         Envelope::read("hifi_now_playing", "get_now_playing").param("zone_id", &*args.zone_id);
 
@@ -130,7 +132,19 @@ pub async fn handle_now_playing(
                 zone_id: Some(args.zone_id.clone()),
                 zone_name: Some(zone.zone_name.clone()),
             };
-            Ok(env.scope(scope).json_result(&now_playing_from_zone(zone)))
+            let env = env.scope(scope);
+            if extended {
+                let params = serde_json::json!({ "zone_id": args.zone_id });
+                return match state
+                    .adapter_registry
+                    .library_content("lms", "now_playing", &params)
+                    .await
+                {
+                    Ok(data) => Ok(env.json_result(&data)),
+                    Err(error) => env.failed(error),
+                };
+            }
+            Ok(env.json_result(&now_playing_from_zone(zone)))
         }
         // The id is echoed back so a client can tell a typo from an absent zone.
         // The envelope goes further and names the tool that lists valid ids,

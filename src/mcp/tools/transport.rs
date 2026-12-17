@@ -83,7 +83,7 @@ use serde_json::json;
 pub struct HifiControlTool {
     /// Zone ID from hifi_zones.
     pub zone_id: String,
-    /// play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon: status, stop, set_repeat, set_shuffle, set_auto_radio. HQPlayer also: stop, mute. Seek: Roon/HQPlayer only.
+    /// play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon and LMS: status, stop, set_repeat, set_shuffle. Native Roon: set_auto_radio. HQPlayer also: stop, mute.
     pub action: String,
     /// Seek: finite, non-negative seconds (legacy form; omit when using seconds). Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,9 +119,42 @@ pub async fn handle_control(
         return result;
     }
     let target = ZoneTarget::classify(&args.zone_id);
+    if args.action == "seek" && args.seconds.is_some() && args.value.is_some() {
+        return Envelope::write("hifi_control", "seek")
+            .param("zone_id", args.zone_id.as_str())
+            .param("action", "seek")
+            .scope(Scope::for_zone(state, &args.zone_id, target.provider()).await)
+            .refused(
+                "Supply either seconds or value, not both.",
+                Refusal::invalid_parameter(
+                    "seconds",
+                    &["one position"],
+                    "Omit value when using seconds.",
+                ),
+            );
+    }
+
+    if target == ZoneTarget::Lms
+        && matches!(
+            args.action.as_str(),
+            "status"
+                | "seek"
+                | "set_repeat"
+                | "repeat_off"
+                | "repeat_track"
+                | "repeat_context"
+                | "set_shuffle"
+                | "shuffle_on"
+                | "shuffle_off"
+        )
+    {
+        return handle_lms_modes(state, &args).await;
+    }
     let native_only = match args.action.as_str() {
         "status" => Some(("zone_status", json!({}))),
-        "stop" if target != ZoneTarget::HqPlayer => Some(("stop", json!({}))),
+        "stop" if !matches!(target, ZoneTarget::HqPlayer | ZoneTarget::Lms) => {
+            Some(("stop", json!({})))
+        }
         "set_repeat" => Some(("set_repeat", json!({"mode": args.mode}))),
         "set_shuffle" => Some(("set_shuffle", json!({"enabled": args.enabled}))),
         "set_auto_radio" => Some(("set_auto_radio", json!({"enabled": args.enabled}))),
@@ -139,26 +172,14 @@ pub async fn handle_control(
         .await;
     }
 
-    if args.action == "seek" && args.seconds.is_some() && args.value.is_some() {
-        return Envelope::write("hifi_control", "seek")
-            .param("zone_id", args.zone_id.as_str())
-            .param("action", "seek")
-            .scope(Scope::for_zone(state, &args.zone_id, target.provider()).await)
-            .refused(
-                "Supply either seconds or value, not both.",
-                Refusal::invalid_parameter(
-                    "seconds",
-                    &["one position"],
-                    "Omit value when using seconds.",
-                ),
-            );
-    }
-
     if target == ZoneTarget::HqPlayer {
         return handle_hqplayer_control(state, args).await;
     }
 
-    if !CONTROL_ACTIONS.contains(&args.action.as_str()) && args.action != "play_pause" {
+    if !CONTROL_ACTIONS.contains(&args.action.as_str())
+        && args.action != "play_pause"
+        && !(target == ZoneTarget::Lms && args.action == "stop")
+    {
         return unknown_action(state, &args.zone_id, &args.action, CONTROL_ACTIONS).await;
     }
 
@@ -167,6 +188,7 @@ pub async fn handle_control(
     let backend_action = match args.action.as_str() {
         "play" => "play",
         "pause" => "pause",
+        "stop" => "stop",
         "playpause" | "play_pause" => "play_pause",
         "next" => "next",
         "previous" | "prev" => "previous",
@@ -379,6 +401,113 @@ pub async fn handle_control(
             }
         }
         Err(e) => env.failed(format!("Control error: {}", e)),
+    }
+}
+
+/// LMS's reliable transport endpoint has no seek or playlist-mode commands.
+/// These operations use its purpose-specific native RPC with readback instead.
+async fn handle_lms_modes(
+    state: &AppState,
+    args: &HifiControlTool,
+) -> Result<CallToolResult, CallToolError> {
+    let action = args.action.as_str();
+    let zone = args.zone_id.as_str();
+    let scope = Scope::for_zone(state, zone, Provider::Lms).await;
+    let known_zone = scope.zone_name.is_some();
+    let mut env = if action == "status" {
+        Envelope::read("hifi_control", "zone_status")
+    } else {
+        Envelope::write("hifi_control", action)
+    }
+    .scope(scope)
+    .param("zone_id", zone)
+    .param("action", action);
+    if !known_zone {
+        let detail = "Unknown LMS zone; call hifi_zones.";
+        return env.refused(
+            detail,
+            Refusal::UnknownTarget {
+                parameter: "zone_id",
+                discover_with: "hifi_zones",
+                detail: detail.into(),
+            },
+        );
+    }
+
+    let mut params = json!({"zone_id": zone});
+    let operation = match action {
+        "status" => "zone_status",
+        "seek" => {
+            let position = match parse_seek_position(args.seconds.map(f64::from).or(args.value)) {
+                Ok(position) => position,
+                Err(detail) => {
+                    return env.refused(
+                        "seek requires a finite, non-negative position in seconds",
+                        Refusal::invalid_parameter("value", &["seconds >= 0"], detail),
+                    );
+                }
+            };
+            env = match args.seconds {
+                Some(seconds) => env.param("seconds", seconds),
+                None => env.param("value", position),
+            };
+            params["seconds"] = json!(position);
+            "seek"
+        }
+        "set_repeat" | "repeat_off" | "repeat_context" | "repeat_track" => {
+            let mode = match action {
+                "repeat_off" => "off",
+                "repeat_context" => "all",
+                "repeat_track" => "one",
+                _ => match args.mode.as_deref() {
+                    Some(mode @ ("off" | "all" | "one")) => mode,
+                    _ => {
+                        return env.refused(
+                            "Repeat mode must be off, all (queue), or one (track).",
+                            Refusal::invalid_parameter(
+                                "mode",
+                                &["off", "all", "one"],
+                                "Pass a repeat mode.",
+                            ),
+                        );
+                    }
+                },
+            };
+            env = env.param("mode", mode);
+            params["mode"] = json!(mode);
+            "set_repeat"
+        }
+        "set_shuffle" | "shuffle_on" | "shuffle_off" => {
+            let enabled = match action {
+                "shuffle_on" => true,
+                "shuffle_off" => false,
+                _ => match args.enabled {
+                    Some(enabled) => enabled,
+                    None => {
+                        return env.refused(
+                            "set_shuffle requires enabled (true or false).",
+                            Refusal::invalid_parameter(
+                                "enabled",
+                                &["true", "false"],
+                                "Pass a boolean.",
+                            ),
+                        );
+                    }
+                },
+            };
+            env = env.param("enabled", enabled);
+            params["enabled"] = json!(enabled);
+            "set_shuffle"
+        }
+        _ => return unknown_action(state, zone, action, CONTROL_ACTIONS).await,
+    };
+    match state
+        .adapter_registry
+        .library_content("lms", operation, &params)
+        .await
+    {
+        Ok(data) => Ok(env.json_result(&data)),
+        Err(error) => env.failed(format!("Control error: {error}")),
     }
 }
 

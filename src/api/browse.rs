@@ -111,8 +111,7 @@ mirror!(
     crate::music_actions::domains::handle_profiles
 );
 
-/// `POST /api/queue` -- read, jump, reorder, remove, clear, or transfer a
-/// zone's queue. Same verb vocabulary as the `hifi_queue` MCP tool.
+/// `POST /api/queue` -- the same queue reads, edits and room actions as `hifi_queue`.
 pub async fn queue_handler(
     State(state): State<AppState>,
     Json(args): Json<HifiQueueTool>,

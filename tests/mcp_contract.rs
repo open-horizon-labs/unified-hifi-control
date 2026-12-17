@@ -1961,7 +1961,6 @@ async fn hifi_control_seek_routes_roon_and_refuses_the_rest_by_capability() {
 
     // Providers without a wired seek name the capability.
     for zone_id in [
-        "lms:aa:bb:cc:dd:ee:ff",
         "openhome:abc",
         "upnp:abc",
         "spotify:abc",
@@ -3530,6 +3529,7 @@ async fn lms_round_trip_pins_the_action_map_and_the_volume_sign() {
     let expected: &[(&str, Value, &[&str])] = &[
         ("play", Value::Null, &["play"]),
         ("pause", Value::Null, &["pause"]),
+        ("stop", Value::Null, &["stop"]),
         // playpause maps to backend "play_pause", which LMS expresses as a bare
         // "pause" toggle. Mapping it to "play" instead would break the toggle.
         ("playpause", Value::Null, &["pause"]),
@@ -4270,6 +4270,21 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "capabilities",
         DisplayOnly("wrapper for one provider's capability entries, in vocabulary order"),
     ),
+    (
+        "music_actions",
+        DisplayOnly("per-zone map of registered tool names to their available actions"),
+    ),
+    ("hifi_album", Consumed("hifi_album.action")),
+    ("hifi_artist", Consumed("hifi_artist.action")),
+    ("hifi_control", Consumed("hifi_control.action")),
+    ("hifi_favorites", Consumed("hifi_favorites.action")),
+    ("hifi_library", Consumed("hifi_library.action")),
+    ("hifi_now_playing", Consumed("hifi_now_playing.extended")),
+    ("hifi_play", Consumed("hifi_play.action")),
+    ("hifi_play_ref", Consumed("hifi_play_ref.action")),
+    ("hifi_playlist", Consumed("hifi_playlist.action")),
+    ("hifi_profiles", DisplayOnly("indicates that profile discovery is available for this zone")),
+    ("hifi_queue", Consumed("hifi_queue.action")),
     (
         "capability",
         DisplayOnly(
@@ -6097,15 +6112,36 @@ async fn populated_payloads_survive_sse_framing() {
 /// change these bytes.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
-async fn music_actions_match_across_http_and_mcp_without_native_control() {
+async fn music_actions_match_across_http_and_mcp_on_lyrion() {
     let h = LmsHarness::start().await;
+    let report = capability_payload(
+        &h.app
+            .call_tool("hifi_capabilities", json!({"zone_id":h.zone_id()}))
+            .await,
+    );
+    let actions = &report["zones"][0]["music_actions"];
+    for (tool, action) in [
+        ("hifi_control", "stop"),
+        ("hifi_queue", "jump"),
+        ("hifi_play_ref", "next"),
+        ("hifi_album", "find"),
+        ("hifi_library", "genres"),
+        ("hifi_now_playing", "extended"),
+        ("hifi_playlist", "items"),
+    ] {
+        assert!(
+            actions[tool].as_array().unwrap().contains(&json!(action)),
+            "{actions}"
+        );
+    }
+    assert!(actions.get("hifi_listen_later").is_none());
     for (domain, mut args) in [
         ("album", json!({"action":"versions","ref":"album"})),
         (
             "artist",
             json!({"action":"appearances","ref":"artist","profile_id":"listener"}),
         ),
-        ("library", json!({"action":"genres"})),
+        ("library", json!({"action":"tags"})),
         (
             "favorites",
             json!({"action":"add","ref":"track","profile_id":"listener"}),
@@ -6146,7 +6182,14 @@ async fn music_actions_match_across_http_and_mcp_without_native_control() {
         )
         .unwrap();
         assert_eq!(http, result["structuredContent"]);
-        assert_eq!(http["outcome"], "unsupported", "{http}");
+        match domain {
+            "profiles" => {
+                assert_eq!(http["outcome"], "ok", "{http}");
+                assert_eq!(http["data"]["profiles"][0]["id"], "server");
+            }
+            "artist" | "favorites" => assert_eq!(http["outcome"], "invalid", "{http}"),
+            _ => assert_eq!(http["outcome"], "unsupported", "{http}"),
+        }
         assert_eq!(http["tool"], format!("hifi_{domain}"));
     }
     h.stop().await;
@@ -6419,22 +6462,16 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
         "queue_reorder",
         "queue_remove",
         "queue_clear",
+        "queue_transfer",
         "play_next",
         "repeat_mode",
         "shuffle_mode",
-        // multiroom_sync, browse, saved_playlists and favorites are
-        // deliberately absent here: #517 wired LMS sync groups (#513) to
-        // `hifi_zone_group`, and #531 wired browse/saved_playlists/favorites
-        // to `hifi_collections`, so all four are `supported` and are
-        // asserted as such below rather than as not-yet-implemented.
+        "seek",
     ] {
-        let entry = caps
-            .get(capability)
-            .unwrap_or_else(|| panic!("lms/{capability} missing"));
         assert_eq!(
-            support_of(entry),
-            NOT_IMPLEMENTED,
-            "lms/{capability} must read as not-yet-implemented until its issue lands"
+            support_of(&caps[capability]),
+            SUPPORTED,
+            "a DJ must discover lms/{capability} before trying it"
         );
     }
 
@@ -6456,6 +6493,72 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
             "lms/{capability} is wired to hifi_collections since #531"
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn lms_room_actions_require_distinct_known_rooms_and_destination_guards() {
+    let _settings = SettingsFixture::with_hqplayer(true);
+    let bus = create_bus();
+    let state = build_state_with_bus(bus.clone(), None, None).await;
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    seed_zone(&bus, &state, "lms:abc", "Desk").await;
+    seed_zone(&bus, &state, "lms:xyz", "Study").await;
+    let app = TestApp::with_state(state);
+    let caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":"lms:abc"}))
+            .await,
+    );
+    let actions = caps["zones"][0]["music_actions"]["hifi_queue"]
+        .as_array()
+        .unwrap();
+    for action in ["transfer", "copy", "swap"] {
+        assert!(actions.contains(&json!(action)), "{caps}");
+        let args = json!({
+            "zone_id":"lms:abc", "target_zone_id":"lms:xyz", "action":action,
+            "queue_ref":"target-ref", "queue_revision":"target-revision"
+        });
+        for (field, value) in [
+            ("target_zone_id", json!("lms:abc")),
+            ("target_zone_id", json!("roon:xyz")),
+            ("target_zone_id", Value::Null),
+            ("queue_ref", Value::Null),
+            ("queue_revision", Value::Null),
+            ("offset", json!(0)),
+            ("queue_item_id", json!(1)),
+            ("position", json!(0)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            let result = app.call_tool("hifi_queue", invalid).await;
+            assert_eq!(
+                result["structuredContent"]["outcome"], "invalid",
+                "{result}"
+            );
+        }
+        let mut missing = args.clone();
+        missing["target_zone_id"] = json!("lms:missing");
+        let result = app.call_tool("hifi_queue", missing).await;
+        assert_eq!(
+            result["structuredContent"]["refusal"]["reason"], "unknown_target",
+            "{result}"
+        );
+        let result = app.call_tool("hifi_queue", args).await;
+        assert!(
+            result_text(&result).contains("LMS host not configured"),
+            "{result}"
+        );
+        if action != "transfer" {
+            let other = json!({"zone_id":"musicassistant:a","target_zone_id":"musicassistant:b","action":action});
+            let result = app.call_tool("hifi_queue", other).await;
+            assert_eq!(
+                result["structuredContent"]["outcome"], "invalid",
+                "{result}"
+            );
+        }
+    }
+    task.abort();
 }
 
 /// OpenHome and UPnP volume was ❌ in AGENTS.md and `not_implemented` in #395.
@@ -6568,7 +6671,13 @@ async fn openhome_and_upnp_volume_reports_the_integer_it_actually_sends() {
 #[serial_test::serial(uhc_config_dir)]
 async fn every_supported_capability_reaches_that_providers_own_adapter() {
     let _settings = SettingsFixture::with_hqplayer(true);
-    let app = TestApp::new().await;
+    let bus = create_bus();
+    let state = build_state_with_bus(bus.clone(), None, None).await;
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    seed_zone(&bus, &state, "lms:abc", "Library player").await;
+    seed_zone(&bus, &state, "lms:xyz", "Other player").await;
+    let app = TestApp::with_state(state);
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
 
     // Each adapter's own refusal for an id it does not know. Distinct per
@@ -6655,6 +6764,25 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
                 Some(("hifi_spotify", json!({ "action": "playlists" })))
             }
             "queue_read" => Some(("hifi_queue", json!({ "zone_id": zone_id }))),
+            "queue_jump" | "queue_remove" | "queue_reorder" | "queue_clear"
+                if provider == "lms" =>
+            {
+                let mut args = json!({
+                    "zone_id": zone_id, "action": capability.trim_start_matches("queue_"),
+                    "queue_ref": "unconfigured", "queue_revision": "unconfigured",
+                });
+                match capability {
+                    "queue_jump" => args["queue_item_id"] = json!(1),
+                    "queue_reorder" | "queue_remove" => {
+                        args["queue_item_ids"] = json!([1]);
+                        if capability == "queue_reorder" {
+                            args["placement"] = json!("next");
+                        }
+                    }
+                    _ => {}
+                }
+                Some(("hifi_queue", args))
+            }
             "queue_jump" => Some((
                 "hifi_queue",
                 json!({ "zone_id": zone_id, "action": "jump", "item_id": "item" }),
@@ -6742,6 +6870,10 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
                 "supports action='play' or action='queue'"
             } else if capability == "play_by_ref" {
                 "unknown or expired"
+            } else if *provider == "lms" && capability == "favorites" {
+                "Could not read LMS favorite or radio folder"
+            } else if *provider == "lms" && capability == "radio" {
+                "Could not list LMS radio menus"
             } else if *provider == "roon" && capability == "multiroom_sync" {
                 // The disconnected fake never populates a zone, so
                 // `resolve_roon_output` fails before `set_group_members` ever
@@ -6767,9 +6899,10 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
     // Asserted exactly, not as a floor: a floor would pass while a cell silently
     // stopped being reported as supported, which is the direction that hides a
     // capability rather than inventing one.
+    task.abort();
     assert_eq!(
-        proved, 59,
-        "{proved} supported cells exercised, expected 59. Update the count when support changes."
+        proved, 69,
+        "{proved} supported cells exercised, expected 69. Update the count when support changes."
     );
 }
 

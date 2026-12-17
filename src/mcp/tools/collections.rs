@@ -20,7 +20,7 @@
 //! honestly: reachable through their own provider tools today, not yet wired
 //! to this one. See #531's PR body for what remains.
 
-use crate::adapters::roon::RoonBrowseError;
+use crate::adapters::{lms::RADIO_ROOT_PATH, roon::RoonBrowseError};
 use crate::api::AppState;
 use crate::mcp::capabilities::{support, Capability, Support};
 use crate::mcp::collection_locations::{
@@ -569,24 +569,59 @@ async fn handle_lms(
         (Some(_), Some(_)) => unreachable!("path/location exclusivity checked by caller"),
     };
     let provider_path = parent_location.last_provider_path();
-    let operation = format!("collections_{}", args.action);
+    let favorite_folders = args.action == "favorites"
+        || (args.action == "browse"
+            && provider_path.is_some_and(|path| {
+                matches!(path, "favorites" | "favorites:folder" | RADIO_ROOT_PATH)
+                    || path.starts_with("radio:")
+            }));
+    let operation = match args.action.as_str() {
+        _ if favorite_folders => "collections_favorite_folders",
+        "playlists" => "collections_playlists",
+        _ => "collections_browse",
+    };
+    let mut params = json!({
+        "path": provider_path,
+        "media_type": args.media_type,
+        "zone_id": args.zone_id,
+        "limit": limit,
+        "offset": offset,
+    });
+    if favorite_folders {
+        if !env
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.zone_name.is_some())
+        {
+            return env.refused(
+                "LMS zone not found.",
+                Refusal::UnknownTarget {
+                    parameter: "zone_id",
+                    discover_with: "hifi_zones",
+                    detail: "Choose a discovered LMS zone before browsing favorites or radio."
+                        .into(),
+                },
+            );
+        }
+        // Use the saved names, never positions or session IDs, even when
+        // opening a location minted by the old positional radio browser.
+        let trail: Vec<&str> = parent_location
+            .steps()
+            .iter()
+            .filter_map(|step| {
+                let path = step.provider_path.as_deref()?;
+                (path == "favorites:folder"
+                    || path
+                        .strip_prefix("radio:")
+                        .is_some_and(|tail| tail.contains(':')))
+                .then_some(step.title.as_str())
+            })
+            .collect();
+        params["trail"] = json!(trail);
+    }
     let response = match state
         .adapter_registry
-        .library_content(
-            "lms",
-            &operation,
-            &json!({
-                "path": provider_path,
-                "media_type": args.media_type,
-                // LMS radio is XMLBrowser, which refuses a server-level
-                // request, so the zone has to reach the adapter (see
-                // `LmsAdapter::browse_radio`). Every other LMS collection
-                // query is server-level and ignores this.
-                "zone_id": args.zone_id,
-                "limit": limit,
-                "offset": offset,
-            }),
-        )
+        .library_content("lms", operation, &params)
         .await
     {
         Ok(value) => value,
@@ -612,11 +647,8 @@ async fn handle_lms(
             .get("subtitle")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        // A navigable row carries `path` (another collection to browse); a
-        // playable leaf carries either `kind`+`id` (a durable LMS entity --
-        // `LmsPlayTarget::Library`) or `url` (a favorite, which LMS gives no
-        // durable id for -- `LmsPlayTarget::Url`). Saved playlists carry both
-        // a browse location and a whole-collection playback ref.
+        // Playable rows identify a database item, a verified-on-play favorite,
+        // or a radio directory URL. Saved playlists can also be browsed.
         let (path, location) = match item.get("path").and_then(Value::as_str) {
             Some(provider_path) => {
                 let target =
@@ -667,7 +699,18 @@ async fn handle_lms(
                     })
                     .await,
             ),
-            (_, _, Some(url)) => Some(
+            (Some("favorite"), _, Some(url)) => Some(
+                state
+                    .mcp_refs
+                    .mint(RefTarget::Lms {
+                        target: crate::adapters::lms::LmsPlayTarget::Favorite {
+                            url: url.to_owned(),
+                        },
+                        title: title.clone(),
+                    })
+                    .await,
+            ),
+            (None, _, Some(url)) => Some(
                 state
                     .mcp_refs
                     .mint(RefTarget::Lms {

@@ -364,19 +364,20 @@ fn routed(target: ZoneTarget, capability: Capability) -> Option<Support> {
             (target == ZoneTarget::Spotify
                 && matches!(target.for_transport(), TransportRoute::Spotify))
                 || target == ZoneTarget::HqPlayer
+                || matches!(target.for_transport(), TransportRoute::Lms)
                 || (target == ZoneTarget::MusicAssistant
                     && matches!(target.for_transport(), TransportRoute::MusicAssistant))
         }
         Capability::QueueRead => matches!(
             target,
-            ZoneTarget::Roon | ZoneTarget::Spotify | ZoneTarget::MusicAssistant
+            ZoneTarget::Roon | ZoneTarget::Lms | ZoneTarget::Spotify | ZoneTarget::MusicAssistant
         ),
         Capability::QueueJump
         | Capability::QueueReorder
         | Capability::QueueRemove
         | Capability::QueueClear
-        | Capability::QueueTransfer => target == ZoneTarget::MusicAssistant,
-        Capability::PlayNext => target == ZoneTarget::MusicAssistant,
+        | Capability::QueueTransfer
+        | Capability::PlayNext => matches!(target, ZoneTarget::Lms | ZoneTarget::MusicAssistant),
         // #517: LMS (#513) and Roon (#515) both implement the
         // multiroom_status/multiroom_set_members/multiroom_ungroup contract at
         // the adapter layer, exactly like Music Assistant. `hifi_zone_group`
@@ -415,12 +416,10 @@ fn routed(target: ZoneTarget, capability: Capability) -> Option<Support> {
                 ZoneTarget::Roon | ZoneTarget::Lms | ZoneTarget::MusicAssistant
             )
         }
-        // #740: Roon dispatches `Command::Seek` through the reliable runtime
-        // (`execute_roon_runtime_command`); HQPlayer keeps its own seek in
-        // `handle_hqplayer_control`. No other adapter's hifi_control path seeks.
         Capability::Seek => matches!(
             (target, target.for_transport()),
             (ZoneTarget::Roon, TransportRoute::Roon)
+                | (ZoneTarget::Lms, TransportRoute::Lms)
                 | (ZoneTarget::HqPlayer, TransportRoute::HqPlayer)
         ),
     };
@@ -547,41 +546,6 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
          browse.")),
 
     // -------------------------------------------------------------------------
-    // LMS. **Not one ProviderCannot** -- every gap here is UHC's, verified live
-    // against Lyrion 9.1.2 in #402/#403. This is the row the issue's third
-    // acceptance criterion is about.
-    // -------------------------------------------------------------------------
-    (ZoneTarget::Lms, Capability::QueueRead, Gap::NotWired("#400",
-        "status <player> <start> <n> returns the whole current playlist with playlist_cur_index; \
-         verified live.")),
-    (ZoneTarget::Lms, Capability::QueueJump, Gap::NotWired("#400",
-        "playlist index <n> jumps to a queue position; verified live.")),
-    (ZoneTarget::Lms, Capability::QueueReorder, Gap::NotWired("#400",
-        "playlist move <from> <to> reorders the queue; verified live. Roon cannot do this and \
-         LMS can, which is why this capability exists in the vocabulary at all.")),
-    (ZoneTarget::Lms, Capability::QueueRemove, Gap::NotWired("#400",
-        "playlist delete <index> removes one queued item; verified live.")),
-    (ZoneTarget::Lms, Capability::QueueClear, Gap::NotWired("#400",
-        "playlist clear empties the queue; verified live.")),
-    (ZoneTarget::Lms, Capability::QueueTransfer, Gap::NotWired("#400",
-        "sync <playerid> was verified live (#403) to merge a player into another's sync group by \
-         adopting the leader's queue, which destroys the source's queue rather than transferring \
-         it; the CLI reference names no dedicated queue-to-queue transfer command. A composite \
-         emulation -- read the source's playlist, replay it against the target with \
-         playlistcontrol, then playlist clear the source -- is buildable from primitives #400 \
-         already verified live, but is not wired.")),
-    (ZoneTarget::Lms, Capability::PlayNext, Gap::NotWired("#403",
-        "playlistcontrol cmd:insert places an item immediately after the current one, verified \
-         live -- and LmsPlayAction::Insert is already modelled in the adapter and simply \
-         unreachable from MCP.")),
-    (ZoneTarget::Lms, Capability::RepeatMode, Gap::NotWired("#403",
-        "playlist repeat <0|1|2> and playlist repeat ? read and write it; verified live. Note \
-         the mode lives on the sync master, so setting it changes every member.")),
-    (ZoneTarget::Lms, Capability::ShuffleMode, Gap::NotWired("#403",
-        "playlist shuffle <0|1|2> and playlist shuffle ? read and write it; verified live. \
-         Setting it reshuffles the queue, so it is also a queue mutation.")),
-
-    // -------------------------------------------------------------------------
     // OpenHome. Transport, skip and (since #398) volume are routed.
     // -------------------------------------------------------------------------
     (ZoneTarget::OpenHome, Capability::Search, Gap::ProviderCannot(OPENHOME_RENDERER_HAS_NO_LIBRARY)),
@@ -695,10 +659,6 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
     // protocol offers an absolute seek that UHC's MCP path does not call. These
     // cells rest on protocol documentation, not on a call to a device.
     // -------------------------------------------------------------------------
-    (ZoneTarget::Lms, Capability::Seek, Gap::NotWired("#795",
-        "the Lyrion CLI's `<player> time <seconds>` seeks within the current track; taken from \
-         the CLI reference, not yet exercised against a live server, and UHC's LMS MCP path does \
-         not call it.")),
     (ZoneTarget::OpenHome, Capability::Seek, Gap::NotWired("#795",
         "OpenHome's Transport:1 service defines SeekSecondAbsolute and SeekSecondRelative, which \
          UHC's OpenHome adapter does not call. Verified from the OpenHome service definitions, \
@@ -1046,11 +1006,6 @@ mod tests {
     fn every_lms_gap_cites_live_verification() {
         for (capability, support) in support_table(ZoneTarget::Lms) {
             if let Support::NotImplemented { evidence, .. } = support {
-                // Seek (#740) rests on the CLI reference and says so; it is not a
-                // live check, and the cell must not claim one.
-                if capability == Capability::Seek {
-                    continue;
-                }
                 assert!(
                     evidence.contains(LMS_EVIDENCE_MARKER)
                         || evidence.contains("verified against live"),

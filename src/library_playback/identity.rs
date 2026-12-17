@@ -143,10 +143,26 @@ impl std::fmt::Display for LmsSearchResultType {
 /// pointer (controller shortcuts). It has no variant for a positional search breadcrumb:
 /// that is a positional breadcrumb that can play the wrong item with no error, so it can never be
 /// expressed here, let alone persisted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LmsDurableTarget {
     Library { item: LmsSearchResultType, id: i64 },
     SavedPlaylist { id: i64 },
+    Favorite { url: String },
     Url { url: String },
+}
+
+impl std::fmt::Debug for LmsDurableTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Library { item, id } => f
+                .debug_struct("Library")
+                .field("item", item)
+                .field("id", id)
+                .finish(),
+            Self::SavedPlaylist { id } => f.debug_struct("SavedPlaylist").field("id", id).finish(),
+            Self::Favorite { .. } => f.debug_struct("Favorite").finish_non_exhaustive(),
+            Self::Url { .. } => f.debug_struct("Url").finish_non_exhaustive(),
+        }
+    }
 }

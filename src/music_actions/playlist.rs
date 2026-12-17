@@ -11,6 +11,8 @@ use rust_mcp_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod lyrion;
+
 const TOOL: &str = "hifi_playlist";
 
 pub const ACTIONS: &[(&str, &str)] = &[
@@ -248,6 +250,9 @@ pub async fn handle_playlist(
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("zone_id");
         fields.remove("action");
+    }
+    if args.zone_id.starts_with("lms:") {
+        return lyrion::handle(state, action, native_action, &args.zone_id, payload).await;
     }
     native(state, TOOL, action, &args.zone_id, native_action, payload).await
 }
