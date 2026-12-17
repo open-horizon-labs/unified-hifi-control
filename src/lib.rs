@@ -84,6 +84,8 @@ pub mod shortcuts;
 #[cfg(feature = "server")]
 pub mod mqtt;
 #[cfg(feature = "server")]
+pub mod music_actions;
+#[cfg(feature = "server")]
 pub mod music_context;
 // Adaptive producer publication: internal bus + aggregator-owned state (#324).
 // Server-only: it necessarily touches both `crate::bus` and `crate::adaptive`.

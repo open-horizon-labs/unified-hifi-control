@@ -64,7 +64,7 @@ fn apple_music_action_requires_owner(action: &str) -> bool {
 
 #[mcp_tool(
     name = "hifi_apple_music",
-    description = "Apple Music content via a paired companion; authorization stays on-device. For exact playback use hifi_search/hifi_play_ref. Feedback must be explicit; never infer dislike from skips."
+    description = "Paired Apple Music companion. Feedback must be explicit; never infer dislike from skips."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiAppleMusicTool {

@@ -384,6 +384,17 @@ fn is_protected(path: &str, method: &axum::http::Method) -> bool {
     matches!(
         path,
         "/control"
+            | "/api/album"
+            | "/api/artist"
+            | "/api/library"
+            | "/api/favorites"
+            | "/api/listen_later"
+            | "/api/playlist"
+            | "/api/profiles"
+            | "/api/queue"
+            | "/api/search"
+            | "/api/play_ref"
+            | "/api/collections"
             | "/knob/control"
             | "/knob/config"
             // A remote key that starts a shortcut starts playback, like the two above.
@@ -554,6 +565,24 @@ mod tests {
         assert!(is_protected("/api/settings", &axum::http::Method::POST));
         assert!(!is_protected("/roon/zones", &axum::http::Method::GET));
         assert!(is_protected("/roon/control", &axum::http::Method::POST));
+        for domain in [
+            "album",
+            "artist",
+            "library",
+            "favorites",
+            "listen_later",
+            "playlist",
+            "profiles",
+            "queue",
+            "search",
+            "play_ref",
+            "collections",
+        ] {
+            assert!(is_protected(
+                &format!("/api/{domain}"),
+                &axum::http::Method::POST
+            ));
+        }
     }
 
     #[test]

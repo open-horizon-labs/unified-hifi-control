@@ -284,6 +284,13 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
 | `hifi_play_ref` | Play or queue an exact search result |
 | `hifi_queue` | Read the current provider queue (including Roon); edit Music Assistant queues |
+| `hifi_album` | Find editions, tracks, credits, reviews and descriptions |
+| `hifi_artist` | Read artist details, related performers and appearances |
+| `hifi_profiles` | List listener profiles |
+| `hifi_library` | Browse albums, tracks, tags and genres; check or add an album |
+| `hifi_favorites` | List favorite albums; inspect or change album and track favorites |
+| `hifi_listen_later` | List, save, mark played or remove albums |
+| `hifi_playlist` | Browse and edit regular playlists, preview and manage smart playlists |
 | `hifi_spotify` | Access Spotify playlists/liked tracks and create/edit playlists |
 | `hifi_status` | Overall bridge status |
 | `hifi_hqplayer_status` | HQPlayer Embedded status and pipeline |
@@ -293,7 +300,15 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 *Spotify is a controller for existing Spotify Connect devices, not a receiver. Spotify search, exact play/queue-add, queue read, playlists, liked tracks, repeat, and shuffle require the corresponding OAuth scopes. New Development Mode applications cannot use the removed categories, featured-playlists, or new-releases browse endpoints; UHC defaults to that mode. Existing Extended Quota applications can explicitly retain those legacy browse calls with `UHC_SPOTIFY_QUOTA_MODE=extended`. Spotify exposes no active-queue jump/reorder/remove/clear/transfer operations, and Transfer Playback selects one device rather than synchronizing a multiroom group. Transport controls work with all enabled adapters.*
 
-Roon queue reads return a fresh snapshot of up to 50 items using Roon's transport queue subscription. `truncated: true` means more items were omitted; `total` is then `null` because the subscription does not supply the full count. An empty queue returns an empty list; disconnection or timeout returns an error. Roon queue jump and mutations remain unavailable.
+### Extended music controls
+
+Call `hifi_capabilities` with `zone_id` from `hifi_zones`. A zone's `music_actions` lists live extensions to the provider baseline. When an extension disappears, refresh discovery before using its references. The HTTP mirrors accept the same typed fields as MCP: `POST /api/album`, `/api/artist`, `/api/profiles`, `/api/library`, `/api/favorites`, `/api/listen_later` and `/api/playlist`.
+
+For example, use `hifi_profiles` to select a listener. Pass `{"zone_id":"roon:office","mode":"catalog","profile_id":"listener","query":"Keith Jarrett"}` to `hifi_search` or `POST /api/search`. Copy an album's `item_ref` into `{"zone_id":"roon:office","action":"versions","ref":"…"}` for `hifi_album` or `POST /api/album`. To play an edition, use `hifi_play_ref` with `kind` set to `album_version`, its `ref`, the parent `album_ref`, `profile_id` and the same `zone_id`. `hifi_collections` browses streaming services. Use `hifi_now_playing` with `extended: true` for recording metadata and `hifi_music_details` for attributed HiPhi Cloud facts (requires pairing).
+
+For the optional native Roon connection, set `UHC_ROON_NATIVE_CORE_ID` to the paired Core ID and `UHC_ROON_NATIVE_HOST` to its LAN IP (TCP 9332). For non-UUID Core IDs supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits). **Settings → Capabilities → Allow native Roon writes** lets controllers edit playback and collections. It defaults off and takes effect without restarting. Standard extension controls remain available independently.
+
+`hifi_queue` reads up to 50 items through the standard Roon extension. For native edits, use `queue_revision` with the matching `queue_ref` from a fresh read; `clear` keeps the current item. Refresh after a reconnect or concurrent edit. An accepted write is not confirmation: check state before acting again. Do not retry a timed-out mutation blindly.
 
 **The local MCP endpoint is unauthenticated by default.** Only expose it to people and clients you trust with playback and listening history. To require [controller authentication](docs/controller-auth.md), set `UHC_REQUIRE_CONTROLLER_AUTH=1`. See [Security and Network Exposure](#security-and-network-exposure).
 

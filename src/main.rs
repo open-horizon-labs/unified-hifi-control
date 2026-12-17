@@ -275,6 +275,8 @@ mod server {
         // Construct the one state owner before any adapter can publish. Its bus subscription still
         // starts below, before adapters start, so broadcast zone events cannot race startup.
         let zone_aggregator = Arc::new(aggregator::ZoneAggregator::new(bus.clone()));
+        zone_aggregator
+            .set_roon_native_writes(app_settings.capabilities.roon_native_writes_enabled());
 
         // The reliable lanes deliberately commit *into* the aggregator; they retain no competing
         // projection store.  Start the actor after the aggregator's bus subscription is ready and
@@ -1146,6 +1148,13 @@ mod server {
             // /roon/image and /now_playing/image but resolves an opaque ref
             // minted by hifi_collections instead of a live zone's own state.
             .route("/api/collections/image", get(api::collections_image_handler))
+            .route("/api/album", post(api::browse::album_handler))
+            .route("/api/artist", post(api::browse::artist_handler))
+            .route("/api/library", post(api::browse::library_handler))
+            .route("/api/favorites", post(api::browse::favorites_handler))
+            .route("/api/listen_later", post(api::browse::listen_later_handler))
+            .route("/api/playlist", post(api::browse::playlist_handler))
+            .route("/api/profiles", post(api::browse::profiles_handler))
             .route("/api/queue", post(api::browse::queue_handler))
             .route("/api/play_ref", post(api::browse::play_ref_handler))
             .route("/api/search", post(api::browse::search_handler))

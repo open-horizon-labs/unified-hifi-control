@@ -1,7 +1,7 @@
 //! Zone discovery and now-playing.
 //!
-//! Read-only. Both tools read from the aggregator, never from an adapter, per
-//! AGENTS.md ("Adapters are dumb, Aggregator owns state").
+//! Read-only. Zone discovery and basic now-playing read the aggregator; extended
+//! now-playing uses the shared native music dispatcher.
 //!
 //! Both report [`Outcome::Ok`](crate::mcp::envelope::Outcome::Ok) on success and
 //! carry no `observed` block: for a read, the payload *is* the observation, and
@@ -39,13 +39,16 @@ pub struct HifiZonesTool {}
 /// Get current playback state for a zone
 #[mcp_tool(
     name = "hifi_now_playing",
-    description = "Read a zone’s current track, playback state, and volume.",
+    description = "Read a zone’s current track, playback state, and volume. On native-ready Roon zones, use extended=true for detailed track metadata.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiNowPlayingTool {
     /// Zone ID from hifi_zones.
     pub zone_id: String,
+    /// True to request native track metadata (e.g. credits and genres) instead of the basic state. Default: false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extended: Option<bool>,
 }
 
 /// The `hifi_zones` / `hifi://zones` resource payload, read straight from the
@@ -105,6 +108,17 @@ pub async fn handle_now_playing(
     state: &AppState,
     args: HifiNowPlayingTool,
 ) -> Result<CallToolResult, CallToolError> {
+    if args.extended == Some(true) {
+        return crate::music_actions::native(
+            state,
+            "hifi_now_playing",
+            "get_now_playing",
+            &args.zone_id,
+            "now_playing",
+            serde_json::json!({}),
+        )
+        .await;
+    }
     let target = crate::mcp::routing::ZoneTarget::classify(&args.zone_id);
     let env =
         Envelope::read("hifi_now_playing", "get_now_playing").param("zone_id", &*args.zone_id);

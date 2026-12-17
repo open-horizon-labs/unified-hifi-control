@@ -60,6 +60,8 @@ struct RegisteredAdapter {
 /// - Start only enabled adapters
 /// - Coordinate graceful shutdown
 pub struct AdapterCoordinator {
+    /// Keeps overlapping settings requests from interleaving lifecycle changes and rollbacks.
+    pub(crate) settings_update: tokio::sync::Semaphore,
     adapters: RwLock<HashMap<String, RegisteredAdapter>>,
     /// Companion workers grouped under their provider's one client-visible
     /// projection.  Lifecycle operations cancel the whole group before the
@@ -74,18 +76,13 @@ pub struct AdapterCoordinator {
 
 impl AdapterCoordinator {
     pub fn new(bus: SharedBus) -> Self {
-        Self {
-            adapters: RwLock::new(HashMap::new()),
-            companions: RwLock::new(HashMap::new()),
-            bus,
-            shutdown: CancellationToken::new(),
-            shutdown_timeout: Duration::from_secs(5),
-        }
+        Self::with_shutdown_timeout(bus, Duration::from_secs(5))
     }
 
     /// Create with custom shutdown timeout
     pub fn with_shutdown_timeout(bus: SharedBus, timeout: Duration) -> Self {
         Self {
+            settings_update: tokio::sync::Semaphore::new(1),
             adapters: RwLock::new(HashMap::new()),
             companions: RwLock::new(HashMap::new()),
             bus,

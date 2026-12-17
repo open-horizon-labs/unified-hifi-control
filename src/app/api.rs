@@ -216,9 +216,24 @@ pub struct AdapterSettings {
     pub mqtt: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilitySettings {
+    /// Absent in a settings update means leave the owner's choice unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_native_writes: Option<bool>,
+}
+
+impl CapabilitySettings {
+    pub fn roon_native_writes_enabled(&self) -> bool {
+        self.roon_native_writes.unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub adapters: AdapterSettings,
+    #[serde(default)]
+    pub capabilities: CapabilitySettings,
     #[serde(default)]
     pub hide_knobs_page: bool,
     #[serde(default)]

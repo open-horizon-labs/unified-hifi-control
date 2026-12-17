@@ -1,6 +1,7 @@
 //! The subset of AlbumQueryCriteria that can be read *and* written losslessly.
 //! A partial decode is fine for inspection, never for UpdatePlaylist.
 use super::*;
+use serde::Deserialize;
 use serde_json::Map;
 use std::hash::Hash;
 
@@ -10,7 +11,7 @@ const MAX_FILTER: usize = 256;
 
 macro_rules! ordinal {
     ($ty:ident { $($name:ident=$value:literal),+ $(,)? }) => {
-        #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,Serialize)]
+        #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
         #[repr(i32)]
         pub enum $ty { $($name=$value),+ }
         impl TryFrom<i32> for $ty {
@@ -27,14 +28,15 @@ ordinal!(Sort{Artist=0,Added=1,Year=2,Album=4,Random=7});
 ordinal!(Direction{Default=0,Ascending=1,Descending=2});
 ordinal!(Match{All=0,Any=1});
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub enum Source {
     Local,
     Tidal,
     Qobuz,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Filter<T> {
     pub require: Vec<T>,
     pub exclude: Vec<T>,
@@ -101,7 +103,8 @@ impl Filter<FileFormat> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Order {
     pub sort: Sort,
     pub direction: Direction,
@@ -118,7 +121,8 @@ impl Default for Order {
 }
 
 /// Inclusive first and last decade, e.g. 1970..1980 covers 1970 through 1989.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Decades {
     pub first: u16,
     pub last: u16,
@@ -152,7 +156,8 @@ impl Decades {
 }
 
 /// Positive day windows. Rouen's played/never is 36,500 days; a month is 30.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Window {
     pub require: Option<i32>,
     pub exclude: Option<i32>,

@@ -3706,6 +3706,8 @@ pub async fn hqp_discover_handler(Query(params): Query<HqpDiscoverRequest>) -> i
 // App settings handlers
 // =============================================================================
 
+pub use crate::app::api::CapabilitySettings;
+
 /// App settings for UI preferences
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -3718,6 +3720,8 @@ pub struct AppSettings {
     pub hide_lms_page: bool,
     #[serde(default)]
     pub adapters: AdapterSettings,
+    #[serde(default)]
+    pub capabilities: CapabilitySettings,
     /// Who turned `adapters.mqtt` on (#613).
     ///
     /// Not part of `AdapterSettings` because it is not an adapter toggle: it
@@ -3901,6 +3905,7 @@ impl Default for AppSettings {
                 mqtt: false,
             },
             mqtt_enabled_by: crate::api::credentials::MqttEnableSource::Automatic,
+            capabilities: CapabilitySettings::default(),
         }
     }
 }
@@ -3925,6 +3930,10 @@ pub fn load_app_settings() -> AppSettings {
         },
         None => AppSettings::default(),
     };
+
+    // Always return an explicit boolean, including for older files and fresh installs.
+    settings.capabilities.roon_native_writes =
+        Some(settings.capabilities.roon_native_writes_enabled());
 
     // Auto-enable LMS adapter when started from LMS plugin
     // The LMS plugin sets LMS_UNIFIEDHIFI_STARTED=true when launching the bridge
@@ -4082,6 +4091,12 @@ pub async fn api_settings_post_handler(
     State(state): State<AppState>,
     Json(new_settings): Json<AppSettings>,
 ) -> impl IntoResponse {
+    // Never queue a stale snapshot behind an in-flight lifecycle change.
+    let Ok(_update) = state.coordinator.settings_update.try_acquire() else {
+        return Json(
+            serde_json::json!({"ok":false,"error":"Another settings update is in progress. Reload settings and try again."}),
+        );
+    };
     // Carry the zone fields forward when the body did not mention them. This endpoint saves its
     // request body wholesale, and its main caller -- the settings page -- builds an `AppSettings`
     // from its own form fields, which do not include the zone preferences. Without this, toggling
@@ -4104,6 +4119,9 @@ pub async fn api_settings_post_handler(
         if new_settings.zone_names.is_none() {
             new_settings.zone_names = current.zone_names.clone();
         }
+        if new_settings.capabilities.roon_native_writes.is_none() {
+            new_settings.capabilities.roon_native_writes = current.capabilities.roon_native_writes;
+        }
         // Provenance for the MQTT toggle (#613), decided here rather than
         // taken from the body: a request that flips `mqtt` from off to on is
         // a person clicking a switch, which is exactly what makes the
@@ -4125,7 +4143,12 @@ pub async fn api_settings_post_handler(
     if !saved {
         return Json(serde_json::json!({"ok": false, "error": "Failed to save settings"}));
     }
-    let new_settings = new_settings;
+    let roon_native_writes = new_settings.capabilities.roon_native_writes_enabled();
+    // Revoke immediately, before awaiting any adapter transition. New grants
+    // wait until the rest of the update succeeds.
+    if !roon_native_writes {
+        state.aggregator.set_roon_native_writes(false);
+    }
 
     // Compare adapter enabled states and start/stop as needed
     let old_adapters = &old_settings.adapters;
@@ -4221,7 +4244,11 @@ pub async fn api_settings_post_handler(
                         // The new settings were already persisted (inside the write
                         // lock, for the hidden-zones carry-forward); put the old
                         // ones back so disk matches the rolled-back runtime.
-                        let _ = mutate_app_settings(|current| *current = old_settings.clone());
+                        if mutate_app_settings(|current| *current = old_settings.clone()) {
+                            state.aggregator.set_roon_native_writes(
+                                old_settings.capabilities.roon_native_writes_enabled(),
+                            );
+                        }
                         return Json(serde_json::json!({
                             "ok": false,
                             "error": format!("Could not enable {name}: {error}"),
@@ -4257,9 +4284,8 @@ pub async fn api_settings_post_handler(
         applied_transitions.push("mqtt");
     }
 
-    // Settings were persisted up front (inside the write lock, so the
-    // hidden-zones carry-forward is race-free); every requested runtime
-    // transition succeeded, so disk and runtime now agree.
+    // Settings were persisted up front; all requested runtime transitions succeeded.
+    state.aggregator.set_roon_native_writes(roon_native_writes);
     Json(serde_json::json!({"ok": true}))
 }
 
@@ -5022,6 +5048,54 @@ mod tests {
             after.adapters.lms,
             "the change actually being made must land"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn native_roon_write_opt_in_survives_legacy_settings_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        env::set_var("UHC_CONFIG_DIR", dir.path());
+        let state = app_state_with_startable(Arc::new(FakeAdapter("lms"))).await;
+
+        async fn read_setting() -> serde_json::Value {
+            response_json(api_settings_get_handler().await).await["capabilities"]
+                ["roon_native_writes"]
+                .clone()
+        }
+
+        assert_eq!(read_setting().await, false);
+        assert!(state.aggregator.roon_native_write_grant().is_none());
+        {
+            let _in_flight = state.coordinator.settings_update.try_acquire().unwrap();
+            let mut stale = AppSettings::default();
+            stale.capabilities.roon_native_writes = Some(true);
+            let response = api_settings_post_handler(State(state.clone()), Json(stale)).await;
+            assert_eq!(response_json(response).await["ok"], false);
+            assert_eq!(read_setting().await, false);
+            assert!(state.aggregator.roon_native_write_grant().is_none());
+        }
+        for (body, enabled) in [
+            (
+                serde_json::json!({"capabilities": {"roon_native_writes": true}}),
+                true,
+            ),
+            (serde_json::json!({"hide_knobs_page": true}), true),
+            (serde_json::json!({"capabilities": {}}), true),
+            (
+                serde_json::json!({"capabilities": {"roon_native_writes": false}}),
+                false,
+            ),
+        ] {
+            let update: AppSettings = serde_json::from_value(body).unwrap();
+            let response = api_settings_post_handler(State(state.clone()), Json(update)).await;
+            assert_eq!(response_json(response).await["ok"], true);
+            assert_eq!(read_setting().await, enabled);
+            assert_eq!(
+                state.aggregator.roon_native_write_grant().is_some(),
+                enabled
+            );
+        }
+        env::remove_var("UHC_CONFIG_DIR");
     }
 
     /// The other half of the `Option`: an explicit empty list is a real instruction, not silence.

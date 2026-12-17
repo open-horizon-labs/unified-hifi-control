@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 /// Discover what each zone's provider can and cannot do
 #[mcp_tool(
     name = "hifi_capabilities",
-    description = "Check support: supported = wired; unsupported = protocol limit, do not retry; not_implemented = UHC gap (tracked_by). Check has_volume_control separately for device volume.",
+    description = "Provider baseline plus per-zone music_actions (live extensions take precedence) and has_volume_control.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -91,6 +91,11 @@ async fn one_zone(
             zone_name: zone.as_ref().map(|z| z.zone_name.clone()),
             provider: target.provider(),
             has_volume_control,
+            music_actions: if zone.is_some() {
+                crate::music_actions::domains::extensions(state, zone_id).await
+            } else {
+                Default::default()
+            },
             linked_device: crate::mcp::capabilities::McpLinkedDevice::for_zone(state, zone_id)
                 .await,
         }],
@@ -118,6 +123,7 @@ async fn every_zone(state: &AppState, env: Envelope) -> CallToolResult {
                 &zone.zone_id,
             )
             .await,
+            music_actions: crate::music_actions::domains::extensions(state, &zone.zone_id).await,
             zone_id: zone.zone_id,
             zone_name: Some(zone.zone_name),
         });

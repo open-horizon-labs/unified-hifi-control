@@ -360,6 +360,7 @@ enum ProviderActionState {
 enum SettingsToggle {
     Adapter(AdapterToggle, bool),
     HideKnobs(bool),
+    RoonNativeWrites(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -377,6 +378,8 @@ enum AdapterToggle {
 }
 
 fn settings_with_toggle(mut settings: AppSettings, toggle: SettingsToggle) -> AppSettings {
+    // Don't let an unrelated switch post a possibly stale authorization.
+    settings.capabilities.roon_native_writes = None;
     match toggle {
         SettingsToggle::Adapter(AdapterToggle::Roon, enabled) => settings.adapters.roon = enabled,
         SettingsToggle::Adapter(AdapterToggle::Lms, enabled) => settings.adapters.lms = enabled,
@@ -402,6 +405,9 @@ fn settings_with_toggle(mut settings: AppSettings, toggle: SettingsToggle) -> Ap
         }
         SettingsToggle::Adapter(AdapterToggle::Mqtt, enabled) => settings.adapters.mqtt = enabled,
         SettingsToggle::HideKnobs(enabled) => settings.hide_knobs_page = !enabled,
+        SettingsToggle::RoonNativeWrites(enabled) => {
+            settings.capabilities.roon_native_writes = Some(enabled);
+        }
     }
     settings
 }
@@ -445,13 +451,19 @@ fn persist_settings_then_reload(requested: AppSettings) {
 }
 
 #[component]
-fn FeatureToggle(label: &'static str, enabled: bool, onclick: EventHandler<MouseEvent>) -> Element {
+fn FeatureToggle(
+    label: &'static str,
+    enabled: bool,
+    #[props(default)] disabled: bool,
+    onclick: EventHandler<MouseEvent>,
+) -> Element {
     rsx! {
         button {
             r#type: "button",
-            class: "feature-toggle",
+            class: "feature-toggle shrink-0",
             role: "switch",
             aria_label: label,
+            disabled,
             // ARIA attributes are string-valued. Keeping this explicit avoids
             // Dioxus interpreting a Rust bool differently between SSR and the
             // browser's hydration pass.
@@ -467,6 +479,7 @@ fn FeatureToggle(label: &'static str, enabled: bool, onclick: EventHandler<Mouse
                 "Enable receiver and amplifier control" => "adapters.devices",
                 "Enable MQTT/Home Assistant" => "adapters.mqtt",
                 "Show Controllers page" => "hide_knobs_page",
+                "Allow native Roon writes" => "capabilities.roon_native_writes",
                 _ => "",
             },
             onclick: move |event| onclick.call(event),
@@ -865,6 +878,8 @@ pub fn Settings() -> Element {
     let mut musicassistant_enabled = use_signal(|| initial_settings.adapters.musicassistant);
     let mut devices_enabled = use_signal(|| initial_settings.adapters.devices);
     let mut mqtt_enabled = use_signal(|| initial_settings.adapters.mqtt);
+    let mut roon_native_writes =
+        use_signal(|| initial_settings.capabilities.roon_native_writes_enabled());
 
     // Streaming-provider onboarding state. Provider credentials are never
     // rendered or stored in the browser; the backend owns OAuth tokens.
@@ -962,6 +977,7 @@ pub fn Settings() -> Element {
             musicassistant_enabled.set(s.adapters.musicassistant);
             devices_enabled.set(s.adapters.devices);
             mqtt_enabled.set(s.adapters.mqtt);
+            roon_native_writes.set(s.capabilities.roon_native_writes_enabled());
             hide_knobs.set(s.hide_knobs_page);
             confirmed_settings.set(Some(s.clone()));
             // Sync to shared context for Nav reactivity (page visibility follows adapter state)
@@ -2098,6 +2114,28 @@ pub fn Settings() -> Element {
                                 td { class: "py-2 px-3 text-muted", "-" }
                             }
                         }
+                }
+            }
+
+            section {
+                class: "mb-8",
+                aria_labelledby: "capabilities-heading",
+                h2 { id: "capabilities-heading", class: "mb-4 text-xl font-semibold", "Capabilities" }
+                div { class: "card flex items-start gap-4 p-4 sm:p-6",
+                    FeatureToggle {
+                        label: "Allow native Roon writes",
+                        enabled: roon_native_writes(),
+                        disabled: confirmed_settings.read().is_none(),
+                        onclick: move |_| {
+                            toggle_setting(SettingsToggle::RoonNativeWrites(!roon_native_writes()));
+                        }
+                    }
+                    div {
+                        p { class: "font-medium", "Allow native Roon writes" }
+                        p { class: "text-muted text-sm",
+                            "Lets authorized controllers change playback and collections through a paired native Roon connection. Standard Roon controls are unaffected."
+                        }
+                    }
                 }
             }
 
@@ -3579,6 +3617,7 @@ mod tests {
             hide_knobs_page: false,
             hide_hqp_page: true,
             hide_lms_page: true,
+            capabilities: Default::default(),
         }
     }
 
@@ -3671,6 +3710,20 @@ mod tests {
         assert!(updated.adapters.roon);
         assert!(updated.adapters.upnp);
         assert!(!updated.adapters.spotify);
+    }
+
+    #[test]
+    fn only_the_native_write_switch_submits_write_authorization() {
+        let mut settings = settings_fixture();
+        settings.capabilities.roon_native_writes = Some(true);
+
+        let other = settings_with_toggle(settings.clone(), SettingsToggle::HideKnobs(false));
+        let body = serde_json::to_value(other).unwrap();
+        assert!(body["capabilities"].get("roon_native_writes").is_none());
+
+        let revoke = settings_with_toggle(settings, SettingsToggle::RoonNativeWrites(false));
+        let body = serde_json::to_value(revoke).unwrap();
+        assert_eq!(body["capabilities"]["roon_native_writes"], false);
     }
 
     #[test]

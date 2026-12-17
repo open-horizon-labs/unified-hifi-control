@@ -37,7 +37,7 @@ const ACTIONS: &[&str] = &[
 
 #[mcp_tool(
     name = "hifi_devices",
-    description = "Inspect amplifiers/receivers, link zones, or control power, input, and volume. Linking redirects zone volume to the device. Inputs switch only on select_input; success requires device confirmation. Diagnostics stay local; report returns a redacted preview for the user to submit."
+    description = "Amplifiers/receivers. Linking redirects zone volume. Only select_input changes inputs. Require device confirmation. Reports stay local until submitted."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiDevicesTool {

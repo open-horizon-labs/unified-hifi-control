@@ -36,7 +36,17 @@ use rust_mcp_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const ACTIONS: &[&str] = &["browse", "playlists", "favorites"];
+const ACTIONS: &[&str] = &[
+    "browse",
+    "playlists",
+    "favorites",
+    "streaming_services",
+    "streaming_browse",
+    "streaming_album",
+    "streaming_playlist",
+    "streaming_artist_albums",
+    "streaming_search_artist_albums",
+];
 
 /// Whether `hifi_collections` (and its HTTP mirror, `/api/collections`)
 /// implements this zone's provider at all.
@@ -99,13 +109,13 @@ pub fn collections_tabs_for_zone(zone_id: &str) -> Vec<&'static str> {
 
 #[mcp_tool(
     name = "hifi_collections",
-    description = "Browse Roon/LMS/Music Assistant libraries, playlists, favorites and live radio. Navigate via location/path; play refs via hifi_play_ref. For Spotify/Apple Music use provider tools."
+    description = "Browse libraries, playlists, favorites and radio. Use streaming_services to discover Roon's connected streaming catalogs. Play via hifi_play_ref."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiCollectionsTool {
     /// Zone ID.
     pub zone_id: String,
-    /// browse, playlists, favorites.
+    /// browse, playlists, favorites; Roon only: streaming_services, streaming_browse, streaming_album, streaming_playlist, streaming_artist_albums, streaming_search_artist_albums.
     pub action: String,
     /// Short-lived continuation instead of location.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,12 +126,26 @@ pub struct HifiCollectionsTool {
     /// radio for live stations (Roon: My Live Radio); favorites default to tracks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
-    /// Page size 1-50; default 20.
+    /// Page size; default 20. Library browse accepts 1–50. Also used by streaming_browse, streaming_playlist and streaming_search_artist_albums.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Zero-based; default 0.
+    /// Zero-based; default 0. Also used by streaming_browse, streaming_playlist and streaming_search_artist_albums.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Streaming service: tidal or qobuz. Required for streaming_browse and streaming_artist_albums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// streaming_browse section, default home. Both services offer new_albums, top_albums, playlists, new_playlists, favorites, favorite_artists, favorite_albums, and favorite_tracks.
+    /// TIDAL also offers whats_new, albums, recommended_albums, high_resolution_albums, recommended_playlists, exclusive_playlists, tracks, new_tracks, recommended_tracks, top_tracks, rising, rising_albums, rising_tracks, moods, and genres. Use item_ref with mood_playlists, genre, genre_playlists, genre_albums, and genre_tracks.
+    /// Qobuz also offers new_releases, still_trending_albums, press_awards_albums, focus_playlists, listening_with_playlists, label_stories_playlists, mood_playlists, event_playlists, editorial, ideal_discography_albums, awarded_albums, and my_playlists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// Opaque streaming result ref. Required for streaming_album, streaming_playlist, streaming_artist_albums (from browse), streaming_search_artist_albums (from search), and TIDAL mood and genre drill-downs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_ref: Option<String>,
+    /// Roon profile ID, required for streaming_playlist and streaming_search_artist_albums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,11 +204,45 @@ pub async fn handle_collections(
     state: &AppState,
     args: HifiCollectionsTool,
 ) -> Result<CallToolResult, CallToolError> {
-    if !ACTIONS.contains(&args.action.as_str()) {
-        return Envelope::read("hifi_collections", "invalid_action").refused(
-            "Unknown collection action.",
-            Refusal::invalid_parameter("action", ACTIONS, "Choose a documented collection action."),
-        );
+    match args.action.as_str() {
+        "browse" | "playlists" | "favorites" => {}
+        action @ ("streaming_services"
+        | "streaming_browse"
+        | "streaming_album"
+        | "streaming_playlist"
+        | "streaming_artist_albums"
+        | "streaming_search_artist_albums") => {
+            let params = [
+                ("service", args.service.map(Value::String)),
+                ("section", args.section.map(Value::String)),
+                ("item_ref", args.item_ref.map(Value::String)),
+                ("profile_id", args.profile_id.map(Value::String)),
+                ("offset", args.offset.map(Value::from)),
+                ("limit", args.limit.map(Value::from)),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+            .collect();
+            return crate::music_actions::native(
+                state,
+                "hifi_collections",
+                action,
+                &args.zone_id,
+                action,
+                Value::Object(params),
+            )
+            .await;
+        }
+        _ => {
+            return Envelope::read("hifi_collections", "invalid_action").refused(
+                "Unknown collection action.",
+                Refusal::invalid_parameter(
+                    "action",
+                    ACTIONS,
+                    "Choose a documented collection action.",
+                ),
+            );
+        }
     }
     let target = ZoneTarget::classify(&args.zone_id);
     // The Library page asks for radio as the favorites action carrying

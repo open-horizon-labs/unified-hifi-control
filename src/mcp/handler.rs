@@ -61,6 +61,27 @@ impl HifiMcpHandler {
 
         match tool {
             HifiTools::HifiZonesTool(_) => tools::zones::handle_zones(state).await,
+            HifiTools::HifiAlbumTool(args) => {
+                crate::music_actions::domains::handle_album(state, args).await
+            }
+            HifiTools::HifiArtistTool(args) => {
+                crate::music_actions::domains::handle_artist(state, args).await
+            }
+            HifiTools::HifiLibraryTool(args) => {
+                crate::music_actions::domains::handle_library(state, args).await
+            }
+            HifiTools::HifiFavoritesTool(args) => {
+                crate::music_actions::domains::handle_favorites(state, args).await
+            }
+            HifiTools::HifiListenLaterTool(args) => {
+                crate::music_actions::domains::handle_listen_later(state, args).await
+            }
+            HifiTools::HifiPlaylistTool(args) => {
+                crate::music_actions::playlist::handle_playlist(state, args).await
+            }
+            HifiTools::HifiProfilesTool(args) => {
+                crate::music_actions::domains::handle_profiles(state, args).await
+            }
             HifiTools::HifiNowPlayingTool(args) => {
                 tools::zones::handle_now_playing(state, args).await
             }

@@ -200,6 +200,8 @@ impl Harness {
                 query: "kind of blue".to_string(),
                 zone_id: Some(format!("lms:{LMS_PLAYER}")),
                 source: None,
+                profile_id: None,
+                mode: None,
             },
         )
         .await
@@ -598,6 +600,10 @@ async fn browse(state: &AppState, location: Option<&str>) -> Value {
             path: None,
             location: location.map(str::to_string),
             media_type: None,
+            service: None,
+            section: None,
+            item_ref: None,
+            profile_id: None,
             limit: Some(50),
             offset: Some(0),
         },
@@ -676,6 +682,8 @@ async fn a_roon_search_hit_cannot_be_pinned() {
             query: "kind of blue".to_string(),
             zone_id: Some(ROON_ZONE.to_string()),
             source: None,
+            profile_id: None,
+            mode: None,
         },
     )
     .await

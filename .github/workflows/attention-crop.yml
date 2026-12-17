@@ -1,0 +1,26 @@
+name: Attention crop
+
+on:
+  pull_request:
+    paths: &crop_paths
+      - src/knobs/image.rs
+      - crates/artwork-inference/**
+      - tests/fixtures/artwork/**
+      - .github/workflows/attention-crop.yml
+  push:
+    branches: [master, v3, v4]
+    paths: *crop_paths
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libvips-tools
+      - run: make css
+      - run: cargo test --lib vips_attention_ -- --ignored
