@@ -25,6 +25,7 @@ methods! {
     AlbumReleasePage => "Sooloos.Broker.Api.VirtualAlbumLiteQuery::ReleasePage(int, Base.ResultCallback)",
     FavoriteAlbums => "Sooloos.Broker.Api.Library::FavoriteOrBan(System.Sooid, System.Collections.Generic.IEnumerable<Sooloos.Broker.Api.AlbumBase>, Sooloos.Broker.Api.FavoriteBanState, Base.ResultCallback)",
     FavoriteTrack => "Sooloos.Broker.Api.Library::FavoriteOrBan(System.Sooid, Sooloos.Broker.Api.TrackBase, Sooloos.Broker.Api.FavoriteBanState, Base.ResultCallback)",
+    GetLyrics => "Sooloos.Broker.Api.Library::GetLyrics(Sooloos.Broker.Api.TrackBase, Base.ResultCallback<Sooloos.Broker.Api.Lyrics>)",
     UnifiedSearch => "Sooloos.Broker.Api.Library::UnifiedSearch(Sooloos.Broker.Api.SearchParameters, Base.ResultCallback<Sooloos.Broker.Api.UnifiedSearchResults>)",
     SearchDispose => "Sooloos.Broker.Api.UnifiedSearchResults::Dispose()",
     GetListenLater => "Sooloos.Broker.Api.Library::GetListenLater(Sooloos.Broker.Api.Profile, System.Collections.Generic.IList<string>, Base.ResultCallback<Sooloos.Broker.Api.DataList<Sooloos.Broker.Api.ListenLaterItem>>)",
