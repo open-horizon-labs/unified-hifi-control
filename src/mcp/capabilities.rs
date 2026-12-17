@@ -353,20 +353,13 @@ fn routed(target: ZoneTarget, capability: Capability) -> Option<Support> {
                 | (ZoneTarget::Spotify, VolumeRoute::Spotify)
                 | (ZoneTarget::MusicAssistant, VolumeRoute::MusicAssistant)
         ),
-        Capability::Search | Capability::PlayByQuery => matches!(
+        Capability::Search | Capability::PlayByQuery | Capability::PlayByRef => matches!(
             (target, target.for_library()),
             (ZoneTarget::Roon, LibraryRoute::Roon)
                 | (ZoneTarget::Lms, LibraryRoute::Lms)
                 | (ZoneTarget::Spotify, LibraryRoute::Spotify)
                 | (ZoneTarget::MusicAssistant, LibraryRoute::MusicAssistant)
         ),
-        Capability::PlayByRef => {
-            matches!(
-                (target, target.for_library()),
-                (ZoneTarget::Spotify, LibraryRoute::Spotify)
-                    | (ZoneTarget::MusicAssistant, LibraryRoute::MusicAssistant)
-            )
-        }
         Capability::RepeatMode | Capability::ShuffleMode => {
             (target == ZoneTarget::Spotify
                 && matches!(target.for_transport(), TransportRoute::Spotify))
@@ -532,9 +525,6 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
     // Roon. Transport, volume, search, play-by-query and (since #517)
     // multiroom_sync are routed.
     // -------------------------------------------------------------------------
-    (ZoneTarget::Roon, Capability::PlayByRef, Gap::NotWired("#396",
-        "RoonAdapter::browse/load/play_item exist and are exposed over HTTP; MCP mints no \
-         reference for a search hit to act on.")),
     (ZoneTarget::Roon, Capability::QueueJump, Gap::NotWired("#400",
         "the pinned roon-api fork exposes play_from_here(zone, queue_item_id), which nothing \
          in UHC calls.")),
@@ -561,11 +551,6 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
     // against Lyrion 9.1.2 in #402/#403. This is the row the issue's third
     // acceptance criterion is about.
     // -------------------------------------------------------------------------
-    (ZoneTarget::Lms, Capability::PlayByRef, Gap::NotWired("#396",
-        "the native taggedlist queries return durable entity ids (track_id/album_id/artist_id) \
-         that playlistcontrol accepts, verified live; MCP discards them and hands back a title. \
-         Note the XMLBrowser paths (globalsearch, favorites) return positional breadcrumbs \
-         instead, which is #396's safety problem, not a capability gap.")),
     (ZoneTarget::Lms, Capability::QueueRead, Gap::NotWired("#400",
         "status <player> <start> <n> returns the whole current playlist with playlist_cur_index; \
          verified live.")),

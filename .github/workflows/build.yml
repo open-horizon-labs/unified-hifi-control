@@ -299,77 +299,35 @@ jobs:
           HAS_OPTIONAL="false"
           TABLE_ROWS=""
 
-          # Helper: is this a release trigger (either release event or tag push)?
-          IS_RELEASE_TRIGGER="false"
-          RELEASE_TRIGGER_NAME="release"
-          if [[ "$EVENT_NAME" == "release" ]]; then
-            IS_RELEASE_TRIGGER="true"
-            RELEASE_TRIGGER_NAME="release"
-          elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
-            IS_RELEASE_TRIGGER="true"
-            RELEASE_TRIGGER_NAME="tag"
-          fi
-
+          # Report the resolved flags, including dispatch inputs and implicit builds.
           add_row() {
-            TABLE_ROWS="${TABLE_ROWS}| $1 | $2 |"$'\n'
+            local trigger="build:$1"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then trigger="manual"
+            elif [[ "$EVENT_NAME" == "release" ]]; then trigger="release"
+            elif [[ "$IS_RELEASE" == "true" ]]; then trigger="tag"
+            elif [[ "$HAS_LABEL_ALL" == "true" ]]; then trigger="build:all"
+            elif [[ -n "${2:-}" ]]; then trigger="$2"
+            fi
+            TABLE_ROWS="${TABLE_ROWS}| $1 | $trigger |"$'\n'
             HAS_OPTIONAL="true"
           }
 
-          if [[ "$BUILD_LMS" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "lms" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_LMS_MACOS" == "true" ]]; then add_row "lms" "build:lms-macos"
-            elif [[ "$HAS_LABEL_LMS" == "true" ]]; then add_row "lms" "build:lms"
-            fi
-          fi
-          if [[ "$BUILD_MACOS" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "macos" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_LMS_MACOS" == "true" ]]; then add_row "macos" "build:lms-macos"
-            elif [[ "$HAS_LABEL_MACOS" == "true" ]]; then add_row "macos" "build:macos"
-            fi
-          fi
-          if [[ "$BUILD_APPLEMUSIC_MACOS" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "applemusic-macos" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_APPLEMUSIC_MACOS" == "true" ]]; then add_row "applemusic-macos" "build:applemusic-macos"
-            fi
-          fi
-          if [[ "$BUILD_LINUX_ARM" == "true" ]]; then
-            TRIGGER="$RELEASE_TRIGGER_NAME"
-            [[ "$HAS_LABEL_LINUX_ARM" == "true" ]] && TRIGGER="build:linux-arm"
-            [[ "$HAS_LABEL_SYNOLOGY" == "true" ]] && TRIGGER="build:synology (implicit)"
-            [[ "$HAS_LABEL_QNAP_ARM" == "true" ]] && TRIGGER="build:qnap-arm (implicit)"
-            [[ "$HAS_LABEL_LINUX_PACKAGES" == "true" ]] && TRIGGER="build:linux-packages (implicit)"
-            add_row "linux-arm" "$TRIGGER"
-          fi
-          if [[ "$BUILD_WINDOWS" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "windows" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_WINDOWS" == "true" ]]; then add_row "windows" "build:windows"
-            fi
-          fi
-          if [[ "$BUILD_SYNOLOGY" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "synology" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_SYNOLOGY" == "true" ]]; then add_row "synology" "build:synology"
-            fi
-          fi
-          if [[ "$BUILD_QNAP" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "qnap" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_QNAP" == "true" ]]; then add_row "qnap" "build:qnap"
-            fi
-          fi
-          if [[ "$BUILD_QNAP_ARM" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "qnap-arm" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_QNAP_ARM" == "true" ]]; then add_row "qnap-arm" "build:qnap-arm"
-            fi
-          fi
-          if [[ "$BUILD_DOCKER" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "docker" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_DOCKER" == "true" ]]; then add_row "docker" "build:docker"
-            fi
-          fi
-          if [[ "$BUILD_LINUX_PACKAGES" == "true" ]]; then
-            if [[ "$IS_RELEASE_TRIGGER" == "true" ]]; then add_row "linux-packages" "$RELEASE_TRIGGER_NAME"
-            elif [[ "$HAS_LABEL_LINUX_PACKAGES" == "true" ]]; then add_row "linux-packages" "build:linux-packages"
-            fi
-          fi
+          LMS_TRIGGER=""
+          ARM_TRIGGER=""
+          if [[ "$HAS_LABEL_LMS_MACOS" == "true" ]]; then LMS_TRIGGER="build:lms-macos"; fi
+          if [[ "$HAS_LABEL_SYNOLOGY" == "true" ]]; then ARM_TRIGGER="build:synology (implicit)"; fi
+          if [[ "$HAS_LABEL_QNAP_ARM" == "true" ]]; then ARM_TRIGGER="build:qnap-arm (implicit)"; fi
+          if [[ "$HAS_LABEL_LINUX_PACKAGES" == "true" ]]; then ARM_TRIGGER="build:linux-packages (implicit)"; fi
+          if [[ "$BUILD_LMS" == "true" ]]; then add_row lms "$LMS_TRIGGER"; fi
+          if [[ "$BUILD_MACOS" == "true" ]]; then add_row macos "$LMS_TRIGGER"; fi
+          if [[ "$BUILD_APPLEMUSIC_MACOS" == "true" ]]; then add_row applemusic-macos; fi
+          if [[ "$BUILD_LINUX_ARM" == "true" ]]; then add_row linux-arm "$ARM_TRIGGER"; fi
+          if [[ "$BUILD_WINDOWS" == "true" ]]; then add_row windows; fi
+          if [[ "$BUILD_SYNOLOGY" == "true" ]]; then add_row synology; fi
+          if [[ "$BUILD_QNAP" == "true" ]]; then add_row qnap; fi
+          if [[ "$BUILD_QNAP_ARM" == "true" ]]; then add_row qnap-arm; fi
+          if [[ "$BUILD_DOCKER" == "true" ]]; then add_row docker; fi
+          if [[ "$BUILD_LINUX_PACKAGES" == "true" ]]; then add_row linux-packages; fi
 
           if [[ "$HAS_OPTIONAL" == "true" ]]; then
             echo "**Optional builds enabled:**" >> $GITHUB_STEP_SUMMARY
@@ -514,11 +472,30 @@ jobs:
       with:
         shared-key: test-build
         cache-on-failure: true
+    - name: Install pinned nextest
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl --fail --location --retry 3 --output nextest.tar.gz \
+          https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz
+        echo '4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  nextest.tar.gz' | sha256sum -c -
+        mkdir -p nextest
+        tar -xzf nextest.tar.gz -C nextest cargo-nextest
+        echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+    # One runner, separate processes: adapter fixtures can overlap without
+    # sharing process-wide configuration. Keep Cargo's doctests as well.
     - name: Run tests
+      id: workspace-tests
       env:
         SCCACHE_GHA_ENABLED: ${{ runner.environment == 'github-hosted' && 'true' || 'false' }}
         RUSTC_WRAPPER: sccache
-      run: cargo test --workspace --no-fail-fast
+      run: cargo nextest run --workspace --locked --no-fail-fast --test-threads 8
+    - name: Run doctests
+      if: ${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}
+      env:
+        SCCACHE_GHA_ENABLED: ${{ runner.environment == 'github-hosted' && 'true' || 'false' }}
+        RUSTC_WRAPPER: sccache
+      run: cargo test --workspace --locked --doc --no-fail-fast
     - name: Report compiler cache
       if: always()
       run: if command -v sccache >/dev/null; then sccache --show-stats; fi
