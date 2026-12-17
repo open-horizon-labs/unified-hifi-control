@@ -6901,8 +6901,8 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
     // capability rather than inventing one.
     task.abort();
     assert_eq!(
-        proved, 69,
-        "{proved} supported cells exercised, expected 69. Update the count when support changes."
+        proved, 70,
+        "{proved} supported cells exercised, expected 70. Update the count when support changes."
     );
 }
 
@@ -9088,8 +9088,95 @@ async fn shared_collection_contract_unwired_providers_are_explicit() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_queue_transfer_submits_only_valid_pairs_without_claiming_playback() {
+    use mock_servers::roon_core::{default_zone, FakeRoonCore};
+
+    let _settings = SettingsFixture::with_hqplayer(true);
+    let core = FakeRoonCore::start().await;
+    let mut source = default_zone("zone_a", "Front Family Room");
+    source["state"] = json!("playing");
+    source["now_playing"] = json!({
+        "length": 180,
+        "one_line": {"line1": "Queue track"},
+        "two_line": {"line1": "Queue track", "line2": "Artist"},
+        "three_line": {"line1": "Queue track", "line2": "Artist", "line3": "Album"}
+    });
+    core.set_zones(vec![source, default_zone("zone_b", "hqp")])
+        .await;
+    let app = roon_mcp_app(&core).await;
+    let transfer = json!({
+        "action": "transfer", "zone_id": "roon:zone_a", "target_zone_id": "roon:zone_b"
+    });
+    for (field, value) in [
+        ("zone_id", json!("roon:")),
+        ("zone_id", json!("zone_a")),
+        ("zone_id", json!("musicassistant:a")),
+        ("action", json!("copy")),
+        ("action", json!("swap")),
+        ("target_zone_id", Value::Null),
+        ("target_zone_id", json!("roon: ")),
+        ("target_zone_id", json!("roon:zone_a")),
+        ("target_zone_id", json!("zone_b")),
+        ("target_zone_id", json!("hqplayer:hqp")),
+        ("target_zone_id", json!("musicassistant:b")),
+        ("offset", json!(0)),
+        ("limit", json!(1)),
+        ("item_id", json!("42")),
+        ("position", json!(0)),
+        ("queue_ref", json!("ref")),
+        ("queue_revision", json!("revision")),
+        ("queue_item_id", json!(42)),
+        ("queue_item_ids", json!([42])),
+        ("placement", json!("end")),
+        ("anchor_item_id", json!(42)),
+    ] {
+        let mut args = transfer.clone();
+        args[field] = value;
+        let result = app.call_tool("hifi_queue", args).await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], "invalid",
+            "{result}"
+        );
+        assert_eq!(result["isError"], true, "{result}");
+    }
+
+    let mut missing = transfer.clone();
+    missing["target_zone_id"] = json!("roon:missing");
+    let failed = app.call_tool("hifi_queue", missing).await;
+    assert_eq!(failed["structuredContent"]["outcome"], "error", "{failed}");
+    assert_eq!(failed["isError"], true);
+
+    let result = app.call_tool("hifi_queue", transfer).await;
+    let envelope = &result["structuredContent"];
+    assert_eq!(envelope["outcome"], "accepted", "{result}");
+    assert_eq!(envelope["operation"], "queue_transfer");
+    assert_eq!(envelope["params"]["target_zone_id"], "roon:zone_b");
+    assert_eq!(
+        envelope["data"],
+        json!({"zone_id": "roon:zone_a", "target_zone_id": "roon:zone_b"})
+    );
+
+    // A subsequent round trip lets the Core record the asynchronous send.
+    let read = app
+        .call_tool("hifi_queue", json!({"zone_id": "roon:zone_b"}))
+        .await;
+    assert_eq!(read["structuredContent"]["outcome"], "ok", "{read}");
+    let requests = core
+        .requests_named("com.roonlabs.transport:2/transfer_zone")
+        .await;
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0].body,
+        json!({"from_zone_or_output_id": "zone_a", "to_zone_or_output_id": "zone_b"})
+    );
+    core.assert_no_unhandled_requests().await;
+    core.stop().await;
+}
+
 /// #877: a real Roon queue subscription reaches the existing MCP envelope
-/// through the library registry, and discovery advertises read-only support.
+/// through the library registry. Transfer does not enable standard item edits.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
 async fn roon_queue_read_routes_through_mcp_and_reports_truthful_capabilities() {
@@ -9122,18 +9209,16 @@ async fn roon_queue_read_routes_through_mcp_and_reports_truthful_capabilities() 
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
     let caps = capabilities_of(&payload, "roon");
     assert_eq!(support_of(&caps["queue_read"]), SUPPORTED);
+    assert_eq!(support_of(&caps["queue_transfer"]), SUPPORTED);
     assert_eq!(support_of(&caps["queue_jump"]), NOT_IMPLEMENTED);
-    for action in ["jump", "reorder", "remove", "clear", "transfer"] {
+    for action in ["jump", "reorder", "remove", "clear"] {
         let result = app
             .call_tool(
                 "hifi_queue",
                 json!({"zone_id": "roon:zone_fake_1", "action": action, "item_id": "42"}),
             )
             .await;
-        assert_ne!(
-            result["structuredContent"]["outcome"], "ok",
-            "{action}: {result}"
-        );
+        assert_eq!(result["isError"], true, "{action}: {result}");
     }
     core.assert_no_unhandled_requests().await;
 }

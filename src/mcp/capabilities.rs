@@ -376,8 +376,13 @@ fn routed(target: ZoneTarget, capability: Capability) -> Option<Support> {
         | Capability::QueueReorder
         | Capability::QueueRemove
         | Capability::QueueClear
-        | Capability::QueueTransfer
         | Capability::PlayNext => matches!(target, ZoneTarget::Lms | ZoneTarget::MusicAssistant),
+        Capability::QueueTransfer => matches!(
+            (target, target.for_library()),
+            (ZoneTarget::Roon, LibraryRoute::Roon)
+                | (ZoneTarget::Lms, LibraryRoute::Lms)
+                | (ZoneTarget::MusicAssistant, LibraryRoute::MusicAssistant)
+        ),
         // #517: LMS (#513) and Roon (#515) both implement the
         // multiroom_status/multiroom_set_members/multiroom_ungroup contract at
         // the adapter layer, exactly like Music Assistant. `hifi_zone_group`
@@ -463,12 +468,10 @@ const OPENHOME_PLAYLIST_SERVICE_UNUSED: &str = "OpenHome's Playlist:1 service pr
     SetRepeat/SetShuffle. UHC discovers only Product/Transport/Volume and drives none of it, \
     so this is a UHC gap. Verified from the OpenHome service definitions, not from a device.";
 
-/// Roon's public API offers a queue subscription plus `play_from_here`. Nothing
-/// mutates the queue. #392 states this; the pinned fork exposes nothing more.
-const ROON_QUEUE_IS_READ_PLUS_JUMP: &str = "The Roon API's transport service exposes a queue \
-    subscription and play_from_here and no mutation at all -- no move, remove or clear. The \
-    pinned roon-api fork (ohc/main) exposes subscribe_queue and play_from_here and nothing \
-    further.";
+const ROON_NO_STANDARD_QUEUE_EDITS: &str = "Roon's standard Extension transport supports \
+    subscribe_queue, play_from_here and transfer_zone, but not reorder, remove or clear. \
+    These edits require the optional native connection and write permission. \
+    Verified from the pinned roon-api fork (src/transport.rs), not from a device.";
 
 /// OpenHome's per-room `Playlist:1` has no cross-room action, and Songcast
 /// relays audio rather than queue state.
@@ -527,10 +530,9 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
     (ZoneTarget::Roon, Capability::QueueJump, Gap::NotWired("#400",
         "the pinned roon-api fork exposes play_from_here(zone, queue_item_id), which nothing \
          in UHC calls.")),
-    (ZoneTarget::Roon, Capability::QueueReorder, Gap::ProviderCannot(ROON_QUEUE_IS_READ_PLUS_JUMP)),
-    (ZoneTarget::Roon, Capability::QueueRemove, Gap::ProviderCannot(ROON_QUEUE_IS_READ_PLUS_JUMP)),
-    (ZoneTarget::Roon, Capability::QueueClear, Gap::ProviderCannot(ROON_QUEUE_IS_READ_PLUS_JUMP)),
-    (ZoneTarget::Roon, Capability::QueueTransfer, Gap::ProviderCannot(ROON_QUEUE_IS_READ_PLUS_JUMP)),
+    (ZoneTarget::Roon, Capability::QueueReorder, Gap::ProviderCannot(ROON_NO_STANDARD_QUEUE_EDITS)),
+    (ZoneTarget::Roon, Capability::QueueRemove, Gap::ProviderCannot(ROON_NO_STANDARD_QUEUE_EDITS)),
+    (ZoneTarget::Roon, Capability::QueueClear, Gap::ProviderCannot(ROON_NO_STANDARD_QUEUE_EDITS)),
     (ZoneTarget::Roon, Capability::PlayNext, Gap::NotWired("#399",
         "Roon's browse item actions include Play Next alongside Play Now and Queue; UHC's \
          PlayAction models only Play, Queue and Radio, so this arrives with browse rather \

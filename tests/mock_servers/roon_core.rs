@@ -1571,7 +1571,12 @@ async fn handle_request(
             )
             .await;
         }
-        RequestKind::UnsubscribeQueue | RequestKind::UnsubscribeZones | RequestKind::Ping => {
+        // Transfer is submission-only in the fork. Record the request without
+        // fabricating playback changes on either zone's subscription.
+        RequestKind::TransferZone
+        | RequestKind::UnsubscribeQueue
+        | RequestKind::UnsubscribeZones
+        | RequestKind::Ping => {
             respond(&core, &writer, "COMPLETE", "Success", req_id, None).await;
         }
         RequestKind::Browse => handle_browse(req_id, &body, &core, &writer, &root_title).await,
@@ -1635,6 +1640,7 @@ enum RequestKind {
     UnsubscribeQueue,
     SubscribeZones,
     UnsubscribeZones,
+    TransferZone,
     Browse,
     Load,
     Ping,
@@ -1653,6 +1659,8 @@ impl RequestKind {
             "com.roonlabs.transport:2/unsubscribe_queue" => Self::UnsubscribeQueue,
             "com.roonlabs.transport:2/subscribe_zones" => Self::SubscribeZones,
             "com.roonlabs.transport:2/unsubscribe_zones" => Self::UnsubscribeZones,
+            // FROM FORK: transport.rs:324, from_zone_or_output_id then to_zone_or_output_id.
+            "com.roonlabs.transport:2/transfer_zone" => Self::TransferZone,
             "com.roonlabs.browse:1/browse" => Self::Browse,
             "com.roonlabs.browse:1/load" => Self::Load,
             "com.roonlabs.ping:1/ping" => Self::Ping,

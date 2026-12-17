@@ -1776,6 +1776,47 @@ impl RoonAdapter {
         Ok(())
     }
 
+    async fn transfer_queue(&self, zone_id: &str, target_zone_id: &str) -> Result<Value> {
+        let from = roon_zone_id(zone_id, "zone_id")?;
+        let to = roon_zone_id(target_zone_id, "target_zone_id")?;
+        anyhow::ensure!(from != to, "Roon queue transfer needs two distinct zones");
+
+        let transport = {
+            let mut state = self.state.read().await;
+            let validate = |state: &RoonState| -> Result<bool> {
+                anyhow::ensure!(state.connected, "Not connected to Roon");
+                let source = state
+                    .zones
+                    .get(&from)
+                    .context("Roon source zone not found")?;
+                let target = state.zones.get(&to).context("Roon target zone not found")?;
+                anyhow::ensure!(target.state != "playing", "Roon target zone is playing");
+                Ok(source.now_playing.is_some())
+            };
+            // Missing track metadata doesn't prove the queue is empty. Read
+            // it in that case, then recheck both zones before submitting.
+            let has_track = validate(&state)?;
+            if !has_track {
+                drop(state);
+                let queue = self.read_queue(zone_id).await?;
+                anyhow::ensure!(
+                    queue["returned"].as_u64().is_some_and(|count| count > 0),
+                    "Roon source queue is empty"
+                );
+                state = self.state.read().await;
+                validate(&state)?;
+            }
+            state.transport.clone().context("Not connected to Roon")?
+        };
+
+        // The fork returns a request ID, not a playback acknowledgement.
+        transport
+            .transfer_zone(&from, &to)
+            .await
+            .context("Failed to send Roon queue transfer")?;
+        Ok(json!({"zone_id": zone_id, "target_zone_id": target_zone_id}))
+    }
+
     /// Seek to an absolute position in the currently playing track. `seconds`
     /// is whole seconds from the start, matching the granularity Roon's own
     /// zone state already reports position/duration at (`NowPlaying::seek_position`/
@@ -4001,7 +4042,7 @@ fn select_location_match(
 /// `hifi_play`/`hifi_play_ref` already call `RoonAdapter` directly
 /// (pre-existing debt, unaffected by this registration). `content` is what
 /// lets the provider-neutral MCP registry (`AdapterRegistry::library_content`)
-/// dispatch `multiroom_status`, `multiroom_set_members`,
+/// dispatch `queue_transfer`, `multiroom_status`, `multiroom_set_members`,
 /// `multiroom_ungroup`, `collections_browse`, `collections_playlists`, and
 /// durable collection-location recovery to Roon the same way it already dispatches the multiroom operations to
 /// Music Assistant (`src/adapters/musicassistant.rs`).
@@ -4064,6 +4105,15 @@ impl LibraryAdapter for RoonAdapter {
     /// page, not at deciding what a client may address.
     async fn content(&self, operation: &str, params: &Value) -> Result<Value> {
         match operation {
+            "queue_transfer" => {
+                let source = params["zone_id"]
+                    .as_str()
+                    .context("Roon queue transfer requires zone_id")?;
+                let target = params["target_zone_id"]
+                    .as_str()
+                    .context("Roon queue transfer requires target_zone_id")?;
+                self.transfer_queue(source, target).await
+            }
             "multiroom_status" => self.multiroom_status().await,
             "multiroom_set_members" => {
                 let leader = params

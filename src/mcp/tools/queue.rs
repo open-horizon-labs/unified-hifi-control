@@ -48,7 +48,7 @@ pub struct HifiQueueTool {
     /// Music Assistant reorder: zero-based destination.
     #[serde(default)]
     pub position: Option<i64>,
-    /// Room actions: another zone on the same provider (LMS or Music Assistant).
+    /// Another zone on the same provider: Roon, LMS or Music Assistant.
     #[serde(default)]
     pub target_zone_id: Option<String>,
     /// Paged read: offset from the current item. Default: 0.
