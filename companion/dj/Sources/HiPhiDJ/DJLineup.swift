@@ -5,6 +5,27 @@ import Foundation
     func upcoming(in room: DJRoom) async throws -> [DJTrack]?
 }
 
+extension DJTrack {
+    // Extension browse subtitles include writers as well as performers, while
+    // playback shows the performers. Only a Roon browse ref has this ambiguity.
+    // Never weaken comparisons between two observed queue rows.
+    func credits(_ name: String) -> Bool {
+        let normalized = DJProgram.key(name)
+        if DJProgram.key(artist) == normalized { return true }
+        guard id.hasPrefix("roon:"), id.contains("|"), !normalized.isEmpty else { return false }
+        let credits = artist.components(separatedBy: ", ").map(DJProgram.key)
+        return name.components(separatedBy: " / ").allSatisfy {
+            let key = DJProgram.key($0)
+            return !key.isEmpty && credits.contains(key)
+        }
+    }
+
+    func sameSong(as other: DJTrack?) -> Bool {
+        guard let other, !title.isEmpty, DJProgram.key(title) == DJProgram.key(other.title) else { return false }
+        return credits(other.artist) || other.credits(artist)
+    }
+}
+
 /// A lease on a player is only as good as its last observed recording and queue.
 /// Search references expire and never identify tracks in the observed queue.
 public struct DJLineup: Sendable {
@@ -13,13 +34,8 @@ public struct DJLineup: Sendable {
 
     public static func matches(_ lhs: DJTrack?, _ rhs: DJTrack?) -> Bool {
         guard let lhs, let rhs else { return lhs == nil && rhs == nil }
-        func key(_ text: String) -> String {
-            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
-                .split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
-        }
-        guard !lhs.title.isEmpty, key(lhs.title) == key(rhs.title),
-              key(lhs.artist) == key(rhs.artist) else { return false }
-        if let a = lhs.album, !a.isEmpty, let b = rhs.album, !b.isEmpty, key(a) != key(b) { return false }
+        guard lhs.sameSong(as: rhs) else { return false }
+        if let a = lhs.album, !a.isEmpty, let b = rhs.album, !b.isEmpty, DJProgram.key(a) != DJProgram.key(b) { return false }
         if let a = lhs.duration, let b = rhs.duration, a > 0, b > 0, abs(a - b) >= 2 { return false }
         return true
     }
@@ -53,8 +69,12 @@ public struct DJLineup: Sendable {
 
     @MainActor public static func read(_ room: DJRoom, player: any DJSetPlayer) async throws -> DJLineup {
         try Task.checkCancellation()
-        guard let actual = try await player.rooms().first(where: { $0.id == room.id }),
-              room.outputID == actual.outputID else { throw DJError("The room changed. Choose a room again.") }
+        guard let actual = try await player.rooms().first(where: { $0.id == room.id }) else {
+            throw DJError("\(room.name) is no longer connected. Refresh rooms and try again.")
+        }
+        guard room.outputID == actual.outputID else {
+            throw DJError("The output in \(room.name) changed. Check the room before continuing.")
+        }
         let upcoming = try await player.upcoming(in: actual)
         try Task.checkCancellation()
         return DJLineup(room: actual, upcoming: upcoming)
@@ -69,16 +89,23 @@ public struct DJLineup: Sendable {
             throw DJError("Playback or the queue changed. Check the room before continuing.")
         }
         try Task.checkCancellation()
+        DJTrace.record(enqueue ? "Queue request" : "Play request", "\(track.title) — \(track.artist) in \(room.name)")
         try await player.play(track, in: before.room, enqueue: enqueue)
         let deadline = ContinuousClock.now.advanced(by: timeout)
         repeat {
             let now = try await Self.read(room, player: player)
             if enqueue, let expected = upcoming, let actual = now.upcoming, now.samePlayer(room),
                actual.count == expected.count + 1, actual.dropLast().elementsEqual(expected, by: Self.matches),
-               Self.matches(actual.last, track) { return now }
+               Self.matches(actual.last, track) {
+                DJTrace.record("Queue confirmed", "\(track.title) is at the end of the queue.")
+                return now
+            }
             if !enqueue, now.room.playing, Self.matches(now.room.current, track) {
                 // An opener does not give us ownership of an unexpected tail.
-                if now.upcoming?.isEmpty != false { return now }
+                if now.upcoming?.isEmpty != false {
+                    DJTrace.record("Playback confirmed", "\(track.title) is playing in \(room.name).")
+                    return now
+                }
             }
             guard ContinuousClock.now < deadline else { break }
             try await Task.sleep(for: .milliseconds(250))

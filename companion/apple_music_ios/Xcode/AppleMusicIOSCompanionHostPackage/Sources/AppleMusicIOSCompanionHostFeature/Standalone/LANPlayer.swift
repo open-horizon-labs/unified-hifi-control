@@ -101,7 +101,7 @@ struct Amplifiers: Decodable {
 }
 
 @MainActor
-final class LANPlayer: DJSetPlayer {
+final class LANPlayer: DJDiscoveryPlayer {
     private static let worker = DispatchQueue(label: "com.openhorizon.uhc.dj.engine", qos: .userInitiated)
     private static let reads = DispatchQueue(label: "com.openhorizon.uhc.dj.read", qos: .userInitiated, attributes: .concurrent)
     private struct Response<T: Decodable>: Decodable { let data: T?; let error: String? }
@@ -115,7 +115,7 @@ final class LANPlayer: DJSetPlayer {
         let input = try JSONSerialization.data(withJSONObject: request)
         let queue: DispatchQueue
         switch request["op"] as? String {
-        case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "rooms", "libraryStatus", "history":
+        case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "discovery", "rooms", "libraryStatus", "history":
             queue = Self.reads
         default: queue = Self.worker
         }
@@ -204,6 +204,15 @@ final class LANPlayer: DJSetPlayer {
         // Roon starts at the current item. Some players include played rows too.
         guard index == 0 || !room.id.hasPrefix("roon:") else { return nil }
         return Array(result.dropFirst(index + 1))
+    }
+
+    func discovery(in room: DJRoom, offset: Int?) async throws -> DJDiscoveryPage {
+        var request: [String: Any] = ["op": "discovery", "room": room.id]
+        if let offset { request["offset"] = offset }
+        guard let page = try await call(request, as: DJDiscoveryPage.self) else {
+            throw DJError("Roon didn’t return its track list.")
+        }
+        return page
     }
 
     func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] {

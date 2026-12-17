@@ -7,7 +7,7 @@ use crate::adapters::{
 use crate::bus::{PlaybackState, Zone};
 use crate::mcp::{
     capabilities::{support, Capability, Support},
-    refs::RefTarget,
+    refs::{RefTarget, RoonRefTarget},
     routing::ZoneTarget,
     tools::{devices, library, queue, transport},
 };
@@ -80,6 +80,10 @@ pub enum Request {
     Search {
         room: String,
         query: String,
+    },
+    Discovery {
+        room: String,
+        offset: Option<usize>,
     },
     Play {
         room: String,
@@ -237,9 +241,65 @@ fn search_metadata(hit: &Value, title: &str, kind: Option<&str>) -> Value {
 fn search_hit(room: &str, hit: &Value) -> Option<Value> {
     // A navigation path, title or position isn't an exact play target.
     let token = hit["ref"].as_str().filter(|s| !s.trim().is_empty())?;
-    let mut row = search_metadata(hit, hit["title"].as_str()?, None);
+    // Roon can give an album both a play action and children. Don't let
+    // that masquerade as a recording just because the titles match.
+    let kind = (room.starts_with("roon:") && hit["path"].is_string()).then_some("collection");
+    let mut row = search_metadata(hit, hit["title"].as_str()?, kind);
     row["id"] = format!("{room}|{token}").into();
     Some(row)
+}
+
+async fn discovery(
+    state: &crate::api::AppState,
+    room: &str,
+    offset: Option<usize>,
+) -> Result<Value> {
+    ensure!(
+        matches!(ZoneTarget::classify(room), ZoneTarget::Roon),
+        "Choose a Roon room."
+    );
+    let page = state
+        .adapter_registry
+        .library_content(
+            "roon",
+            "discovery_tracks",
+            &json!({"zone_id":room, "offset":offset}),
+        )
+        .await?;
+    let session = page["session_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Missing Roon session."))?;
+    let mut tracks = Vec::new();
+    for hit in page["items"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Missing Roon tracks."))?
+    {
+        if hit["playable"] != true || hit["navigable"] != false {
+            continue;
+        }
+        let (Some(key), Some(title)) = (hit["item_key"].as_str(), hit["title"].as_str()) else {
+            continue;
+        };
+        // A title-only re-walk could play a different version. On expiration
+        // require a fresh selection instead of guessing which row it was.
+        let token = state
+            .mcp_refs
+            .mint(RefTarget::Roon {
+                target: RoonRefTarget {
+                    item_key: key.into(),
+                    multi_session_key: session.into(),
+                    trail: Vec::new(),
+                    location: None,
+                },
+                title: title.into(),
+            })
+            .await;
+        let mut track = search_metadata(hit, title, Some("track"));
+        track["id"] = format!("{room}|{token}").into();
+        tracks.push(track);
+    }
+    Ok(json!({"offset":page["offset"],"total":page["total"],
+              "consumed":page["consumed"],"tracks":tracks}))
 }
 
 async fn search(state: &crate::api::AppState, room: &str, query: String) -> Result<Value> {
@@ -349,6 +409,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
         | Request::Profiles { room }
         | Request::Albums { room, .. }
         | Request::Search { room, .. }
+        | Request::Discovery { room, .. }
         | Request::Play { room, .. }
         | Request::Control { room, .. } => room,
     };
@@ -400,6 +461,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             action,
         } => collection::mark(state, &room, &profile, &id, shelf, action).await,
         Request::Search { room, query } => search(state, &room, query).await,
+        Request::Discovery { room, offset } => discovery(state, &room, offset).await,
         Request::Play { room, id, enqueue } => {
             let token = id
                 .strip_prefix(&room)

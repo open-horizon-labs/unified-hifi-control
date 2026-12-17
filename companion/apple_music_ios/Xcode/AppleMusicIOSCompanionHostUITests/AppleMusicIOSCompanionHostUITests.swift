@@ -9,7 +9,10 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
     let listener: NWListener
     private let queue = DispatchQueue(label: "test.approval")
     private var registrations = 0
-    private var pauseUpdate: (subscription: String, body: String)?
+    private var browseLevel = 0
+    private var subscription: String?
+    private var volume = 32.0
+    private var paused = false
 
     private let cover: Data?
     private let pause: XCTestExpectation?
@@ -31,8 +34,45 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
             guard let self else { connection.cancel(); return }
             connection.start(queue: queue)
             receive(connection)
+            keepAlive(connection)
         }
         listener.start(queue: queue)
+    }
+
+    // As in tests/mock_servers/roon_core.rs, the Core sends a MOO request
+    // before the extension's ten-second silence timeout, not a WebSocket ping.
+    private func keepAlive(_ connection: NWConnection, id: Int = 1_000_000) {
+        queue.asyncAfter(deadline: .now() + 3) { [weak self, weak connection] in
+            guard let self, let connection, case .ready = connection.state else { return }
+            let frame = "MOO/1 REQUEST com.roonlabs.ping:1/ping\nRequest-Id: \(id)\n\n"
+            let context = NWConnection.ContentContext(identifier: "ping", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+            connection.send(content: Data(frame.utf8), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+            self.keepAlive(connection, id: id + 1)
+        }
+    }
+
+    private var snapshot: String {
+        guard cover != nil else { return #"{"zones":[]}"# }
+        return #"""
+        {"zones":[{"zone_id":"studio-1","display_name":"Study","state":"\#(paused ? "paused" : "playing")",
+         "is_next_allowed":true,"is_previous_allowed":true,"is_pause_allowed":\#(!paused),
+         "is_play_allowed":\#(paused),"is_seek_allowed":true,"queue_items_remaining":2,"queue_time_remaining":250,
+         "now_playing":{"image_key":"seasons","length":231,"seek_position":71,
+           "one_line":{"line1":"Spring"},"two_line":{"line1":"Spring","line2":"The Studio Trio"},
+           "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
+         "settings":{"loop":"disabled","shuffle":false,"auto_radio":false},
+         "outputs":[{"output_id":"a","zone_id":"studio-1","can_group_with_output_ids":[],
+          "display_name":"Study","source_controls":null,
+          "volume":{"type":"number","min":0.0,"max":100.0,"value":\#(volume),"step":1.0,"is_muted":false}}]}]}
+        """#
+    }
+
+    private func publish(_ connection: NWConnection) {
+        guard let subscription else { return }
+        let update = snapshot.replacingOccurrences(of: "\"zones\":", with: "\"zones_changed\":")
+        let frame = "MOO/1 CONTINUE Changed\n\(subscription)\nContent-Length: \(update.utf8.count)\nContent-Type: application/json\n\n\(update)"
+        let context = NWConnection.ContentContext(identifier: "update", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+        connection.send(content: Data(frame.utf8), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
     }
 
     // The listener and all connections deliver callbacks on the same serial queue.
@@ -48,40 +88,51 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
             case "MOO/1 REQUEST com.roonlabs.registry:1/register":
                 registrations += 1
                 response = cover != nil || registrations > 1 ? ("COMPLETE Registered", #"{"token":"test-approval"}"#) : nil
+            case "MOO/1 REQUEST com.roonlabs.ping:1/ping":
+                response = ("COMPLETE Success", "{}")
+            case "MOO/1 REQUEST com.roonlabs.transport:2/get_zones":
+                response = ("COMPLETE Success", snapshot)
             case "MOO/1 REQUEST com.roonlabs.transport:2/subscribe_zones":
-                let snapshot = #"""
-                {"zones":[{"zone_id":"studio-1","display_name":"Study","state":"playing",
-                 "is_next_allowed":true,"is_previous_allowed":true,"is_pause_allowed":true,
-                 "is_play_allowed":false,"is_seek_allowed":true,"queue_items_remaining":2,"queue_time_remaining":250,
-                 "now_playing":{"image_key":"seasons","length":231,"seek_position":71,
-                   "one_line":{"line1":"Spring"},"two_line":{"line1":"Spring","line2":"The Studio Trio"},
-                   "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
-                 "settings":{"loop":"disabled","shuffle":false,"auto_radio":false},
-                 "outputs":[{"output_id":"a","zone_id":"studio-1","can_group_with_output_ids":[],
-                  "display_name":"Study","source_controls":null,
-                  "volume":{"type":"number","min":0.0,"max":100.0,"value":32.0,"step":1.0,"is_muted":false}}]}]}
-                """#
-                if cover != nil {
-                    pauseUpdate = (id, snapshot
-                        .replacingOccurrences(of: "\"zones\":", with: "\"zones_changed\":")
-                        .replacingOccurrences(of: "\"playing\"", with: "\"paused\"")
-                        .replacingOccurrences(of: "\"is_pause_allowed\":true", with: "\"is_pause_allowed\":false")
-                        .replacingOccurrences(of: "\"is_play_allowed\":false", with: "\"is_play_allowed\":true"))
-                }
-                response = ("CONTINUE Subscribed", cover == nil ? #"{"zones":[]}"# : snapshot)
+                subscription = id
+                response = ("CONTINUE Subscribed", snapshot)
+            case "MOO/1 REQUEST com.roonlabs.transport:2/subscribe_queue":
+                response = ("CONTINUE Subscribed", #"""
+                    {"items":[{"queue_item_id":1,"length":231,"one_line":{"line1":"Spring"},
+                      "two_line":{"line1":"Spring","line2":"The Studio Trio"},
+                      "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
+                     {"queue_item_id":2,"length":210,"one_line":{"line1":"Winter"},
+                      "two_line":{"line1":"Winter","line2":"The Studio Trio"},
+                      "three_line":{"line1":"Winter","line2":"The Studio Trio","line3":"Seasons"}}]}
+                    """#)
+            case "MOO/1 REQUEST com.roonlabs.transport:2/unsubscribe_queue":
+                response = ("COMPLETE Unsubscribed", "{}")
+            case "MOO/1 REQUEST com.roonlabs.browse:1/browse":
+                let body = header.last ?? ""
+                browseLevel = body.contains("tracks-key") ? 2 : body.contains("library-key") ? 1 : 0
+                response = ("COMPLETE Success", #"{"action":"list","list":{"level":\#(browseLevel),"count":1,"title":"Music"}}"#)
+            case "MOO/1 REQUEST com.roonlabs.browse:1/load":
+                let item = [
+                    #"{"title":"Library","item_key":"library-key","hint":"list"}"#,
+                    #"{"title":"Tracks","item_key":"tracks-key","hint":"list"}"#,
+                    #"{"title":"Autumn","subtitle":"The Studio Trio, Composer","item_key":"song-key","hint":"action_list"}"#
+                ][browseLevel]
+                response = ("COMPLETE Success", #"{"offset":0,"list":{"level":\#(browseLevel),"count":1,"title":"Music"},"items":[\#(item)]}"#)
             case "MOO/1 REQUEST com.roonlabs.transport:2/control":
                 if let body = header.last?.data(using: .utf8),
                    let command = try? JSONDecoder().decode([String: String].self, from: body),
                    command["control"] == "pause", command["zone_or_output_id"] == "studio-1" {
                     pause?.fulfill()
-                    if let (subscription, update) = pauseUpdate {
-                        let frame = "MOO/1 CONTINUE Changed\n\(subscription)\nContent-Length: \(update.utf8.count)\nContent-Type: application/json\n\n\(update)"
-                        let context = NWConnection.ContentContext(identifier: "pause", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
-                        connection.send(content: Data(frame.utf8), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
-                    }
+                    paused = true
+                    publish(connection)
                 }
                 response = ("COMPLETE Success", "{}")
             case "MOO/1 REQUEST com.roonlabs.transport:2/change_volume":
+                if let body = header.last?.data(using: .utf8),
+                   let command = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   command["output_id"] as? String == "a", let value = command["value"] as? Double {
+                    volume = command["how"] as? String == "absolute" ? value : volume + value
+                    publish(connection)
+                }
                 response = ("COMPLETE Success", "{}")
             case "MOO/1 REQUEST com.roonlabs.image:1/get_image":
                 if let cover {
@@ -251,7 +302,18 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         XCTAssertTrue(play.isEnabled && play.isHittable)
         XCTAssertLessThan(play.frame.maxY, field.frame.minY)
         app.buttons["Clear request"].tap()
-        XCTAssertTrue(app.buttons["Dictate request"].exists)
+        XCTAssertTrue(app.buttons["Dictate request"].waitForExistence(timeout: 5))
+        app.buttons["Surprise me"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Continue"].waitForExistence(timeout: 12))
+        app.buttons["Settings"].firstMatch.tap()
+        app.buttons["DJ diagnostics"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Waiting for permission"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn'")).firstMatch.exists)
+        capture("DJ diagnostics")
+        app.buttons["Clear diagnostics"].tap()
+        XCTAssertTrue(app.staticTexts["No DJ request yet"].waitForExistence(timeout: 5))
+        app.buttons["DJ"].firstMatch.tap()
+        app.buttons["Cancel"].firstMatch.tap()
         app.buttons["Search music"].firstMatch.tap()
         XCTAssertTrue(app.textFields["Search catalog"].waitForExistence(timeout: 4))
         app.navigationBars.buttons.firstMatch.tap()

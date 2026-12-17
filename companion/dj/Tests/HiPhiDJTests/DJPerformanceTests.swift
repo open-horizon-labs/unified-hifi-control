@@ -72,6 +72,125 @@ final class DJPerformanceTests: XCTestCase {
         XCTAssertEqual(player.log, ["queue Lonely Boy", "queue Tick Tick Boom"])
     }
 
+    func testRoonCreditsResolveThePerformerAndConfirmAgainstPlayerDisplay() async {
+        let player = PerformanceRig()
+        let credits = "Patrick Carney, Danger Mouse, Dan Auerbach, The Black Keys"
+        player.catalog = [
+            DJTrack(id: "roon:den|wrong", title: rock.title, artist: "Iggy Pop, The Black Keys Tribute"),
+            DJTrack(id: "roon:den|secret", title: rock.title, artist: credits, kind: "track")
+        ]
+        let model = LocalDJ(direct: { _ in DJChange(direction: "Rock", count: 1) },
+                            suggest: { _, _ in [self.rock] })
+        let set = DJPerformance(model: model)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy"])
+        XCTAssertEqual(player.current.id, "roon:den|secret")
+        let report = set.trace.report
+        XCTAssertTrue(report.contains("Different artist"))
+        XCTAssertTrue(report.contains("Matched"))
+        XCTAssertTrue(report.contains("Playback confirmed"))
+        XCTAssertFalse(report.contains("secret"))
+        set.clearTrace()
+        XCTAssertTrue(set.trace.entries.isEmpty)
+        XCTAssertTrue(DJLineup.matches(player.current, DJTrack(id: "", title: rock.title, artist: rock.artist)))
+        XCTAssertFalse(DJLineup.matches(player.current, DJTrack(id: "", title: rock.title, artist: "Keys")))
+        XCTAssertFalse(DJLineup.matches(DJTrack(id: "", title: rock.title, artist: credits),
+                                       DJTrack(id: "", title: rock.title, artist: rock.artist)))
+    }
+
+    func testSurprisePicksRealTracksAcrossWrapAndExcludesDislikedSongsAndForeignQueue() async {
+        let player = PerformanceRig()
+        let hated = DJTrack(id: "", title: "Skip", artist: "Singer")
+        let old = DJTrack(id: "", title: "Again", artist: "The Band")
+        player.pages = [
+            DJDiscoveryPage(offset: 3, total: 6, consumed: 3, tracks: [
+                DJTrack(id: "roon:den|1", title: "Skip", artist: "Writer, Singer", kind: "track"),
+                DJTrack(id: "roon:den|2", title: "Other", artist: "Guest", kind: "track"),
+                DJTrack(id: "roon:den|3", title: "A collection", artist: "Many", kind: "album")
+            ]),
+            DJDiscoveryPage(offset: 0, total: 6, consumed: 3, tracks: [
+                DJTrack(id: "roon:den|4", title: "Again", artist: "The Band", kind: "track"),
+                DJTrack(id: "roon:den|5", title: "Fresh", artist: "Singer", kind: "track")
+            ])
+        ]
+        let history = [
+            DJEvent(date: Date(timeIntervalSince1970: 2), roomID: player.room.id, track: hated, feedback: .dislike),
+            DJEvent(date: Date(timeIntervalSince1970: 1), roomID: player.room.id, track: old, observedSeconds: 80)
+        ]
+        let model = LocalDJ(direct: { _ in XCTFail("No guessed direction"); return DJChange() },
+                            suggest: { _, _ in XCTFail("Never invent a title"); return [] })
+        let set = DJPerformance(model: model)
+        player.queue = [player.foreign]
+        await set.request("Surprise me", in: player.room, history: history, preferences: "", player: player).value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertTrue(set.confirmation?.contains("Fresh") == true)
+        XCTAssertEqual(player.offsets, [nil, 0])
+        player.pages.removeFirst()
+        await set.accept()?.value
+        XCTAssertEqual(player.log, ["play Fresh", "queue Again"])
+        XCTAssertTrue(set.active)
+        XCTAssertEqual(set.next?.title, "Again")
+    }
+
+    func testSurpriseUsesOnlyReturnedRowNumbersAndSurvivesBadModelOutput() async {
+        let player = PerformanceRig()
+        let pool = ["Blue", "Gold", "Silver"].map { DJTrack(id: "roon:den|opaque-\($0)", title: $0, artist: "Band", kind: "track") }
+        player.pages = [DJDiscoveryPage(offset: 0, total: pool.count, consumed: pool.count, tracks: pool)]
+        var expected: String?
+        let model = LocalDJ(direct: { _ in DJChange() }, suggest: { _, _ in [] }, choose: { prompt in
+            XCTAssertFalse(prompt.contains("opaque"))
+            let rows = try JSONDecoder().decode([[String]].self, from: Data(prompt.utf8))
+            if expected == nil {
+                expected = rows.first { $0.first == "2" }?.last
+                return 2
+            }
+            return -1
+        })
+        let set = DJPerformance(model: model)
+        await set.request("Surprise me", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.current.title, expected)
+        XCTAssertTrue(pool.contains(player.current))
+        XCTAssertNotEqual(set.next, player.current)
+        XCTAssertTrue(set.next.map(pool.contains) == true)
+        XCTAssertTrue(set.trace.report.contains("Invalid choice"))
+        XCTAssertFalse(set.trace.report.contains("opaque"))
+    }
+
+    func testModelContextOverflowThenUnavailabilityKeepsSurpriseGroundedAndPreviewReadOnly() async {
+        let player = PerformanceRig()
+        let pool = ["Blue", "Gold", "Silver", "Green", "Red"].map {
+            DJTrack(id: "roon:den|\($0)", title: $0, artist: "Band", kind: "track")
+        }
+        player.pages = [DJDiscoveryPage(offset: 0, total: pool.count, consumed: pool.count, tracks: pool)]
+        var sizes = [Int]()
+        let model = LocalDJ(direct: { _ in DJChange() }, suggest: { _, _ in [] }, choose: { prompt in
+            let rows = try JSONDecoder().decode([[String]].self, from: Data(prompt.utf8))
+            sizes.append(rows.filter { Int($0[0]) != nil }.count)
+            if sizes.count == 1 { throw ContextOverflow() }
+            throw DJError("Model unavailable")
+        })
+        let set = DJPerformance(model: model)
+        await set.request("Surprise me", in: player.room, history: [], preferences: "", player: player, previewOnly: true).value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertEqual(Array(sizes.prefix(2)), [5, 2])
+        XCTAssertTrue(set.trace.report.contains("Model unavailable"))
+        XCTAssertEqual(Set(set.preview.map(\.id)).count, 2)
+        XCTAssertTrue(set.preview.allSatisfy(pool.contains))
+    }
+
+    func testEmptyLibraryDoesNotLoopOrWriteAndTraceResetsOnNextRequest() async {
+        let player = PerformanceRig()
+        player.pages = [DJDiscoveryPage(offset: 0, total: 0, consumed: 0, tracks: [])]
+        let model = LocalDJ(direct: { _ in DJChange() }, suggest: { _, _ in [] })
+        let set = DJPerformance(model: model)
+        await set.request("Surprise me", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertEqual(player.offsets, [nil])
+        XCTAssertTrue(set.trace.report.contains("No other playable tracks"))
+        await set.request("Preview some jazz", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertFalse(set.trace.report.contains("No other playable tracks"))
+    }
+
     func testUnresolvableTrackNeverSubstitutesFirstSearchHitOrRepeatsWrite() async {
         let player = PerformanceRig()
         let set = DJPerformance(director: player)
@@ -98,7 +217,17 @@ final class DJPerformanceTests: XCTestCase {
     }
 }
 
-@MainActor private final class PerformanceRig: DJSetPlayer, DJDirecting {
+@MainActor private final class PerformanceRig: DJDiscoveryPlayer, DJDirecting {
+    var offsets: [Int?] = []
+    var pages: [DJDiscoveryPage] = []
+    func discovery(in room: DJRoom, offset: Int?) async throws -> DJDiscoveryPage {
+        offsets.append(offset)
+        guard let page = pages.first(where: { offset == nil || $0.offset == offset }) else {
+            throw DJError("Unexpected library position")
+        }
+        return page
+    }
+    func rank(_ prompt: String) async throws -> Int { XCTFail(); return 0 }
     let foreign = DJTrack(id: "guest", title: "Other", artist: "Guest")
     var current = DJTrack(id: "", title: "Bromley", artist: "Joy Orbison / Overmono")
     var queue = [DJTrack]()

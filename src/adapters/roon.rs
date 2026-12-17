@@ -4222,7 +4222,7 @@ impl LibraryAdapter for RoonAdapter {
 
     /// `operation` is one of `multiroom_status`, `multiroom_set_members`,
     /// `multiroom_ungroup`, `collections_browse`, `collections_playlists`,
-    /// `collections_radio`, or `collections_resolve_location`
+    /// `collections_radio`, `discovery_tracks`, or `collections_resolve_location`
     /// (never `collections_favorites` -- Roon's favorites capability is not
     /// wired, see `crate::mcp::capabilities`). The collections response is
     /// this adapter's own shape, not `hifi_collections`' wire shape:
@@ -4285,6 +4285,49 @@ impl LibraryAdapter for RoonAdapter {
                     .map(ToOwned::to_owned)
                     .collect::<Vec<_>>();
                 self.ungroup_members(&members).await
+            }
+            "discovery_tracks" => {
+                // Use the extension's active library. A profile-specific native
+                // connection isn't needed to read Library / Tracks.
+                let zone = params["zone_id"].as_str().context("zone_id is required")?;
+                let (session, key) = self
+                    .resolve_trail(zone, &["Local Library".into(), "Tracks".into()])
+                    .await?;
+                let list = self
+                    .browse(BrowseOpts {
+                        multi_session_key: Some(session.clone()),
+                        item_key: Some(key),
+                        zone_or_output_id: Some(strip_roon_prefix(zone).into()),
+                        ..Default::default()
+                    })
+                    .await?
+                    .list
+                    .context("Roon did not return the library track list.")?;
+                let total = list.count;
+                let mut items = Vec::new();
+                let mut consumed = 0;
+                let mut offset = 0;
+                if total > 0 {
+                    offset = params["offset"]
+                        .as_u64()
+                        .map_or_else(|| rand::random_range(0..total), |n| n as usize);
+                    anyhow::ensure!(offset < total, "The Roon library changed. Try again.");
+                    let page = self
+                        .load(LoadOpts {
+                            multi_session_key: Some(session.clone()),
+                            offset,
+                            count: Some(TRAIL_PAGE_SIZE.min(total - offset)),
+                            ..Default::default()
+                        })
+                        .await?;
+                    consumed = page.items.len();
+                    self.map_collection_page(zone, &session, page.items, offset, false, &mut items)
+                        .await?;
+                }
+                Ok(
+                    json!({"session_key":session, "offset":offset, "total":total,
+                          "consumed":consumed, "items":items}),
+                )
             }
             "collections_browse" | "collections_playlists" | "collections_radio" => {
                 let zone_id = params

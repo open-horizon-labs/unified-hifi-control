@@ -19,7 +19,21 @@ use unified_hifi_control::standalone::{StandaloneConfig, StandaloneEngine};
 async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_pinned_room() {
     let directory = tempfile::tempdir().unwrap();
     std::env::set_var("CONFIG_DIR", directory.path());
-    let core = FakeRoonCore::start().await;
+    let mut library = roon_core::FakeLibrary::standard();
+    let tracks = roon_core::FakeItem::list("Tracks").with_children(vec![
+        roon_core::FakeItem::action_list("Play All"),
+        roon_core::FakeItem::action_list("Lonely Boy")
+            .with_subtitle("[[1|Patrick Carney]], [[2|The Black Keys]]")
+            .with_children(roon_core::play_actions()),
+    ]);
+    library
+        .root_items
+        .iter_mut()
+        .find(|row| row.title == "Library")
+        .unwrap()
+        .children
+        .push(tracks);
+    let core = FakeRoonCore::start_with(library).await;
     let approval = core.hold_registration().await;
     let mut playing = roon_core::default_zone("zone_fake_1", "Fake Living Room");
     playing["state"] = json!("playing");
@@ -244,6 +258,29 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         lms.write_commands(player).await,
         [vec!["playlistcontrol", "cmd:add", "album_id:101"]]
     );
+    // Discovery works on the extension alone, not just when a native listener was selected.
+    let room = "roon:zone_fake_1";
+    let page = dispatch(
+        &engine,
+        request(json!({"op":"discovery","room":room,"offset":0})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["consumed"], 2);
+    let songs = page["tracks"].as_array().unwrap();
+    assert_eq!(songs.len(), 1);
+    let song = &songs[0];
+    assert_eq!(song["kind"], "track");
+    assert_eq!(song["title"], "Lonely Boy");
+    assert_eq!(song["artist"], "Patrick Carney, The Black Keys");
+    let id = song["id"].as_str().unwrap();
+    assert!(dispatch(&engine, play(&zone, id)).await.is_err());
+    dispatch(&engine, play(room, id)).await.unwrap();
+    assert!(core
+        .browsed_titles()
+        .await
+        .ends_with(&["Lonely Boy".into(), "Queue".into()]));
     // A resumed phone can miss a subscription update. The ordinary four-second
     // sample stays passive; an explicit refresh must recover the new snapshot.
     core.set_zones(vec![roon_core::default_zone("zone_returned", "Kitchen")])

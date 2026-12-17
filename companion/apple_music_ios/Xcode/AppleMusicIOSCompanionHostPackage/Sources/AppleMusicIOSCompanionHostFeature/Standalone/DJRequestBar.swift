@@ -2,9 +2,56 @@ import HiPhiDJ
 import SwiftUI
 
 @MainActor
+struct DJDiagnostics: View {
+    let performance: DJPerformance
+
+    var body: some View {
+        let trace = performance.trace
+        List {
+            if trace.entries.isEmpty {
+                ContentUnavailableView("No DJ request yet", systemImage: "music.note.list",
+                    description: Text("Ask the DJ for music, then come back to see how it chose."))
+            } else {
+                Section {
+                    ForEach(trace.entries) { entry in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(entry.stage).font(.headline)
+                                Spacer()
+                                Text("\(entry.elapsed, specifier: "%.2f") s")
+                                    .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                            }
+                            if entry.stage.hasPrefix("Apple input") {
+                                DisclosureGroup("View prompt") {
+                                    Text(verbatim: entry.detail).font(.footnote).textSelection(.enabled)
+                                }
+                            } else {
+                                Text(verbatim: entry.detail).font(.subheadline).textSelection(.enabled)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                } header: {
+                    Text("Last request")
+                } footer: {
+                    Text("Kept in memory on this device until the next request. Sharing includes prompts, music and listening preferences.")
+                }
+                Section {
+                    ShareLink(item: trace.report) { Label("Share diagnostics", systemImage: "square.and.arrow.up") }
+                    Button("Clear diagnostics", role: .destructive) { performance.clearTrace() }
+                }
+            }
+        }
+        .navigationTitle("DJ diagnostics")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
 struct DJDirection: View {
     @ObservedObject var session: DJSession
     private var set: DJPerformance { session.performance }
+    @State private var showingDiagnostics = false
 
     var body: some View {
         if set.direction != nil || set.activity != nil || set.notice != nil || set.confirmation != nil {
@@ -43,6 +90,19 @@ struct DJDirection: View {
                         Spacer()
                         Button("Dismiss", systemImage: "xmark.circle.fill") { set.dismissNotice() }
                             .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                    }
+                    if !set.trace.entries.isEmpty {
+                        Button("DJ diagnostics") { showingDiagnostics = true }.frame(minHeight: 44)
+                            .sheet(isPresented: $showingDiagnostics) {
+                                NavigationStack {
+                                    DJDiagnostics(performance: set)
+                                        .toolbar {
+                                            ToolbarItem(placement: .confirmationAction) {
+                                                Button("Done") { showingDiagnostics = false }
+                                            }
+                                        }
+                                }
+                            }
                     }
                 }
             }
@@ -123,6 +183,9 @@ struct DJRequestBar: View {
                 Button("Not this") { session.requestMusic("Not this") }
             }
         } else {
+            if session.room?.id.hasPrefix("roon:") == true {
+                Button("Surprise me") { session.requestMusic("Surprise me") }
+            }
             Button("Mix from history", systemImage: "shuffle") { discover("", .mix) }
         }
     }

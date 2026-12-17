@@ -46,6 +46,7 @@ public struct DJPlan: Equatable, Sendable {
     public let count: Int?
     let named: DJRecording?
     let preferences: String
+    var libraryDiscovery = false
 
     public init(brief: DJBrief, intent: DJIntent, recordings: [DJRecording], continuous: Bool = true,
                 count: Int? = nil, named: DJRecording? = nil, preferences: String = "") {

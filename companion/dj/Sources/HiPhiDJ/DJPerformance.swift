@@ -5,6 +5,7 @@ import Observation
     func plan(_ request: String, previous: DJBrief?, room: DJRoom, history: [DJEvent], preferences: String) async throws -> DJPlan
     func resolve(_ recording: DJRecording, for plan: DJPlan, room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> DJTrack?
     func more(for plan: DJPlan, room: DJRoom, history: [DJEvent], excluding: [DJTrack]) async throws -> [DJRecording]
+    func rank(_ prompt: String) async throws -> Int
     func ask(_ question: String, about track: DJTrack, facts: [String]) async throws -> String
 }
 
@@ -20,6 +21,8 @@ public final class DJPerformance {
     @ObservationIgnored private var played = [DJTrack]()
     private var plan: DJPlan?
     private var lease: DJLineup?
+    public private(set) var trace = DJTrace()
+    public func clearTrace() { trace = DJTrace() }
     public private(set) var activity: String?
     public private(set) var notice: String?
     public private(set) var confirmation: String?
@@ -56,13 +59,18 @@ public final class DJPerformance {
         interrupt()
         activity = label
         let ticket = turn
-        let work = Task { @MainActor in
+        let work = Task { @MainActor [trace] in
             defer { if turn == ticket { activity = nil; task = nil } }
-            do {
-                try Task.checkCancellation()
-                try await operation()
-            } catch {
-                if !Task.isCancelled { notice = error.localizedDescription }
+            await DJTrace.$current.withValue(trace) {
+                do {
+                    try Task.checkCancellation()
+                    try await operation()
+                } catch {
+                    if !Task.isCancelled {
+                        DJTrace.record("Stopped", error.localizedDescription)
+                        notice = error.localizedDescription
+                    }
+                }
             }
         }
         task = work
@@ -79,7 +87,9 @@ public final class DJPerformance {
                                          facts: @escaping @MainActor () async -> [String] = { [] }) -> Task<Void, Never> {
         notice = nil
         preview.removeAll()
+        clearTrace()
         return run("Choosing music…") { [self] in
+            DJTrace.record(previewOnly ? "Preview · \(room.name)" : "Request · \(room.name)", text)
             let fresh = try await director.plan(text, previous: plan?.brief, room: room, history: history, preferences: preferences)
             try Task.checkCancellation()
             if case .question = fresh.intent {
@@ -113,7 +123,7 @@ public final class DJPerformance {
             guard !after || (room.playing && room.canQueue && snapshot.upcoming != nil) else {
                 throw DJError("Can’t verify what’s next in this room. Use Search to queue a track directly.")
             }
-            let first = try await opener(fresh, in: room, history: history, player: player)
+            let first = try await opener(fresh, in: room, history: history, player: player, excluding: snapshot.upcoming ?? [])
             try Task.checkCancellation()
             let start: @MainActor () async throws -> Void = { [weak self] in
                 guard let self else { return }
@@ -127,10 +137,27 @@ public final class DJPerformance {
                 confirmation = "\(reason) Replace it with \(first.title) in \(room.name)?"
                 pending = start
             } else { try await start() }
+            if let confirmation { DJTrace.record("Waiting for permission", confirmation) }
         }
     }
 
-    private func opener(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> DJTrack {
+    private func libraryPick(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer,
+                             excluding: [DJTrack]) async throws -> DJTrack? {
+        guard let source = player as? any DJDiscoveryPlayer else {
+            throw DJError("This player can’t browse the Roon library.")
+        }
+        return try await DJSelection(brief: plan.brief, room: room, history: history)
+            .surprise(player: source, excluding: excluding, preferences: plan.preferences, rank: director.rank)
+    }
+
+    private func opener(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer,
+                        excluding: [DJTrack] = []) async throws -> DJTrack {
+        if plan.libraryDiscovery {
+            guard let pick = try await libraryPick(plan, in: room, history: history, player: player, excluding: excluding) else {
+                throw DJError("No other playable tracks in this Roon library. Search for a song or add music in Roon.")
+            }
+            return pick
+        }
         for recording in plan.recordings {
             try Task.checkCancellation()
             if let hit = try await director.resolve(recording, for: plan, room: room, history: history, player: player) { return hit }
@@ -149,6 +176,12 @@ public final class DJPerformance {
     private func selections(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> [DJTrack] {
         let first = try await opener(plan, in: room, history: history, player: player)
         var tracks = [first]
+        if plan.libraryDiscovery {
+            if let next = try await libraryPick(plan, in: room, history: history, player: player, excluding: tracks) {
+                tracks.append(next)
+            }
+            return tracks
+        }
         while plan.count.map({ tracks.count < $0 }) ?? true {
             let candidates = try await director.more(for: plan, room: room, history: history, excluding: tracks)
             let before = tracks.count
@@ -188,6 +221,19 @@ public final class DJPerformance {
         var current = start
         activity = "Choosing what’s next…"
         do {
+            if fresh.libraryDiscovery {
+                // Refill on each observed transition, never enqueue a whole browse page.
+                guard let next = try await libraryPick(fresh, in: current.room, history: history, player: player, excluding: played) else {
+                    DJTrace.record("Set complete", "No more eligible tracks in the Roon library.")
+                    lease = nil
+                    return
+                }
+                let updated = try await current.send(next, enqueue: true, player: player)
+                try Task.checkCancellation()
+                lease = updated
+                played.append(next)
+                return
+            }
             while fresh.count.map({ played.count < $0 }) ?? true {
                 let before = played.count
                 let candidates = try await director.more(for: fresh, room: current.room, history: history, excluding: played)

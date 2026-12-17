@@ -365,6 +365,7 @@ public struct ContentView: View {
                 Section("DJ") {
                     NavigationLink("Listening preferences") { TasteView(session: session) }
                     NavigationLink("Listening memory") { MemoryView(session: session) }
+                    NavigationLink("DJ diagnostics") { DJDiagnostics(performance: session.performance) }
                 }
             }
             .navigationTitle("Settings")
