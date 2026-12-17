@@ -43,6 +43,13 @@ impl HifiMcpHandler {
         let requested = params.name.clone();
         let tool: HifiTools = match HifiTools::try_from(params) {
             Ok(tool) => tool,
+            Err(_) if requested == tools::zone_metadata::TOOL_NAME => {
+                // Serde may quote malformed room notes in its error message.
+                let detail =
+                    "Expected zone_id and action strings; replace requires a metadata object with string values.";
+                return Envelope::read(tools::zone_metadata::TOOL_NAME, "parse_arguments")
+                    .refused(detail, Refusal::invalid_parameter("arguments", &[], detail));
+            }
             Err(e) => {
                 let error = CallToolError::new(e);
                 return Ok(match tools::static_name(&requested) {
@@ -84,6 +91,9 @@ impl HifiMcpHandler {
             }
             HifiTools::HifiNowPlayingTool(args) => {
                 tools::zones::handle_now_playing(state, args).await
+            }
+            HifiTools::HifiZoneMetadataTool(args) => {
+                tools::zone_metadata::handle_zone_metadata(state, args).await
             }
             HifiTools::HifiMusicDetailsTool(args) => {
                 tools::music_details::handle_music_details(state, args).await

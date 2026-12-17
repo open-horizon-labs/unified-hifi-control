@@ -354,7 +354,11 @@ fn is_shortcut_admin(path: &str) -> bool {
 }
 
 fn is_protected(path: &str, method: &axum::http::Method) -> bool {
-    if is_music_details(path) {
+    let zone_metadata = path
+        .strip_prefix("/api/zones/")
+        .and_then(|rest| rest.strip_suffix("/metadata"))
+        .is_some_and(|zone| !zone.is_empty() && !zone.contains('/'));
+    if is_music_details(path) || zone_metadata {
         return true;
     }
     if path.starts_with("/api/hiphi/pairing/") || path.starts_with("/api/hiphi/connection/") {
