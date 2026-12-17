@@ -2414,6 +2414,41 @@
       "type": "object"
     }
   },
+  "hifi_zone_metadata": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Read or replace local notes for one room, even offline.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "read or replace. Replace overwrites, never merges.",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Required for replace; {} clears. Nonempty trimmed keys, string values, max 4096 compact JSON bytes.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "zone_id": {
+          "description": "Exact provider-qualified zone ID; no default.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "zone_id",
+        "action"
+      ],
+      "type": "object"
+    }
+  },
   "hifi_zones": {
     "annotations": {
       "readOnlyHint": true

@@ -32,6 +32,7 @@ pub mod queue;
 pub mod spotify;
 pub mod status;
 pub mod transport;
+pub mod zone_metadata;
 pub mod zones;
 
 use rust_mcp_sdk::schema::Tool;
@@ -61,6 +62,7 @@ pub use queue::HifiQueueTool;
 pub use spotify::HifiSpotifyTool;
 pub use status::HifiStatusTool;
 pub use transport::HifiControlTool;
+pub use zone_metadata::HifiZoneMetadataTool;
 pub use zones::{HifiNowPlayingTool, HifiZonesTool};
 
 // Generate the toolbox enum with all tools.
@@ -108,7 +110,8 @@ tool_box!(
         HifiFavoritesTool,
         HifiListenLaterTool,
         HifiPlaylistTool,
-        HifiProfilesTool
+        HifiProfilesTool,
+        HifiZoneMetadataTool,
     ]
 );
 
@@ -148,6 +151,7 @@ pub fn static_name(name: &str) -> Option<&'static str> {
         "hifi_listen_later" => "hifi_listen_later",
         "hifi_playlist" => "hifi_playlist",
         "hifi_profiles" => "hifi_profiles",
+        zone_metadata::TOOL_NAME => zone_metadata::TOOL_NAME,
         "hifi_collections" => "hifi_collections",
         "hifi_zone_group" => "hifi_zone_group",
         "hifi_hqplayer_outputs" => "hifi_hqplayer_outputs",
@@ -170,6 +174,7 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
         "hifi_zones" | "hifi_status" => &[],
         "hifi_hqplayer_status" | "hifi_hqplayer_profiles" => &["zone_id"],
         "hifi_now_playing" => &["zone_id", "extended"],
+        zone_metadata::TOOL_NAME => &["zone_id", "action", "metadata"],
         "hifi_music_details" => &["zone_id", "language"],
         "hifi_album" => &[
             "zone_id",

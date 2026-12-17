@@ -33,6 +33,7 @@ GET /api/providers/{provider}/oauth/start
 GET /api/settings
 GET /api/shortcuts
 GET /api/zones/visibility
+GET /api/zones/{zone_id}/metadata
 GET /apple-touch-icon.png
 GET /assets/{*path}
 GET /config/{knob_id}
@@ -173,4 +174,5 @@ POST /roon/play_item
 POST /roon/volume
 POST /upnp/control
 PUT /api/controllers/{id}/shortcuts
+PUT /api/zones/{zone_id}/metadata
 PUT /config/{knob_id}

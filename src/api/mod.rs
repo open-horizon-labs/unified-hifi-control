@@ -51,6 +51,7 @@ pub mod mqtt_settings;
 pub mod music_details;
 pub mod provider_auth;
 pub mod shortcuts;
+pub mod zone_metadata;
 
 const MAX_REMOTE_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
 
@@ -3930,7 +3931,11 @@ pub fn load_app_settings() -> AppSettings {
         },
         None => AppSettings::default(),
     };
+    apply_settings_defaults(&mut settings);
+    settings
+}
 
+fn apply_settings_defaults(settings: &mut AppSettings) {
     // Always return an explicit boolean, including for older files and fresh installs.
     settings.capabilities.roon_native_writes =
         Some(settings.capabilities.roon_native_writes_enabled());
@@ -3941,8 +3946,24 @@ pub fn load_app_settings() -> AppSettings {
         tracing::info!("LMS plugin detected (LMS_UNIFIEDHIFI_STARTED), auto-enabling LMS adapter");
         settings.adapters.lms = true;
     }
+}
 
-    settings
+/// Read the settings document for operations that must distinguish missing data from a failed read.
+/// Use the same legacy location as `load_app_settings`, but never fall back past an unreadable file.
+fn read_settings_document() -> anyhow::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    use std::io::ErrorKind;
+
+    let raw = match std::fs::read(settings_path()) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            std::fs::read(crate::config::get_config_dir().join(APP_SETTINGS_FILE))
+        }
+        result => result,
+    };
+    match raw {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Serialises every read-modify-write of `app-settings.json`.
@@ -3963,9 +3984,39 @@ fn mutate_app_settings(mutate: impl FnOnce(&mut AppSettings)) -> bool {
     let _guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut settings = load_app_settings();
+    let (mut settings, zone_metadata) = match read_settings_document() {
+        Ok(Some(mut document)) => {
+            let zone_metadata = document.remove(zone_metadata::STORAGE_KEY);
+            let settings = serde_json::from_value(serde_json::Value::Object(document))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Failed to parse app settings");
+                    AppSettings::default()
+                });
+            (settings, zone_metadata)
+        }
+        Ok(None) => (AppSettings::default(), None),
+        Err(error) => {
+            tracing::error!(%error, "Could not load app settings for update");
+            return false;
+        }
+    };
+    apply_settings_defaults(&mut settings);
     mutate(&mut settings);
-    save_app_settings_locked(&settings)
+    save_settings_locked(&StoredSettings {
+        settings,
+        zone_metadata,
+    })
+}
+
+/// Only the on-disk representation contains room metadata, and only the dedicated
+/// metadata operations can change it. Ordinary settings writes carry its raw value
+/// forward even on bulk replacement or adapter rollback.
+#[derive(Serialize)]
+struct StoredSettings {
+    #[serde(flatten)]
+    settings: AppSettings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone_metadata: Option<serde_json::Value>,
 }
 
 /// Turn the MQTT publisher on in persisted settings during the startup
@@ -3999,60 +4050,39 @@ fn save_app_settings(settings: &AppSettings) -> bool {
     let _guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    save_app_settings_locked(settings)
+    save_settings_locked(settings)
 }
 
 /// The actual write. Callers must already hold [`SETTINGS_WRITE_LOCK`].
-fn save_app_settings_locked(settings: &AppSettings) -> bool {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let json = match serde_json::to_string_pretty(settings) {
-        Ok(json) => json,
-        Err(e) => {
-            tracing::error!("Failed to serialize app settings: {}", e);
-            return false;
+fn save_settings_locked(settings: &impl Serialize) -> bool {
+    use std::io::{BufWriter, Write};
+
+    let result = (|| -> anyhow::Result<()> {
+        let path = settings_path();
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Settings path has no parent directory"))?;
+        std::fs::create_dir_all(parent)?;
+        // A private sibling file keeps the rename atomic and is cleaned up on failure.
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(temp.as_file_mut());
+            serde_json::to_writer_pretty(&mut writer, settings)?;
+            writer.flush()?;
         }
-    };
-
-    // Write to a sibling temp file, flush it to disk, then rename over the target. Writing in place
-    // with `std::fs::write` truncates first, so a crash or a full disk between the truncate and the
-    // last byte costs the user every adapter toggle, hide-list entry, and zone name at once.
-    //
-    // All three steps matter and none of them substitutes for another:
-    //
-    // - The temp file is a *sibling* so the rename stays within one filesystem. `rename(2)` across
-    //   devices fails outright.
-    // - `sync_all` before the rename is what makes the guarantee real. `rename` is atomic for the
-    //   name only; it says nothing about whether the temp file's bytes have reached the disk. Skip
-    //   the flush and a power loss can leave the renamed file empty or half-written on ext4,
-    //   XFS, and APFS alike — the exact corruption the temp file was supposed to prevent.
-    // - Cleaning up on rename failure keeps a stale `.json.tmp` from accumulating.
-    //
-    // Not covered: the directory entry created by the rename is itself unflushed, so a power loss
-    // right after can lose the *new* settings. That is acceptable — the user sees their previous
-    // configuration, not a damaged one, which is the property this is protecting.
-    let temp = path.with_extension("json.tmp");
-    let written = std::fs::File::create(&temp).and_then(|mut file| {
-        use std::io::Write;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()
-    });
-    if let Err(e) = written {
-        tracing::error!("Failed to write app settings: {}", e);
-        let _ = std::fs::remove_file(&temp);
-        return false;
-    }
-
-    match std::fs::rename(&temp, &path) {
+        // Flush the new file before replacing the old name. The directory entry itself
+        // remains unflushed, so power loss may lose the new version, not corrupt the old one.
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    })();
+    match result {
         Ok(()) => {
             tracing::info!("Saved app settings");
             true
         }
-        Err(e) => {
-            tracing::error!("Failed to replace app settings: {}", e);
-            let _ = std::fs::remove_file(&temp);
+        Err(error) => {
+            tracing::error!(%error, "Failed to write app settings");
             false
         }
     }

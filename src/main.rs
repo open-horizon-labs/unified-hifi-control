@@ -1164,6 +1164,8 @@ mod server {
             .route("/api/zones/visibility", post(api::zone_visibility_post))
             .route("/api/zones/order", post(api::zone_order_post))
             .route("/api/zones/name", post(api::zone_name_post))
+            .route("/api/zones/{zone_id}/metadata", get(api::zone_metadata::get_handler))
+            .route("/api/zones/{zone_id}/metadata", put(api::zone_metadata::put_handler))
             // Controller shortcuts: pins from the Library, per-controller maps, and button input.
             .route("/api/shortcuts", get(api::shortcuts::list_handler))
             .route("/api/shortcuts", post(api::shortcuts::pin_handler))

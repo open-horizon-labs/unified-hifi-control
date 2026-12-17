@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use std::{borrow::Cow, collections::HashSet};
 
 mod devices;
+mod lyrics;
 mod play;
 mod queue;
 mod status;
@@ -110,7 +111,7 @@ impl Action {
         match self {
             Self::Zones => status::zones(s),
             Self::Zone { zone_id } => status::zone(s, zone(s, zone_id)?),
-            Self::NowPlaying { zone_id } => status::now_playing(&s.graph, zone(s, zone_id)?),
+            Self::NowPlaying { zone_id } => lyrics::now_playing(s, zone_id).await,
             Self::Outputs => status::outputs(s),
             Self::Output { output } => status::output(&s.graph, output.get(s)?),
             Self::Control { zone_id, command } => control(s, zone_id, *command).await,
