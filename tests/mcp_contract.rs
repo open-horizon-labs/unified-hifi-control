@@ -558,8 +558,8 @@ async fn tools_list_matches_fixture() {
 
     assert_eq!(
         tools.len(),
-        29,
-        "expected 29 tools with HQPlayer enabled, got {}: {:?}",
+        30,
+        "expected 30 tools with HQPlayer enabled, got {}: {:?}",
         tools.len(),
         tool_names(tools)
     );
@@ -662,6 +662,7 @@ async fn tools_list_order_is_pinned() {
             "hifi_listen_later",
             "hifi_playlist",
             "hifi_profiles",
+            "hifi_zone_metadata",
         ],
         "tools/list order follows the tool_box! list in src/mcp/tools/mod.rs. \
          APPEND new tools rather than inserting, so this assertion grows by one \
@@ -719,6 +720,7 @@ async fn hqplayer_tools_filtered_when_adapter_disabled() {
             "hifi_listen_later",
             "hifi_playlist",
             "hifi_profiles",
+            "hifi_zone_metadata",
         ],
         "HQPlayer disabled must yield exactly the non-HQPlayer tools, in order"
     );
@@ -976,6 +978,10 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     (
+        "hifi_zone_metadata",
+        &[("zone_id", true), ("action", true), ("metadata", false)],
+    ),
+    (
         "hifi_listening_history",
         &[
             ("zone_id", false),
@@ -1182,12 +1188,139 @@ fn tool_catalog_stays_within_the_discovery_budget() {
         )
     });
     for (group, tools, budget) in [
-        ("base with typed extensions", base, 22_000),
+        ("base with typed extensions and room notes", base, 22_650),
         ("new music domains", domains, 17_000),
     ] {
         let bytes = serde_json::to_vec(&tools).unwrap().len();
         assert!(bytes <= budget, "{group}: {bytes} bytes exceeds {budget}");
     }
+}
+
+#[test]
+fn zone_metadata_advertises_a_string_valued_object() {
+    let tool = mcp::tools::list_tools(false)
+        .into_iter()
+        .find(|tool| tool.name == "hifi_zone_metadata")
+        .expect("room metadata is available without HQPlayer");
+    let wire = serde_json::to_value(tool).unwrap();
+    let metadata = &wire["inputSchema"]["properties"]["metadata"];
+    assert!(
+        metadata["type"] == "object"
+            || metadata["type"]
+                .as_array()
+                .is_some_and(|types| types.contains(&json!("object"))),
+        "metadata must take a JSON object: {metadata}"
+    );
+    assert_eq!(metadata["additionalProperties"]["type"], "string");
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn zone_metadata_reads_replaces_and_clears_exact_offline_zones() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+
+    // Neither zone is in the live aggregator; matching raw IDs do not make them
+    // the same room. Each successful call returns only its own stored object.
+    for (zone_id, action, metadata, outcome) in [
+        ("roon:room", "read", json!({}), "ok"),
+        (
+            "roon:room",
+            "replace",
+            json!({"equipment": "speakers", "custom note": "draft"}),
+            "accepted",
+        ),
+        ("lms:room", "read", json!({}), "ok"),
+        (
+            "lms:room",
+            "replace",
+            json!({"listening": "near-field"}),
+            "accepted",
+        ),
+        (
+            "roon:room",
+            "replace",
+            json!({"treatment": "curtains"}),
+            "accepted",
+        ),
+        ("roon:room", "read", json!({"treatment": "curtains"}), "ok"),
+        ("roon:room", "replace", json!({}), "accepted"),
+        ("roon:room", "read", json!({}), "ok"),
+        ("lms:room", "read", json!({"listening": "near-field"}), "ok"),
+    ] {
+        let mut args = json!({"zone_id": zone_id, "action": action});
+        if action == "replace" {
+            args["metadata"] = metadata.clone();
+        }
+        let result = app.call_tool("hifi_zone_metadata", args).await;
+        let env = &result["structuredContent"];
+        let payload = json!({"zone_id": zone_id, "metadata": metadata});
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(env["outcome"], outcome, "{result}");
+        assert_eq!(env["operation"], action);
+        assert_eq!(env["scope"]["zone_id"], zone_id);
+        assert!(env["params"].get("metadata").is_none());
+        assert_eq!(env["data"], payload);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result_text(&result)).unwrap(),
+            payload
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn zone_metadata_rejects_invalid_requests_without_erasing_notes() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    let zone_id = "roon:room";
+    const NOTE: &str = "private room note";
+    let at_limit = json!({"x": "é".repeat(2044)});
+    assert_eq!(serde_json::to_vec(&at_limit).unwrap().len(), 4096);
+    let result = app
+        .call_tool(
+            "hifi_zone_metadata",
+            json!({"zone_id": zone_id, "action": "replace", "metadata": at_limit}),
+        )
+        .await;
+    assert_eq!(
+        result["structuredContent"]["outcome"], "accepted",
+        "{result}"
+    );
+
+    for args in [
+        json!({"action": "read"}),
+        json!({"zone_id": zone_id}),
+        json!({"zone_id": "room", "action": "read"}),
+        json!({"zone_id": "roon:", "action": "read"}),
+        json!({"zone_id": "other:room", "action": "replace", "metadata": {}}),
+        json!({"zone_id": zone_id, "action": "merge", "metadata": {}}),
+        json!({"zone_id": zone_id, "action": "replace"}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": null}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": [NOTE]}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": NOTE}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"x": 42}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"x": {"note": NOTE}}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"": NOTE}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {" padded ": NOTE}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"x": "é".repeat(2045)}}),
+    ] {
+        let result = app.call_tool("hifi_zone_metadata", args).await;
+        let env = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(env["outcome"], "invalid", "{result}");
+        assert_eq!(env["refusal"]["reason"], "invalid_parameter", "{result}");
+        assert!(env.get("data").is_none());
+        assert!(!result.to_string().contains(NOTE), "{result}");
+    }
+
+    let result = app
+        .call_tool(
+            "hifi_zone_metadata",
+            json!({"zone_id": zone_id, "action": "read"}),
+        )
+        .await;
+    assert_eq!(result["structuredContent"]["data"]["metadata"], at_limit);
 }
 
 #[test]
@@ -3780,6 +3913,7 @@ use FieldRole::{Consumed, DisplayOnly};
 /// Today's truth, including its defects. `#394` freezes this; it fixes nothing.
 const FIELD_ROLES: &[(&str, FieldRole)] = &[
     ("language", Consumed("hifi_music_details.language")),
+    ("metadata", Consumed("hifi_zone_metadata.metadata")),
     ("code", DisplayOnly("machine-readable refusal classification; select recovery rather than submitting it as a tool argument")),
     // Zone identity closes the loop: every zone-scoped tool takes it.
     (
@@ -4201,6 +4335,10 @@ async fn no_tool_returns_an_unclassified_field() {
         // emits `has_volume_control` for a zone the aggregator actually holds.
         ("hifi_capabilities", json!({})),
         ("hifi_capabilities", json!({ "zone_id": zone_id })),
+        (
+            "hifi_zone_metadata",
+            json!({ "zone_id": zone_id, "action": "read" }),
+        ),
     ];
 
     let mut returned = std::collections::BTreeSet::new();
