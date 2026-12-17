@@ -30,7 +30,8 @@ pub struct ZonesStripProps {
 
 fn transfer_provider(id: &str) -> Option<&str> {
     let (provider, player) = id.split_once(':')?;
-    (!player.is_empty() && matches!(provider, "musicassistant" | "lms")).then_some(provider)
+    (!player.is_empty() && matches!(provider, "musicassistant" | "lms" | "roon"))
+        .then_some(provider)
 }
 
 fn eligible_pair(source: &str, target: &str) -> bool {
@@ -211,6 +212,9 @@ async fn run_handoff(mut picker: Signal<Handoff>, epoch: u64, mut request: Queue
                 }
                 .into()
             }
+        }
+        Ok(_) if transfer_provider(&request.zone_id) == Some("roon") => {
+            "Transfer requested. Check both rooms for playback.".into()
         }
         Ok(_) => "Queue transferred".into(),
     });
@@ -822,20 +826,22 @@ mod handoff_tests {
     }
 
     #[test]
-    fn music_assistant_only_moves_with_no_lms_preflight() {
-        let mut picker = Handoff::default();
-        picker.select("musicassistant:a", "lms:b");
-        assert!(picker.start("transfer").is_none());
-        picker.select("musicassistant:a", "musicassistant:a");
-        assert!(picker.start("transfer").is_none());
-        picker.select("musicassistant:a", "musicassistant:b");
-        assert!(picker.start("copy").is_none());
-        assert!(picker.start("swap").is_none());
-        assert_eq!(
-            serde_json::to_value(picker.start("transfer").unwrap()).unwrap(),
-            json!({
-                "action":"transfer", "zone_id":"musicassistant:a", "target_zone_id":"musicassistant:b"
-            })
-        );
+    fn roon_and_music_assistant_only_move_between_distinct_rooms_without_lms_guards() {
+        for provider in ["roon", "musicassistant"] {
+            let mut picker = Handoff::default();
+            let source = format!("{provider}:a");
+            let target = format!("{provider}:b");
+            picker.select(&source, "lms:b");
+            assert!(picker.start("transfer").is_none());
+            picker.select(&source, &source);
+            assert!(picker.start("transfer").is_none());
+            picker.select(&source, &target);
+            assert!(picker.start("copy").is_none());
+            assert!(picker.start("swap").is_none());
+            assert_eq!(
+                serde_json::to_value(picker.start("transfer").unwrap()).unwrap(),
+                json!({"action":"transfer", "zone_id":source, "target_zone_id":target})
+            );
+        }
     }
 }

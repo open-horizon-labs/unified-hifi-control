@@ -2223,7 +2223,7 @@
           ]
         },
         "target_zone_id": {
-          "description": "Room actions: another zone on the same provider (LMS or Music Assistant).",
+          "description": "Another zone on the same provider: Roon, LMS or Music Assistant.",
           "type": [
             "string",
             "null"

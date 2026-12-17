@@ -1357,7 +1357,14 @@ fn the_forks_browse_error_names_are_pinned() {
 #[tokio::test]
 async fn the_fake_models_everything_the_adapter_sends() {
     let core = FakeRoonCore::start().await;
-    let adapter = connected(&core).await;
+    let adapter = transfer_connected(&core).await;
+    adapter
+        .content(
+            "queue_transfer",
+            &json!({"zone_id": "roon:zone_fake_1", "target_zone_id": "roon:hqp"}),
+        )
+        .await
+        .unwrap();
 
     adapter
         .search("kind of blue", None, Some(10), SearchSource::Library)
@@ -1395,6 +1402,7 @@ async fn the_fake_models_everything_the_adapter_sends() {
             "com.roonlabs.registry:1/info",
             "com.roonlabs.registry:1/register",
             "com.roonlabs.transport:2/subscribe_zones",
+            "com.roonlabs.transport:2/transfer_zone",
         ],
         "the adapter's Roon protocol surface changed"
     );
@@ -3661,6 +3669,85 @@ fn queue_track(title: &str, id: u32) -> serde_json::Value {
         "one_line": {"line1": title},
         "two_line": {"line1": title, "line2": "Artist"},
         "three_line": {"line1": title, "line2": "Artist", "line3": "Album"}})
+}
+
+async fn transfer_connected(core: &FakeRoonCore) -> Arc<RoonAdapter> {
+    use mock_servers::roon_core::default_zone;
+
+    let mut playing = default_zone("zone_fake_1", "Front Family Room");
+    playing["state"] = json!("playing");
+    playing["now_playing"] = queue_track("First", 99);
+    let mut paused = default_zone("paused", "Office");
+    paused["state"] = json!("paused");
+    core.set_queue("paused", vec![queue_track("Second", 100)])
+        .await;
+    core.set_zones(vec![playing, paused, default_zone("hqp", "HQP")])
+        .await;
+    queue_connected(core).await
+}
+
+#[tokio::test]
+async fn queue_transfer_submits_once_in_source_target_order_without_claiming_playback() {
+    let core = FakeRoonCore::start().await;
+    let adapter = transfer_connected(&core).await;
+    for source in ["zone_fake_1", "paused"] {
+        let params = json!({"zone_id": format!("roon:{source}"), "target_zone_id": "roon:hqp"});
+        assert_eq!(
+            adapter.content("queue_transfer", &params).await.unwrap(),
+            params
+        );
+    }
+
+    // A subsequent round trip on the same connection lets the fake record both sends.
+    adapter.browse(browse_root("transfer")).await.unwrap();
+    let mut transfers = core
+        .requests_named("com.roonlabs.transport:2/transfer_zone")
+        .await;
+    transfers.sort_by_key(|request| request.req_id);
+    assert_eq!(transfers.len(), 2);
+    for (request, source) in transfers.iter().zip(["zone_fake_1", "paused"]) {
+        assert_eq!(
+            request.body,
+            json!({"from_zone_or_output_id": source, "to_zone_or_output_id": "hqp"})
+        );
+    }
+    core.assert_no_unhandled_requests().await;
+}
+
+#[tokio::test]
+async fn queue_transfer_refuses_invalid_zones_empty_source_and_busy_target_before_sending() {
+    let disconnected = RoonAdapter::new_disconnected(create_bus());
+    let params = json!({"zone_id": "roon:zone_fake_1", "target_zone_id": "roon:hqp"});
+    assert!(disconnected
+        .content("queue_transfer", &params)
+        .await
+        .is_err());
+
+    let core = FakeRoonCore::start().await;
+    let adapter = transfer_connected(&core).await;
+    for (source, target) in [
+        ("zone_fake_1", "roon:hqp"),
+        ("roon:zone_fake_1", "hqp"),
+        ("lms:zone_fake_1", "roon:hqp"),
+        ("roon:zone_fake_1", "lms:hqp"),
+        ("roon:unknown", "roon:hqp"),
+        ("roon:zone_fake_1", "roon:hqp_output"),
+        ("roon:paused", "roon:paused"),
+        ("roon:hqp", "roon:paused"),
+        ("roon:paused", "roon:zone_fake_1"),
+    ] {
+        let params = json!({"zone_id": source, "target_zone_id": target});
+        assert!(
+            adapter.content("queue_transfer", &params).await.is_err(),
+            "{params}"
+        );
+    }
+    adapter.browse(browse_root("refused")).await.unwrap();
+    assert!(core
+        .requests_named("com.roonlabs.transport:2/transfer_zone")
+        .await
+        .is_empty());
+    core.assert_no_unhandled_requests().await;
 }
 
 #[tokio::test]
