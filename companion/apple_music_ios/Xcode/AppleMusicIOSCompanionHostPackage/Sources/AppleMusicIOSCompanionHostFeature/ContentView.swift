@@ -21,21 +21,11 @@ func pairingRecoveryMessage(for error: Error) -> String? {
 }
 
 private enum CompanionStage: Equatable {
-    case authorize
     case findUHC
     case findingUHC
     case confirmCode
     case confirming
     case connected
-
-    var title: String {
-        switch self {
-        case .authorize: "Connect Apple Music"
-        case .findUHC, .findingUHC: "Find UHC"
-        case .confirmCode, .confirming: "Confirm pairing"
-        case .connected: "Connected"
-        }
-    }
 }
 
 @MainActor
@@ -52,6 +42,7 @@ private final class CompanionModel: ObservableObject {
     /// a loopback address that would only render an error page.
     @Published private(set) var serverURL: URL?
     @Published private(set) var isFindingServer = false
+    @Published private(set) var discoveryIssue: String?
     private var controlsDiscovery: UHCBonjourDiscovery?
     private let installationStore: KeychainAppleMusicCompanionInstallationStore
     private let companionID: String
@@ -81,7 +72,7 @@ private final class CompanionModel: ObservableObject {
         serverURL = Self.usableServerURL(installation.baseURL)
         let alreadyPaired = installation.accessToken != nil
         isPaired = alreadyPaired
-        stage = alreadyPaired ? .connected : .authorize
+        stage = alreadyPaired ? .connected : .findUHC
         message = alreadyPaired ? "Paired. Open this companion to connect to UHC." : nil
         if alreadyPaired { reconnect() }
     }
@@ -100,6 +91,7 @@ private final class CompanionModel: ObservableObject {
     func findServerForControls() {
         guard !isFindingServer else { return }
         isFindingServer = true
+        discoveryIssue = nil
         let browser = UHCBonjourDiscovery()
         controlsDiscovery = browser
         browser.onBaseURL = { [weak self] baseURL in
@@ -121,29 +113,11 @@ private final class CompanionModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isFindingServer = false
-                self.message = text
+                self.discoveryIssue = text
                 self.controlsDiscovery = nil
             }
         }
         browser.start()
-    }
-
-    func authorize() {
-        message = nil
-        Task { @MainActor in
-            do {
-                let authorization = try await host.authorize()
-                guard authorization == .authorized else {
-                    stage = .authorize
-                    message = "Apple Music access was not granted. Allow access, then try again."
-                    return
-                }
-                stage = .findUHC
-            } catch {
-                stage = .authorize
-                message = "Apple Music could not be authorized. Try again."
-            }
-        }
     }
 
     func discover() {
@@ -224,6 +198,7 @@ private final class CompanionModel: ObservableObject {
             do {
                 _ = try await claimHost.claim(bridgeID: bridgeID, pairingCode: pairingCode)
                 isPaired = true
+                serverURL = installationStore.load().flatMap { Self.usableServerURL($0.baseURL) }
                 isLive = false
                 pairingCode = ""
                 stage = .connected
@@ -256,6 +231,7 @@ private final class CompanionModel: ObservableObject {
                         await MainActor.run {
                             if let bridgeError = error as? BridgeClientError, bridgeError.isAuthorizationFailure {
                                 self?.isPaired = false
+                                self?.stage = .findUHC
                                 self?.stopPolling()
                                 self?.isLive = false
                                 self?.outputLabel = nil
@@ -333,28 +309,84 @@ private final class CompanionModel: ObservableObject {
 public struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = CompanionModel()
-    @State private var reloadToken = 0
+    @StateObject private var session = DJSession()
+    @State private var showingLAN = false
     public init() {}
 
     public var body: some View {
         TabView {
-            ControlsTab(model: model, reloadToken: $reloadToken)
+            StandaloneView(session: session, screen: .dj)
+                .tabItem { Label("DJ", systemImage: "music.note.list") }
+            StandaloneView(session: session, screen: .controls)
                 .tabItem { Label("Controls", systemImage: "hifispeaker.2") }
-            appleMusicTab
-                .tabItem { Label("Apple Music", systemImage: "music.note") }
+            settings
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+        }
+        .environmentObject(model)
+        // Switching tabs is not a background transition. Both screens drive
+        // one pinned room, one sampling loop and one volume batch.
+        .task(id: scenePhase) {
+            guard scenePhase == .active else {
+                if scenePhase == .background {
+                    model.stopPolling()
+                    session.keepApprovalAlive()
+                    session.suspend()
+                }
+                return
+            }
+            session.endApprovalTask()
+            model.startPolling()
+            while !Task.isCancelled {
+                await session.sampleRooms()
+                let state = session.roonConnection?.state
+                try? await Task.sleep(for: .seconds(state == .connecting || state == .authorizing ? 1 : 4))
+            }
+        }
+        .onDisappear {
+            model.stopPolling()
+            session.endApprovalTask()
+            session.suspend()
         }
     }
 
-    private var appleMusicTab: some View {
+    private var settings: some View {
         NavigationStack {
             Form {
-                Section {
-                    Text("Use Apple Music here, then let UHC control this companion from the rest of your system.")
-                        .foregroundStyle(.secondary)
-                } header: {
-                    Text(model.stage.title)
+                Section("Players") {
+                    Button("Local network settings", systemImage: "network") { showingLAN = true }
+                        .disabled(session.busy)
+                    NavigationLink {
+                        deviceMusic
+                    } label: {
+                        Label("Music on this device", systemImage: "music.note")
+                    }
+                    LabeledContent("AirPlay output") { AirPlayRoutePicker().frame(width: 44, height: 44) }
                 }
+                Section("DJ") {
+                    NavigationLink("Listening preferences") { TasteView(session: session) }
+                    NavigationLink("Listening memory") { MemoryView(session: session) }
+                }
+            }
+            .navigationTitle("Settings")
+            .sheet(isPresented: $showingLAN) { LANSettingsView(session: session) }
+        }
+    }
 
+    private var deviceMusic: some View {
+        Form {
+            Section {
+                if session.appleAuthorized {
+                    Button("Disable Apple Music on this device") { Task { await session.disableApple() } }
+                } else {
+                    Button("Enable Apple Music") { Task { await session.connectApple() } }
+                }
+                if let issue = session.musicIssue { Text(issue).foregroundStyle(.secondary) }
+            } footer: {
+                Text("Use the Music app as a player in DJ and Controls. This doesn’t change your other rooms or disconnect a paired server.")
+            }
+            .disabled(session.busy)
+
+            if session.appleAuthorized || model.isPaired {
                 if let message = model.message {
                     Section {
                         Label(message, systemImage: model.isLive ? "checkmark.circle.fill" : "info.circle")
@@ -363,17 +395,13 @@ public struct ContentView: View {
                 }
 
                 switch model.stage {
-                case .authorize:
-                    Section {
-                        Text("Apple Music stays authorized on this device.")
-                            .foregroundStyle(.secondary)
-                        Button("Authorize Apple Music", action: model.authorize)
-                    }
                 case .findUHC:
                     Section {
-                        Text("Find the UHC server on this local network.")
-                            .foregroundStyle(.secondary)
                         Button("Find UHC", action: model.discover)
+                    } header: {
+                        Text("Share with a UHC server")
+                    } footer: {
+                        Text("Pair only if you want other controllers to play music on this device.")
                     }
                 case .findingUHC:
                     Section {
@@ -399,9 +427,7 @@ public struct ContentView: View {
                         }
                     }
                 case .connected:
-                    Section("Apple Music") {
-                        Text("Apple Music is ready on this device. UHC controls this companion’s playback session.")
-                            .foregroundStyle(.secondary)
+                    Section("Shared with UHC") {
                         Label(
                             model.isLive ? "UHC live" : "Paired · waiting for UHC",
                             systemImage: model.isLive ? "dot.radiowaves.left.and.right" : "clock"
@@ -413,12 +439,6 @@ public struct ContentView: View {
                             Label("Output: unavailable", systemImage: "speaker.slash")
                                 .foregroundStyle(.secondary)
                         }
-                    }
-                    Section("AirPlay output") {
-                        Text("Choose an AirPlay speaker or HomePod in Apple’s route picker.")
-                            .foregroundStyle(.secondary)
-                        AirPlayRoutePicker()
-                            .frame(minHeight: 44)
                     }
                     Section {
                         Button("Disconnect from UHC", role: .destructive, action: model.revoke)
@@ -432,34 +452,20 @@ public struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("Apple Music")
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                model.startPolling()
-            } else if phase == .background {
-                model.stopPolling()
-            }
-        }
-        .task { model.startPolling() }
+        .navigationTitle("Music on this device")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-/// UHC's controls, which are the web UI. This tab needs only the server's
-/// address; it deliberately does not require the Apple Music pairing, because
-/// controlling your system and lending this phone's Apple Music account are
-/// unrelated things a user may want independently.
-private struct ControlsTab: View {
-    @ObservedObject var model: CompanionModel
-    @Binding var reloadToken: Int
+/// Optional web controls for rooms managed by another UHC instance.
+/// Opening the server never requests a MusicKit credential.
+struct ServerControls: View {
+    @EnvironmentObject private var model: CompanionModel
+    @State private var reloadToken = 0
     @State private var chromeColor = Color.black
 
     var body: some View {
-        // Deliberately no NavigationStack: UHC's web UI brings its own header
-        // and its own bottom zones strip. Wrapping it in a native title bar
-        // stacks two sets of chrome doing the same job, which is what makes a
-        // hosted web app read as a web page rather than an app. Reload lives
-        // in pull-to-refresh instead of a toolbar button.
         Group {
             if let url = model.serverURL {
                 UHCWebView(url: url, reloadToken: $reloadToken, chromeColor: $chromeColor)
@@ -469,9 +475,9 @@ private struct ControlsTab: View {
                     .background(chromeColor.ignoresSafeArea(edges: .top))
             } else {
                 ContentUnavailableView {
-                    Label("No UHC server yet", systemImage: "antenna.radiowaves.left.and.right.slash")
+                    Label("UHC server", systemImage: "server.rack")
                 } description: {
-                    Text("Find your Unified Hi-Fi Control server on this network to control your zones from here.")
+                    Text(model.discoveryIssue ?? "Find a server to manage its rooms and settings. Local players don’t need one.")
                 } actions: {
                     Button(model.isFindingServer ? "Searching…" : "Find UHC") {
                         model.findServerForControls()
@@ -480,6 +486,7 @@ private struct ControlsTab: View {
                 }
             }
         }
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -487,7 +494,7 @@ private struct ControlsTab: View {
 /// AVRoutePickerView is Apple's supported way to choose HomePod/AirPlay
 /// destinations from an iPhone; UHC must not infer or persist route state from
 /// the picker alone.
-private struct AirPlayRoutePicker: UIViewRepresentable {
+struct AirPlayRoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false

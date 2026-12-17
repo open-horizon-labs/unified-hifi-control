@@ -925,6 +925,8 @@ pub struct Zone {
     pub is_previous_allowed: bool,
     pub is_pause_allowed: bool,
     pub is_play_allowed: bool,
+    #[serde(skip)]
+    is_seek_allowed: bool,
     pub now_playing: Option<NowPlaying>,
     pub outputs: Vec<Output>,
 }
@@ -1052,6 +1054,12 @@ fn queue_snapshot(zone_id: &str, queue: &[QueueItem]) -> Value {
 #[derive(Default)]
 struct RoonState {
     connected: bool,
+    #[cfg(feature = "standalone")]
+    awaiting_registration: Option<PendingRegistration>,
+    #[cfg(feature = "standalone")]
+    handshake: Arc<Notify>,
+    #[cfg(feature = "standalone")]
+    zone_snapshot: Option<oneshot::Sender<Result<()>>>,
     core_name: Option<String>,
     core_version: Option<String>,
     zones: HashMap<String, Zone>,
@@ -1069,9 +1077,20 @@ struct RoonState {
     pending_queue: Option<QueueReadRequest>,
 }
 
+#[cfg(feature = "standalone")]
+struct PendingRegistration {
+    server: String,
+    retry: CancellationToken,
+}
+
 async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) {
     let mut state = state.write().await;
     state.connected = false;
+    #[cfg(feature = "standalone")]
+    {
+        state.awaiting_registration = None;
+        state.zone_snapshot.take();
+    }
     state.core_name = None;
     state.core_version = None;
     state.zones.clear();
@@ -1468,9 +1487,23 @@ impl RoonRuntimeBridge {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExtensionIdentity {
+    id: &'static str,
+    name: &'static str,
+}
+
+// Preserve the server's existing registration, including upgrades from Node.js.
+const SERVER_EXTENSION: ExtensionIdentity = ExtensionIdentity {
+    id: "com.muness.unified-hifi-control",
+    name: "Unified Hi-Fi Control",
+};
+
 /// Roon adapter
 #[derive(Clone)]
 pub struct RoonAdapter {
+    identity: ExtensionIdentity,
+    core_address: Option<(std::net::IpAddr, u16)>,
     state: Arc<RwLock<RoonState>>,
     bus: SharedBus,
     /// Wrapped in RwLock to allow creating fresh token on restart
@@ -1499,6 +1532,8 @@ impl RoonAdapter {
     /// Create a disconnected Roon adapter (stub, used when disabled)
     pub fn new_disconnected(bus: SharedBus) -> Self {
         Self {
+            identity: SERVER_EXTENSION,
+            core_address: None,
             state: Arc::new(RwLock::new(RoonState::default())),
             bus,
             shutdown: Arc::new(RwLock::new(CancellationToken::new())),
@@ -1528,6 +1563,8 @@ impl RoonAdapter {
         runtime_bridge: Option<Arc<RoonRuntimeBridge>>,
     ) -> Self {
         Self {
+            identity: SERVER_EXTENSION,
+            core_address: None,
             state: Arc::new(RwLock::new(RoonState::default())),
             bus,
             shutdown: Arc::new(RwLock::new(CancellationToken::new())),
@@ -1538,6 +1575,46 @@ impl RoonAdapter {
             state_path: get_roon_state_path(),
             image_flights: ImageFlights::default(),
         }
+    }
+
+    /// The embedded client and server may both register on the same Core. Their
+    /// display names, extension IDs and stored registration tokens must not overlap.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn for_phone(mut self) -> Self {
+        self.identity = ExtensionIdentity {
+            id: "com.openhorizonlabs.uhc.companion",
+            name: "Hi-Fi Control DJ (iOS)",
+        };
+        self.state_path = get_config_file_path("roon_phone_state.json");
+        self
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn phone_connection(&self) -> Value {
+        let state = self.state.read().await;
+        if state.connected {
+            json!({"state":"connected","server":state.core_name})
+        } else if let Some(pending) = &state.awaiting_registration {
+            json!({"state":"authorizing","server":pending.server,"extension":self.identity.name})
+        } else {
+            json!({"state":"connecting"})
+        }
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn retry_registration(&self) -> Result<()> {
+        let mut state = self.state.write().await;
+        let pending = state.awaiting_registration.take().context(
+            "Roon is no longer waiting for approval. Refresh rooms to check the connection.",
+        )?;
+        pending.retry.cancel();
+        Ok(())
+    }
+
+    /// Use the same supervised, paired extension session on networks without SOOD.
+    pub fn with_core_address(mut self, ip: std::net::IpAddr, port: u16) -> Self {
+        self.core_address = Some((ip, port));
+        self
     }
 
     /// Compose the native companion. Only the coordinator can start it; it has
@@ -1612,8 +1689,7 @@ impl RoonAdapter {
     /// Test seam (issue #408): run the Roon event loop against a Core at a known
     /// address, skipping SOOD multicast discovery.
     ///
-    /// **Not for production use** — `AdapterLogic::run` is the production entry
-    /// point and always discovers. This exists so `tests/roon_protocol.rs` can
+    /// This bypasses the coordinator so `tests/roon_protocol.rs` can
     /// drive the *real* event loop (including the pending-browse/load correlation
     /// maps) against `tests/mock_servers/roon_core.rs`. Driving the real loop is
     /// the whole point: a test that reimplemented the loop would assert nothing
@@ -1689,6 +1765,7 @@ impl RoonAdapter {
             self.knob_store.clone(),
             self.runtime_bridge.clone(),
             connection,
+            self.identity,
             self.state_path.clone(),
         )
         .await;
@@ -1734,6 +1811,58 @@ impl RoonAdapter {
             core_version: state.core_version.clone(),
             zone_count: state.zones.len(),
         }
+    }
+
+    /// An explicit phone refresh is a provider read, not another subscription.
+    /// Keep the registration socket open while the user authorizes it in Roon.
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn refresh_rooms(&self) -> Result<&'static str> {
+        // start_enabled spawns a worker; returning from it is not a handshake.
+        // Subscribe under the state lock so an early reply cannot be lost.
+        let ready = {
+            let state = self.state.read().await;
+            (!state.connected && state.awaiting_registration.is_none())
+                .then(|| state.handshake.clone().notified_owned())
+        };
+        if let Some(ready) = ready {
+            if tokio::time::timeout(Duration::from_secs(2), ready)
+                .await
+                .is_err()
+            {
+                return Ok("offline");
+            }
+        }
+        let (transport, reply) = {
+            let mut state = self.state.write().await;
+            let Some(transport) = state.transport.clone() else {
+                return Ok(if state.awaiting_registration.is_some() {
+                    "authorizing"
+                } else {
+                    "offline"
+                });
+            };
+            if state
+                .zone_snapshot
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+            {
+                anyhow::bail!("Roon is already refreshing rooms.");
+            }
+            let (send, reply) = oneshot::channel();
+            state.zone_snapshot = Some(send);
+            (transport, reply)
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            transport.get_zones().await;
+            reply
+                .await
+                .map_err(|_| anyhow::anyhow!("Roon disconnected while refreshing rooms."))?
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Roon didn’t return its rooms. Check the server and refresh again.")
+        })??;
+        Ok("updated")
     }
 
     /// Get all zones
@@ -4285,8 +4414,14 @@ impl AdapterLogic for RoonAdapter {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Roon base_url not configured"))?;
-        self.run_with_connection(ctx, CoreConnect::Discovery, base_url)
-            .await
+        let connection = match self.core_address {
+            Some((ip, port)) => CoreConnect::Direct {
+                ip,
+                port: port.to_string(),
+            },
+            None => CoreConnect::Discovery,
+        };
+        self.run_with_connection(ctx, connection, base_url).await
     }
 
     async fn handle_command(
@@ -4637,6 +4772,7 @@ fn convert_zone(roon_zone: &RoonZone) -> Zone {
         is_previous_allowed: roon_zone.is_previous_allowed,
         is_pause_allowed: roon_zone.is_pause_allowed,
         is_play_allowed: roon_zone.is_play_allowed,
+        is_seek_allowed: roon_zone.is_seek_allowed,
         now_playing,
         outputs,
     }
@@ -4692,7 +4828,7 @@ fn roon_zone_to_bus_zone(zone: &Zone) -> BusZone {
         now_playing,
         source: "roon".to_string(),
         is_controllable: true,
-        is_seekable: zone.now_playing.is_some(),
+        is_seekable: zone.is_seek_allowed && zone.now_playing.is_some(),
         last_updated: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4705,9 +4841,6 @@ fn roon_zone_to_bus_zone(zone: &Zone) -> BusZone {
 }
 
 /// How the event loop obtains its connection to a Roon Core.
-///
-/// Production always uses [`CoreConnect::Discovery`]; `Direct` exists only for
-/// `RoonAdapter::run_event_loop_against_core_for_tests` (issue #408).
 enum CoreConnect {
     /// SOOD multicast discovery, then WebSocket to whatever answers.
     Discovery,
@@ -4725,6 +4858,7 @@ async fn run_roon_loop(
     knob_store: Option<KnobStore>,
     runtime_bridge: Option<Arc<RoonRuntimeBridge>>,
     connect: CoreConnect,
+    identity: ExtensionIdentity,
     state_path: PathBuf,
 ) -> Result<()> {
     tracing::info!("Starting Roon discovery...");
@@ -4746,10 +4880,9 @@ async fn run_roon_loop(
     tracing::info!("Roon state file: {}", state_path_str);
 
     // Extension info - Issue #169: Use UHC_VERSION for consistent version display
-    // Use same extension ID as Node.js for seamless migration
     let info = Info::new(
-        "com.muness.unified-hifi-control".to_string(),
-        "Unified Hi-Fi Control",
+        identity.id.to_owned(),
+        identity.name,
         env!("UHC_VERSION"),
         Some("Muness Castle"),
         "",
@@ -4778,7 +4911,7 @@ async fn run_roon_loop(
     let state_path_clone = state_path_str.clone();
     let get_roon_state = move || RoonApi::load_roon_state(&state_path_clone);
 
-    // Start discovery (or, for tests, connect straight to a known Core)
+    // A configured address must never fall back to a different, discovered Core.
     let (mut handles, mut core_rx) = match connect {
         CoreConnect::Discovery => {
             let started = roon
@@ -4817,7 +4950,7 @@ async fn run_roon_loop(
     let restart_needed_for_events = restart_needed.clone();
     let knob_store_for_events = knob_store;
     let runtime_bridge_for_events = runtime_bridge;
-    // Never use production owner credentials with a test's direct connection.
+    // Owner-configured history uses a host subprocess and is discovery-host only.
     let mut history = match (&connect, runtime_bridge_for_events.as_deref()) {
         (CoreConnect::Discovery, Some(bridge)) => {
             history::Coordinator::from_owner(bridge.ingress.clone(), shutdown.clone())
@@ -4828,12 +4961,25 @@ async fn run_roon_loop(
     handles.spawn(async move {
         let mut active_queue: Option<ActiveQueueRead> = None;
         let mut supplemental_registration: Option<supplemental::Registration> = None;
+        #[cfg(feature = "standalone")]
+        let registration_retry = CancellationToken::new();
+        #[cfg(feature = "standalone")]
+        let retry_requested = registration_retry.cancelled();
+        #[cfg(not(feature = "standalone"))]
+        let retry_requested = std::future::pending::<()>();
+        tokio::pin!(retry_requested);
         loop {
             let queue_deadline = active_queue.as_ref().map(|active| active.request.deadline);
             // Use select! to allow cancellation and handle channel close
             // Issue #128: Without this, the loop would spin on channel close
             // causing high CPU and preventing graceful shutdown
             let event_result = tokio::select! {
+                _ = &mut retry_requested => {
+                    // Reopen only this extension connection through the existing
+                    // supervisor, not the whole LAN engine or any paired session.
+                    restart_needed_for_events.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
                 _ = shutdown_for_events.cancelled() => {
                     tracing::info!("Roon event handler shutdown requested");
                     break;
@@ -4894,6 +5040,17 @@ async fn run_roon_loop(
             };
 
             match event {
+                #[cfg(feature = "standalone")]
+                CoreEvent::Discovered(core, _) => {
+                    let mut state = state_for_events.write().await;
+                    if !state.connected {
+                        state.awaiting_registration = Some(PendingRegistration {
+                            server: core.display_name,
+                            retry: registration_retry.clone(),
+                        });
+                        state.handshake.notify_waiters();
+                    }
+                }
                 CoreEvent::Registered(mut core, token) => {
                     supplemental_registration = runtime_bridge_for_events.as_ref().and_then(|bridge| {
                         bridge.supplemental.registered(&shutdown_for_events, &token)
@@ -4942,6 +5099,11 @@ async fn run_roon_loop(
                     {
                         let mut s = state_for_events.write().await;
                         s.connected = true;
+                        #[cfg(feature = "standalone")]
+                        {
+                            s.awaiting_registration = None;
+                            s.handshake.notify_waiters();
+                        }
                         s.core_name = Some(core_name.clone());
                         s.core_version = Some(core_version.clone());
                         s.transport = transport;
@@ -5051,11 +5213,32 @@ async fn run_roon_loop(
                         }
                     }
                     Parsed::Zones(zones) => {
+                        // Only get_zones returns Success. Never retire missing rooms
+                        // from a partial Changed notification or another provider.
+                        #[cfg(feature = "standalone")]
+                        let snapshot;
                         // Roon sends full zone facts here. In the reliable composition they are
                         // the one projection source; legacy partial BusEvents are deliberately
                         // suppressed so the aggregator cannot merge two independent lanes.
                         let complete_zones = {
                             let mut s = state_for_events.write().await;
+                            #[cfg(feature = "standalone")]
+                            {
+                                snapshot = if raw_msg["name"] == "Success" {
+                                    s.zone_snapshot.take().map(|reply| {
+                                        // The full snapshot replaces the map under this same lock.
+                                        for zone in &zones {
+                                            s.zones.remove(&zone.zone_id);
+                                        }
+                                        let removed = s.zones.drain()
+                                            .map(|(id, _)| PrefixedZoneId::roon(id))
+                                            .collect::<Vec<_>>();
+                                        (reply, removed)
+                                    })
+                                } else {
+                                    None
+                                };
+                            }
                             let mut complete_zones = Vec::new();
                             for zone in zones {
                             tracing::debug!(
@@ -5165,10 +5348,23 @@ async fn run_roon_loop(
                             complete_zones
                         };
                         if let Some(bridge) = runtime_bridge_for_events.as_ref() {
+                            #[cfg(feature = "standalone")]
+                            let mut result = Ok(());
                             for zone in complete_zones {
                                 if let Err(error) = bridge.publish_zone(zone).await {
                                     tracing::warn!(%error, "Roon zone callback could not enter reliable projection");
+                                    #[cfg(feature = "standalone")]
+                                    { result = Err(error); }
                                 }
+                            }
+                            #[cfg(feature = "standalone")]
+                            if let Some((reply, removed)) = snapshot {
+                                for id in removed {
+                                    if let Err(error) = bridge.publish_removed(id).await {
+                                        result = Err(error);
+                                    }
+                                }
+                                let _ = reply.send(result);
                             }
                         }
                     }
@@ -5700,6 +5896,7 @@ mod tests {
             is_previous_allowed: true,
             is_pause_allowed: false,
             is_play_allowed: true,
+            is_seek_allowed: false,
             now_playing: None,
             outputs: vec![Output {
                 output_id: output_id.to_string(),
@@ -5772,6 +5969,7 @@ mod tests {
             is_previous_allowed: true,
             is_pause_allowed: false,
             is_play_allowed: true,
+            is_seek_allowed: false,
             now_playing: None,
             outputs: vec![Output {
                 output_id: "output-no-vol".to_string(),

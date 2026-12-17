@@ -4,7 +4,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-const MAX_QUEUE: usize = 1000;
 const MAX_SELECTION: usize = 100;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,10 +59,6 @@ fn target(s: &Session, id: &str) -> Result<(u64, usize)> {
         "queue belongs to a different zone"
     );
     let count = usize::try_from(q.field("Count").as_u64().context("queue length unknown")?)?;
-    ensure!(
-        count <= MAX_QUEUE,
-        "native queue exceeds {MAX_QUEUE} items including history"
-    );
     Ok((oid, count))
 }
 
@@ -91,6 +86,11 @@ fn position(z: &Object, q: &Object, rows: &[Item]) -> Result<Option<usize>> {
 }
 
 impl Snapshot {
+    #[cfg(feature = "standalone")]
+    fn past(&self) -> impl Iterator<Item = &Item> {
+        self.rows[..self.current.unwrap_or(0)].iter().rev()
+    }
+
     fn check(&self, s: &Session, id: &str) -> Result<()> {
         let (oid, count) = target(s, id)?;
         ensure!(
@@ -179,20 +179,36 @@ impl Snapshot {
     }
 }
 
+/// Whole TransportItem pushes omit zero-valued integers. A loaded item with
+/// tracks and a declared long ID is distinct from a stub or a schema change.
+pub(super) fn item_id(g: &Graph, item: &Object) -> Result<u64> {
+    match item.fields.get("TransportItemId") {
+        Some(id) => id.as_u64().context("invalid TransportItemId"),
+        None if !item.field("Tracks").is_null()
+            && g.types.get(&item.type_id).is_some_and(|schema| {
+                schema.members.iter().any(|(name, codec)| {
+                    *codec == 1 && name.rsplit("::").next() == Some("TransportItemId")
+                })
+            }) =>
+        {
+            Ok(0)
+        }
+        None => bail!("missing TransportItemId"),
+    }
+}
+
 async fn snapshot(s: &mut Session, id: &str) -> Result<Snapshot> {
     let (queue, _) = target(s, id)?;
     let values = s.list_call(queue, Method::QueueItems, Vec::new()).await?;
-    ensure!(values.len() <= MAX_QUEUE, "unbounded queue reply");
+    // Allocate from the decoded list, bounded by the frame and graph budgets,
+    // never from the advertised Count (which includes the entire history).
     let mut rows = Vec::with_capacity(values.len());
     let mut ids = HashSet::with_capacity(values.len());
     for value in values {
         let oid = reference(&value)?;
         s.loaded(oid).await?;
         let o = object(&s.graph, oid, "TransportItem")?;
-        let item_id = o
-            .field("TransportItemId")
-            .as_u64()
-            .context("missing TransportItemId")?;
+        let item_id = item_id(&s.graph, o)?;
         ensure!(ids.insert(item_id), "ambiguous queue item id");
         rows.push(Item { oid, id: item_id });
     }
@@ -207,6 +223,34 @@ async fn snapshot(s: &mut Session, id: &str) -> Result<Snapshot> {
         current,
         rows,
     })
+}
+
+#[cfg(feature = "standalone")]
+pub(super) async fn past(s: &mut Session, id: &str) -> Result<Value> {
+    let state = snapshot(s, id).await?;
+    let mut rows = Vec::new();
+    // As for a normal queue read, referenced metadata can trail GetItems.
+    // Give those pushes one shared wait; an unavailable row isn't a reason
+    // to discard its neighbours or wait another timeout for each one.
+    let mut waited = false;
+    for item in state.past() {
+        let project = |g: &Graph| {
+            let item = object(g, item.oid, "TransportItem").ok()?;
+            status::past_item(g, &item.fields).ok()
+        };
+        if let Some(row) = project(&s.graph) {
+            rows.push(row);
+        } else if !waited {
+            waited = true;
+            match s.wait_for(3000, project).await {
+                Ok(row) => rows.push(row),
+                Err(error) if s.broken => return Err(error),
+                Err(_) => continue,
+            }
+        }
+    }
+    state.check(s, id)?;
+    Ok(Value::Array(rows))
 }
 
 pub(super) async fn read(s: &mut Session, id: &str, offset: u32, limit: u32) -> Result<Value> {
@@ -339,8 +383,7 @@ pub(super) async fn edit(
     }
 }
 
-/// Read placement when the queue can be read safely. Never ask for an
-/// unbounded queue just to confirm a play, or infer placement from Count.
+/// A queue with no current item cannot establish a placement baseline.
 pub(super) async fn mark(s: &mut Session, id: &str) -> Result<Option<Snapshot>> {
     let z = zone(s, id)?;
     let Some(oid) = z.reference("Queue") else {
@@ -351,11 +394,7 @@ pub(super) async fn mark(s: &mut Session, id: &str) -> Result<Option<Snapshot>> 
         q.reference("Zone") == Some(z.oid),
         "queue belongs to a different zone"
     );
-    if !q
-        .field("Count")
-        .as_u64()
-        .is_some_and(|n| n > 0 && n < MAX_QUEUE as u64)
-    {
+    if q.field("Count").as_u64().is_none_or(|n| n == 0) {
         return Ok(None);
     }
     let state = snapshot(s, id).await?;
@@ -409,6 +448,18 @@ mod tests {
             current: Some(1),
             rows: ids.iter().map(|&id| Item { oid: id + 200, id }).collect(),
         }
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn past_queue_excludes_current_and_future_and_requires_a_known_position() {
+        let mut q = state(&[2, 3, 4, 5]);
+        q.current = Some(2);
+        assert_eq!(q.past().map(|item| item.id).collect::<Vec<_>>(), [3, 2]);
+        q.current = Some(0);
+        assert!(q.past().next().is_none());
+        q.current = None;
+        assert!(q.past().next().is_none());
     }
 
     #[test]

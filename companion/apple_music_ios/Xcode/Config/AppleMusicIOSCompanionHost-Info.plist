@@ -6,14 +6,18 @@
 	<string>$(PRODUCT_DISPLAY_NAME)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Record a music request only when you tap the microphone.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Transcribe your request on this device so you can review it before sending.</string>
 	<key>NSAppleMusicUsageDescription</key>
-	<string>UHC uses Apple Music to control the session you choose on this iPhone.</string>
+	<string>Search Apple Music, play your selections and add songs to your queue on this iPhone.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_uhc._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>UHC uses your local network to find your paired UHC server.</string>
+	<string>Find and control your music players, amplifiers and optional UHC bridge on this network.</string>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

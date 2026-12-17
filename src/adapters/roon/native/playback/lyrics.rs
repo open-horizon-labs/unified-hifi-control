@@ -380,6 +380,34 @@ mod tests {
     }
 
     #[test]
+    fn sparse_first_queue_item_preserves_zero_identity_without_guessing_a_missing_schema() {
+        let (mut g, _) = playback();
+        g.objects
+            .get_mut(&21)
+            .unwrap()
+            .fields
+            .remove("TransportItemId");
+        assert!(status::queue_row(&g, 21).is_err());
+        g.types.insert(
+            1,
+            TypeDef {
+                name: "TransportItem".into(),
+                members: vec![(
+                    "long Sooloos.Broker.Api.TransportItem::TransportItemId".into(),
+                    1,
+                )],
+            },
+        );
+        assert_eq!(status::queue_row(&g, 21).unwrap()["queue_item_id"], 0);
+        g.objects
+            .get_mut(&21)
+            .unwrap()
+            .fields
+            .insert("TransportItemId".into(), json!(-1));
+        assert!(status::queue_row(&g, 21).is_err());
+    }
+
+    #[test]
     fn only_explicit_read_projection_adds_lyrics_for_the_current_movement() {
         let (g, z) = playback();
         let expected = target(&g, &z).unwrap();

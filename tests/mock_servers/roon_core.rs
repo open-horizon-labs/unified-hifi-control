@@ -712,6 +712,7 @@ struct CoreState {
     reject_next_pop_levels: bool,
     /// Applied before every response.
     delay: Duration,
+    registration_gate: Option<Arc<tokio::sync::Notify>>,
     /// Per-item_key delay override, so a test can force responses to arrive out
     /// of order and prove correlation is by request, not by arrival.
     key_delays: HashMap<String, Duration>,
@@ -784,6 +785,7 @@ impl FakeRoonCore {
             reject_identity_once: None,
             reject_next_pop_levels: false,
             delay: Duration::ZERO,
+            registration_gate: None,
             key_delays: HashMap::new(),
             level_delays: HashMap::new(),
             zones: vec![default_zone("zone_fake_1", "Fake Living Room")],
@@ -1001,6 +1003,14 @@ impl FakeRoonCore {
             .map(|child| arena_insert(&mut state.arena.nodes, child))
             .collect();
         state.arena.nodes[parent].children = indices;
+    }
+
+    /// Hold registration until the test simulates Enable in Roon. The connection
+    /// continues receiving keepalives, just as it would while waiting for the user.
+    pub async fn hold_registration(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.state.write().await.registration_gate = Some(gate.clone());
+        gate
     }
 
     pub async fn set_zones(&self, zones: Vec<Value>) {
@@ -1510,6 +1520,10 @@ async fn handle_request(
             respond(&core, &writer, "COMPLETE", "Success", req_id, Some(&body)).await;
         }
         RequestKind::RegistryRegister => {
+            let gate = core.write().await.registration_gate.take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             // FROM FORK: lib.rs:479 requires the message name "Registered" and a
             // string `token`. A real Core returns more; the fork reads nothing
             // else, so nothing else is invented here.
@@ -1548,6 +1562,10 @@ async fn handle_request(
                 Some(&body),
             )
             .await;
+        }
+        RequestKind::GetZones => {
+            let body = json!({ "zones": core.read().await.zones.clone() });
+            respond(&core, &writer, "COMPLETE", "Success", req_id, Some(&body)).await;
         }
         RequestKind::SubscribeZones => {
             let body = json!({ "zones": core.read().await.zones.clone() });
@@ -1638,6 +1656,7 @@ enum RequestKind {
     RegistryRegister,
     SubscribeQueue,
     UnsubscribeQueue,
+    GetZones,
     SubscribeZones,
     UnsubscribeZones,
     TransferZone,
@@ -1657,6 +1676,7 @@ impl RequestKind {
             "com.roonlabs.registry:1/register" => Self::RegistryRegister,
             "com.roonlabs.transport:2/subscribe_queue" => Self::SubscribeQueue,
             "com.roonlabs.transport:2/unsubscribe_queue" => Self::UnsubscribeQueue,
+            "com.roonlabs.transport:2/get_zones" => Self::GetZones,
             "com.roonlabs.transport:2/subscribe_zones" => Self::SubscribeZones,
             "com.roonlabs.transport:2/unsubscribe_zones" => Self::UnsubscribeZones,
             // FROM FORK: transport.rs:324, from_zone_or_output_id then to_zone_or_output_id.

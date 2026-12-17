@@ -58,6 +58,11 @@ pub enum Action {
         offset: u32,
         limit: u32,
     },
+    /// Private read for the embedded DJ. Not exposed by music actions.
+    #[cfg(feature = "standalone")]
+    PastQueue {
+        zone_id: String,
+    },
     EditQueue {
         zone_id: String,
         guard: QueueGuard,
@@ -94,6 +99,10 @@ pub enum Command {
 
 impl Action {
     pub(super) fn is_write(&self) -> bool {
+        #[cfg(feature = "standalone")]
+        if matches!(self, Self::PastQueue { .. }) {
+            return false;
+        }
         !matches!(
             self,
             Self::Zones
@@ -129,6 +138,8 @@ impl Action {
                 offset,
                 limit,
             } => queue::read(s, zone_id, *offset, *limit).await,
+            #[cfg(feature = "standalone")]
+            Self::PastQueue { zone_id } => queue::past(s, zone_id).await,
             Self::EditQueue {
                 zone_id,
                 guard,

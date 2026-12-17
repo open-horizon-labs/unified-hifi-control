@@ -1,4 +1,109 @@
 import XCTest
+#if targetEnvironment(simulator)
+import Network
+import UIKit
+
+/// Loopback only. Hold the first registration open like a Roon Server waiting
+/// for Enable, then approve the new connection when the user requests it again.
+private nonisolated final class ApprovalServer: @unchecked Sendable {
+    let listener: NWListener
+    private let queue = DispatchQueue(label: "test.approval")
+    private var registrations = 0
+    private var pauseUpdate: (subscription: String, body: String)?
+
+    private let cover: Data?
+    private let pause: XCTestExpectation?
+
+    init(cover: Data? = nil, pause: XCTestExpectation? = nil) throws {
+        self.cover = cover
+        self.pause = pause
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = true
+        params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+        listener = try NWListener(using: params)
+    }
+
+    func start(ready: XCTestExpectation) {
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            connection.start(queue: queue)
+            receive(connection)
+        }
+        listener.start(queue: queue)
+    }
+
+    // The listener and all connections deliver callbacks on the same serial queue.
+    private func receive(_ connection: NWConnection) {
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self, error == nil, let data, !data.isEmpty else { connection.cancel(); return }
+            let header = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+            guard let id = header.first(where: { $0.hasPrefix("Request-Id:") }) else { connection.cancel(); return }
+            let response: (String, String)?
+            switch header[0] {
+            case "MOO/1 REQUEST com.roonlabs.registry:1/info":
+                response = ("COMPLETE Success", #"{"core_id":"studio","display_name":"Studio Server","display_version":"2.0"}"#)
+            case "MOO/1 REQUEST com.roonlabs.registry:1/register":
+                registrations += 1
+                response = cover != nil || registrations > 1 ? ("COMPLETE Registered", #"{"token":"test-approval"}"#) : nil
+            case "MOO/1 REQUEST com.roonlabs.transport:2/subscribe_zones":
+                let snapshot = #"""
+                {"zones":[{"zone_id":"studio-1","display_name":"Study","state":"playing",
+                 "is_next_allowed":true,"is_previous_allowed":true,"is_pause_allowed":true,
+                 "is_play_allowed":false,"is_seek_allowed":true,"queue_items_remaining":2,"queue_time_remaining":250,
+                 "now_playing":{"image_key":"seasons","length":231,"seek_position":71,
+                   "one_line":{"line1":"Spring"},"two_line":{"line1":"Spring","line2":"The Studio Trio"},
+                   "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
+                 "settings":{"loop":"disabled","shuffle":false,"auto_radio":false},
+                 "outputs":[{"output_id":"a","zone_id":"studio-1","can_group_with_output_ids":[],
+                  "display_name":"Study","source_controls":null,
+                  "volume":{"type":"number","min":0.0,"max":100.0,"value":32.0,"step":1.0,"is_muted":false}}]}]}
+                """#
+                if cover != nil {
+                    pauseUpdate = (id, snapshot
+                        .replacingOccurrences(of: "\"zones\":", with: "\"zones_changed\":")
+                        .replacingOccurrences(of: "\"playing\"", with: "\"paused\"")
+                        .replacingOccurrences(of: "\"is_pause_allowed\":true", with: "\"is_pause_allowed\":false")
+                        .replacingOccurrences(of: "\"is_play_allowed\":false", with: "\"is_play_allowed\":true"))
+                }
+                response = ("CONTINUE Subscribed", cover == nil ? #"{"zones":[]}"# : snapshot)
+            case "MOO/1 REQUEST com.roonlabs.transport:2/control":
+                if let body = header.last?.data(using: .utf8),
+                   let command = try? JSONDecoder().decode([String: String].self, from: body),
+                   command["control"] == "pause", command["zone_or_output_id"] == "studio-1" {
+                    pause?.fulfill()
+                    if let (subscription, update) = pauseUpdate {
+                        let frame = "MOO/1 CONTINUE Changed\n\(subscription)\nContent-Length: \(update.utf8.count)\nContent-Type: application/json\n\n\(update)"
+                        let context = NWConnection.ContentContext(identifier: "pause", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+                        connection.send(content: Data(frame.utf8), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+                    }
+                }
+                response = ("COMPLETE Success", "{}")
+            case "MOO/1 REQUEST com.roonlabs.transport:2/change_volume":
+                response = ("COMPLETE Success", "{}")
+            case "MOO/1 REQUEST com.roonlabs.image:1/get_image":
+                if let cover {
+                    var frame = Data("MOO/1 COMPLETE Success\n\(id)\nContent-Length: \(cover.count)\nContent-Type: image/png\n\n".utf8)
+                    frame.append(cover)
+                    let context = NWConnection.ContentContext(identifier: "art", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+                    connection.send(content: frame, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+                }
+                response = nil
+            default:
+                response = nil
+            }
+            if let (status, body) = response {
+                let frame = "MOO/1 \(status)\n\(id)\nContent-Length: \(body.utf8.count)\nContent-Type: application/json\n\n\(body)"
+                let context = NWConnection.ContentContext(identifier: "moo", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+                connection.send(content: Data(frame.utf8), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+            }
+            receive(connection)
+        }
+    }
+}
+#endif
 
 final class AppleMusicIOSCompanionHostUITests: XCTestCase {
     override func setUpWithError() throws {
@@ -15,10 +120,234 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
     }
 
     @MainActor
+    func testDirectConnectionDoesNotRequirePairingOrMusicAuthorization() {
+        let app = XCUIApplication()
+        app.launch()
+        let connect = app.buttons["Connect local players"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 10))
+        connect.tap()
+        let roon = app.switches["Roon"].firstMatch
+        XCTAssertTrue(roon.waitForExistence(timeout: 5))
+        roon.switches.firstMatch.tap()
+        XCTAssertTrue(app.buttons["Connect"].isEnabled)
+        XCTAssertFalse(app.textFields["Server"].exists)
+        let automatic = XCTAttachment(screenshot: app.screenshot())
+        automatic.name = "Automatic Roon discovery"
+        automatic.lifetime = .keepAlways
+        add(automatic)
+
+        let manual = app.switches["Enter address manually"].firstMatch.switches.firstMatch
+        manual.tap()
+        XCTAssertFalse(app.buttons["Connect"].isEnabled)
+        let server = app.textFields["Server"]
+        server.tap()
+        server.typeText("192.168.1.42")
+        XCTAssertTrue(app.buttons["Connect"].isEnabled)
+        manual.tap()
+        XCTAssertFalse(server.exists)
+        XCTAssertTrue(app.buttons["Connect"].isEnabled)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Connect Apple Music"].exists)
+        XCTAssertFalse(app.buttons["Apple Music"].exists)
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor
+    private func connectToLoopback(_ app: XCUIApplication, port: UInt16) {
+        app.buttons["Connect local players"].tap()
+        app.switches["Roon"].firstMatch.switches.firstMatch.tap()
+        app.switches["Enter address manually"].firstMatch.switches.firstMatch.tap()
+        let server = app.textFields["Server"]
+        server.tap()
+        server.typeText("127.0.0.1")
+        let field = app.textFields["Port"]
+        // A plain tap can put the insertion point before the current port.
+        field.doubleTap()
+        field.typeText(String(port))
+        XCTAssertEqual(field.value as? String, String(port))
+        app.buttons["Connect"].tap()
+    }
+
+    @MainActor
+    func testDJListeningControlsAndDetails() throws {
+        let art = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 180)).pngData { canvas in
+            UIColor(red: 0.06, green: 0.23, blue: 0.27, alpha: 1).setFill()
+            canvas.fill(CGRect(x: 0, y: 0, width: 180, height: 180))
+            UIColor.systemOrange.setFill()
+            canvas.cgContext.fillEllipse(in: CGRect(x: 40, y: 35, width: 118, height: 118))
+            UIColor.systemIndigo.setFill()
+            canvas.fill(CGRect(x: 0, y: 118, width: 180, height: 62))
+            ("SEASONS" as NSString).draw(at: CGPoint(x: 12, y: 12), withAttributes: [.foregroundColor: UIColor.white, .font: UIFont.boldSystemFont(ofSize: 16)])
+        }
+        let pause = expectation(description: "Embedded Controls pauses the pinned Roon room")
+        let core = try ApprovalServer(cover: art, pause: pause)
+        defer { core.listener.cancel() }
+        let ready = expectation(description: "Studio is playing")
+        core.start(ready: ready)
+        wait(for: [ready], timeout: 5)
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["Connect local players"].waitForExistence(timeout: 10))
+        connectToLoopback(app, port: try XCTUnwrap(core.listener.port).rawValue)
+        let study = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Study'")).firstMatch
+        XCTAssertTrue(study.waitForExistence(timeout: 12))
+        study.tap()
+        let detail = app.buttons["Track details"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 6))
+        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == 'Album artwork'"), object: detail)
+        wait(for: [loaded], timeout: 8)
+        func capture(_ name: String) {
+            let snap = XCTAttachment(screenshot: app.screenshot())
+            snap.name = name
+            snap.lifetime = .keepAlways
+            add(snap)
+        }
+        XCTAssertFalse(app.segmentedControls.buttons["Mix"].exists)
+        let field = app.descendants(matching: .any).matching(identifier: "Music request").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        if app.buttons["More like this"].exists {
+            XCTAssertTrue(app.buttons["Surprise me"].isEnabled)
+            XCTAssertTrue(app.buttons["Not this"].isEnabled)
+        }
+        capture("DJ now playing")
+        XCTAssertTrue(app.buttons["Queue"].exists)
+        app.buttons["Volume up"].tap()
+        XCTAssertTrue(app.buttons["Volume up"].isEnabled)
+        XCTAssertTrue(app.buttons["Volume down"].isEnabled)
+        detail.tap()
+        XCTAssertTrue(app.navigationBars["Track details"].waitForExistence(timeout: 5))
+        capture("DJ recording details")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Duration'")).firstMatch.exists)
+        app.buttons["Done"].firstMatch.tap()
+        app.buttons["Lyrics"].tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Turn on Roon library'")).firstMatch.waitForExistence(timeout: 6))
+        app.buttons["Done"].firstMatch.tap()
+        app.buttons["Library"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Listen Later'")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Connect Apple Music"].exists)
+        XCTAssertFalse(app.buttons["Apple Music"].exists)
+        capture("Roon collections")
+        app.buttons["Controls"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["No UHC server yet"].exists)
+        XCTAssertFalse(app.webViews.firstMatch.exists)
+        XCTAssertTrue(app.buttons["Queue"].exists)
+        capture("Embedded controls")
+        app.buttons["Volume up"].tap()
+        XCTAssertTrue(app.buttons["Volume up"].isEnabled)
+        app.buttons["Pause"].tap()
+        wait(for: [pause], timeout: 6)
+        XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 8))
+        app.buttons["DJ"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Listen Later'")).firstMatch.waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["Track details"].waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("Something more lively than this EDM stuff. Rock maybe")
+        XCTAssertTrue(app.buttons["Send request"].isEnabled)
+        capture("DJ steering")
+        let play = app.buttons["Play"]
+        XCTAssertTrue(play.isEnabled && play.isHittable)
+        XCTAssertLessThan(play.frame.maxY, field.frame.minY)
+        app.buttons["Clear request"].tap()
+        XCTAssertTrue(app.buttons["Dictate request"].exists)
+        app.buttons["Search music"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["Search catalog"].waitForExistence(timeout: 4))
+        app.navigationBars.buttons.firstMatch.tap()
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["Server"].waitForExistence(timeout: 5))
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+    }
+
+    @MainActor
+    func testRoonApprovalDisappearsWhenAuthorizedWithoutRooms() throws {
+        let core = try ApprovalServer()
+        defer { core.listener.cancel() }
+        let ready = expectation(description: "Loopback Roon Server")
+        core.start(ready: ready)
+        wait(for: [ready], timeout: 5)
+        let port = try XCTUnwrap(core.listener.port)
+        let app = XCUIApplication()
+        app.launch()
+        let connect = app.buttons["Connect local players"]
+        try XCTSkipUnless(connect.waitForExistence(timeout: 6), "Requires an unconfigured simulator")
+        connectToLoopback(app, port: port.rawValue)
+        let retry = app.buttons["Request approval again"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@ AND label CONTAINS %@",
+            "Studio Server", "Settings → Extensions", "Hi-Fi Control DJ (iOS)")).firstMatch.exists)
+        let result = XCTAttachment(screenshot: app.screenshot())
+        result.name = "Authorize in Roon"
+        result.lifetime = .keepAlways
+        add(result)
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        retry.tap()
+        let approved = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Roon is authorized")).firstMatch
+        XCTAssertTrue(approved.waitForExistence(timeout: 12))
+        XCTAssertFalse(retry.exists)
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["Server"].waitForExistence(timeout: 4))
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+    }
+    #endif
+
+    @MainActor
+    func testRefreshAfterForceQuitWithUnavailableRoon() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launch()
+        let connect = app.buttons["Connect local players"]
+        try XCTSkipUnless(connect.waitForExistence(timeout: 6), "Requires an unconfigured simulator")
+        connectToLoopback(app, port: 1)
+        let refresh = app.buttons["Refresh rooms"]
+        XCTAssertTrue(refresh.waitForExistence(timeout: 8))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(refresh.waitForExistence(timeout: 8))
+        refresh.tap()
+        let offline = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Couldn’t reach Roon Server")).firstMatch
+        XCTAssertTrue(offline.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Request approval again"].exists)
+        XCTAssertTrue(refresh.isEnabled)
+        let result = XCTAttachment(screenshot: app.screenshot())
+        result.name = "Roon unavailable after relaunch"
+        result.lifetime = .keepAlways
+        add(result)
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["Server"].waitForExistence(timeout: 4))
+        XCTAssertEqual(app.textFields["Server"].value as? String, "127.0.0.1")
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        #else
+        throw XCTSkip("Does not modify settings on a physical device")
+        #endif
+    }
+
+    @MainActor
     func testAirPlayRoutePickerIsAvailable() throws {
         let app = XCUIApplication()
         app.launch()
 
-        XCTAssertTrue(app.descendants(matching: .any)["airPlayRoutePicker"].waitForExistence(timeout: 10))
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["airPlayRoutePicker"].waitForExistence(timeout: 5))
+        let snap = XCTAttachment(screenshot: app.screenshot())
+        snap.name = "Player settings"
+        snap.lifetime = .keepAlways
+        add(snap)
+        app.buttons["Music on this device"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Enable Apple Music"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Find UHC"].exists)
     }
 }

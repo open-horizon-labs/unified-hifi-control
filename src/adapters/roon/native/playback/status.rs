@@ -71,6 +71,33 @@ pub(super) fn current_length(g: &Graph, z: &Object) -> Result<f64> {
         .context("current track has no known duration")
 }
 
+fn title<'a>(g: &'a Graph, t: &'a Fields, work: bool) -> Result<&'a str> {
+    if work {
+        let perf = fields(g, field(t, "Performance"))?;
+        field(fields(g, field(perf, "Work"))?, "Title")
+    } else {
+        field(t, "Title")
+    }
+    .as_str()
+    .context("missing track or work title")
+}
+
+#[cfg(feature = "standalone")]
+pub(super) fn past_item(g: &Graph, item: &Fields) -> Result<Value> {
+    let tracks = items(g, field(item, "Tracks"), 23)?;
+    let t = track(g, tracks.first().context("item has no tracks")?)?;
+    let album = fields(g, field(t, "Album"))?;
+    let genre = items(g, field(album, "Genres"), 20)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(json!({
+        "title":title(g, t, tracks.len() > 1)?, "artist":artists(g, t, album)?,
+        "album":field(album, "Title").as_str(), "genre":(!genre.is_empty()).then_some(genre),
+    }))
+}
+
 fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
     let tracks = items(g, field(item, "Tracks"), 23)?;
     let first = tracks.first().context("item has no tracks")?;
@@ -83,14 +110,7 @@ fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
     let album_name = field(album, "Title")
         .as_str()
         .context("missing album title")?;
-    let title = if !now && tracks.len() > 1 {
-        let perf = fields(g, field(t, "Performance"))?;
-        field(fields(g, field(perf, "Work"))?, "Title")
-    } else {
-        field(t, "Title")
-    }
-    .as_str()
-    .context("missing track or work title")?;
+    let title = title(g, t, !now && tracks.len() > 1)?;
     let names = artists(g, t, album)?;
     let length = if now {
         field(t, "LengthSeconds").as_f64().unwrap_or_default()
@@ -150,10 +170,7 @@ fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
 pub(super) fn queue_row(g: &Graph, oid: u64) -> Result<Value> {
     let item = object(g, oid, "TransportItem")?;
     let mut out = row(g, &item.fields, false)?;
-    out["queue_item_id"] = json!(item
-        .field("TransportItemId")
-        .as_u64()
-        .context("item missing queue id")?);
+    out["queue_item_id"] = json!(queue::item_id(g, item)?);
     Ok(out)
 }
 
@@ -329,6 +346,12 @@ mod tests {
             json!({"line1":"Symphony","line2":"Conductor / Composer","line3":"Symphonies"})
         );
         assert_eq!(work["length"], 720);
+        #[cfg(feature = "standalone")]
+        assert_eq!(
+            past_item(&g, fields).unwrap(),
+            json!({"title":"Symphony","artist":"Conductor / Composer",
+                   "album":"Symphonies","genre":"Classical"})
+        );
         let now = row(&g, fields, true).unwrap();
         assert_eq!(now["three_line"]["line1"], "II");
         assert_eq!(now["length"], 420);

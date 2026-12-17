@@ -63,6 +63,7 @@ const MAX_CONCURRENT_QUEUE_MODE_READS: usize = 4;
 /// `hifi_queue` has no pagination parameters, so keep the adapter response
 /// bounded while still returning a useful window of the active MA queue.
 const QUEUE_READ_ITEM_LIMIT: usize = 100;
+const MAX_SEARCH_LIMIT: usize = 50;
 
 /// Configuration for a Music Assistant server.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,6 +272,16 @@ impl ReconfigurableMusicAssistant {
     /// the bearer token held in this configuration.
     pub async fn configuration(&self) -> Option<MusicAssistantConfig> {
         self.config.read().await.clone()
+    }
+
+    /// The embedded player needs the media type and recording metadata before
+    /// the public library projection reduces each result to a subtitle.
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn search_groups(&self, query: &str) -> Result<Value> {
+        self.adapter()
+            .await?
+            .search_groups(query, MAX_SEARCH_LIMIT)
+            .await
     }
 
     async fn adapter(&self) -> Result<Arc<MusicAssistantAdapter>> {
@@ -618,16 +629,19 @@ impl MusicAssistantAdapter {
         self.read_active_queue(target_zone_id).await
     }
 
+    async fn search_groups(&self, query: &str, limit: usize) -> Result<Value> {
+        self.command(
+            "music/search",
+            Some(json!({
+                "search_query": query,
+                "limit": limit.clamp(1, MAX_SEARCH_LIMIT),
+            })),
+        )
+        .await
+    }
+
     async fn search_catalog(&self, query: &str, limit: usize) -> Result<Vec<LibrarySearchResult>> {
-        let response: Value = self
-            .command(
-                "music/search",
-                Some(json!({
-                    "search_query": query,
-                    "limit": limit.clamp(1, 50),
-                })),
-            )
-            .await?;
+        let response = self.search_groups(query, limit).await?;
         Ok(parse_search_results(&response, limit))
     }
 
@@ -1085,7 +1099,18 @@ fn multiroom_status_from_players(players: &[PlayerSnapshot]) -> Value {
 /// library contract. Preserve MA's URI unchanged: it is the durable handle the
 /// documented `player_queues/play_media` command accepts.
 fn parse_search_results(value: &Value, limit: usize) -> Vec<LibrarySearchResult> {
-    const GROUPS: &[&str] = &[
+    search_items(value)
+        .take(limit)
+        .map(|(_, item, uri)| LibrarySearchResult {
+            title: value_string(item, &["name", "title"]).unwrap_or_else(|| uri.to_string()),
+            subtitle: search_subtitle(item),
+            uri: uri.to_string(),
+        })
+        .collect()
+}
+
+pub(crate) fn search_items(value: &Value) -> impl Iterator<Item = (&'static str, &Value, &str)> {
+    const GROUPS: [&str; 8] = [
         "tracks",
         "albums",
         "artists",
@@ -1095,32 +1120,16 @@ fn parse_search_results(value: &Value, limit: usize) -> Vec<LibrarySearchResult>
         "audiobooks",
         "sound_effects",
     ];
-    let mut results = Vec::new();
-    for group in GROUPS {
-        let Some(items) = value.get(*group).and_then(Value::as_array) else {
-            continue;
-        };
-        for item in items {
-            if results.len() >= limit {
-                return results;
-            }
-            let Some(uri) = item
-                .get("uri")
-                .and_then(Value::as_str)
-                .filter(|uri| !uri.is_empty())
-            else {
-                continue;
-            };
-            let title = value_string(item, &["name", "title"]).unwrap_or_else(|| uri.to_string());
-            let subtitle = search_subtitle(item);
-            results.push(LibrarySearchResult {
-                title,
-                subtitle,
-                uri: uri.to_string(),
-            });
-        }
-    }
-    results
+    GROUPS.into_iter().flat_map(move |group| {
+        value[group]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(move |item| {
+                let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
+                Some((group.strip_suffix('s').unwrap_or(group), item, uri))
+            })
+    })
 }
 
 fn search_subtitle(item: &Value) -> Option<String> {

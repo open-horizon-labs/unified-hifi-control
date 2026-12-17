@@ -1,0 +1,311 @@
+import Foundation
+import HiPhiDJ
+import PhoneBridge
+import Security
+
+struct RoonConnection: Decodable, Equatable {
+    enum State: String, Decodable { case connecting, authorizing, connected }
+    let state: State
+    let server: String?
+    let `extension`: String?
+}
+
+struct RoonServer: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let host: String
+    let port: UInt16
+}
+
+struct LANSettings: Codable, Equatable {
+    var roon = false, lms = false, musicAssistant = false, openhome = false, upnp = false
+    var hqplayer = false, devices = false, maTLS = true
+    // Absent on older installations, which retain their explicit address.
+    var roonServerID: String?
+    var roonCoreID = "", roonBrokerID = ""
+    var roonHost = "", roonPort = "9330", lmsHost = "", lmsPort = "9000", lmsUser = "", lmsPassword = ""
+    var maHost = "", maPort = "8095", maToken = "", hqpHost = "", hqpPort = "4321"
+
+    var hasOtherPlayers: Bool { lms || musicAssistant || openhome || upnp || hqplayer || devices }
+
+    func savedServer(in servers: [RoonServer]) throws -> RoonServer {
+        guard let id = roonServerID, let saved = servers.first(where: { $0.id == id }) else {
+            throw DJError("Couldn’t reach Roon Server. Check Wi-Fi and Local Network access, or choose a server in Local network settings.")
+        }
+        return saved
+    }
+
+    func configuration(server: RoonServer? = nil) throws -> [String: Any] {
+        guard var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] else {
+            throw DJError("Could not read player settings.")
+        }
+        for (key, enabled) in [("roonPort", roon && !roonHost.isEmpty), ("lmsPort", lms), ("maPort", musicAssistant), ("hqpPort", hqplayer)] {
+            guard enabled else { object.removeValue(forKey: key); continue }
+            guard let value = object[key] as? String, let port = UInt16(value), port > 0 else {
+                throw DJError("Enter a port between 1 and 65535 for each enabled player.")
+            }
+            object[key] = port
+        }
+        if let server, roon, roonHost.isEmpty, server.id == roonServerID {
+            object["roonHost"] = server.host
+            object["roonPort"] = Int(server.port)
+        }
+        return object
+    }
+
+    private static var key: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.openhorizon.uhc.dj",
+         kSecAttrAccount as String: "local-players"]
+    }
+
+    static func load() throws -> LANSettings? {
+        var query = key
+        query[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        if status == errSecInteractionNotAllowed { throw DJError("Unlock the device to load player settings.") }
+        guard status == errSecSuccess, let data = value as? Data else {
+            throw DJError("Could not read local player settings from Keychain (\(status)).")
+        }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+
+    static func save(_ settings: LANSettings?) throws {
+        var status: OSStatus
+        if let settings {
+            let attributes: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(settings),
+                                             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+            status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(key.merging(attributes) { _, value in value } as CFDictionary, nil)
+            }
+        } else {
+            status = SecItemDelete(key as CFDictionary)
+            if status == errSecItemNotFound { return }
+        }
+        guard status == errSecSuccess else { throw DJError("Could not update local player settings in Keychain.") }
+    }
+}
+
+struct Amplifiers: Decodable {
+    struct Device: Decodable, Identifiable {
+        let device_id: String
+        let name: String
+        let model: String
+        var id: String { device_id }
+    }
+    struct Link: Decodable { let zone_id: String; let device_id: String }
+    let devices: [Device]
+    let links: [Link]
+}
+
+@MainActor
+final class LANPlayer: DJSetPlayer {
+    private static let worker = DispatchQueue(label: "com.openhorizon.uhc.dj.engine", qos: .userInitiated)
+    private static let reads = DispatchQueue(label: "com.openhorizon.uhc.dj.read", qos: .userInitiated, attributes: .concurrent)
+    private struct Response<T: Decodable>: Decodable { let data: T?; let error: String? }
+    private struct Empty: Decodable { }
+    private struct StartStatus: Decodable { let roonIssue: String? }
+    var catalogListener = ""
+    private(set) var running = false
+    private(set) var roonIssue: String?
+
+    private func call<T: Decodable>(_ request: [String: Any], as: T.Type) async throws -> T? {
+        let input = try JSONSerialization.data(withJSONObject: request)
+        let queue: DispatchQueue
+        switch request["op"] as? String {
+        case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "rooms", "libraryStatus", "history":
+            queue = Self.reads
+        default: queue = Self.worker
+        }
+        let result: Data = await withCheckedContinuation { continuation in
+            queue.async {
+                String(decoding: input, as: UTF8.self).withCString { pointer in
+                    let output = uhc_phone_call(pointer)
+                    defer { uhc_phone_free(output) }
+                    continuation.resume(returning: Data(bytes: output, count: strlen(output)))
+                }
+            }
+        }
+        let response = try JSONDecoder().decode(Response<T>.self, from: result)
+        if let error = response.error { throw DJError(error) }
+        return response.data
+    }
+
+    func discoverRoon() async throws -> [RoonServer] {
+        try await call(["op": "discoverRoon"], as: [RoonServer].self) ?? []
+    }
+
+    func start(_ settings: LANSettings, server: RoonServer? = nil) async throws {
+        let config = try settings.configuration(server: server)
+        try await stop()
+        let status = try await call(["op": "start", "config": config], as: StartStatus.self)
+        roonIssue = status?.roonIssue
+        running = true
+    }
+
+    func stop() async throws {
+        if running {
+            _ = try await call(["op": "stop"], as: Empty.self)
+            running = false
+            roonIssue = nil
+        }
+    }
+
+    enum RoonRefresh: String, Decodable {
+        case updated, authorizing, offline
+    }
+
+    func roonConnection() async throws -> RoonConnection? {
+        guard running, roonIssue == nil else { return nil }
+        return try await call(["op": "roonConnection"], as: RoonConnection.self)
+    }
+
+    func retryRoonRegistration() async throws {
+        _ = try await call(["op": "retryRoonRegistration"], as: Empty.self)
+    }
+
+    func refreshRoon() async throws -> RoonRefresh {
+        guard running else { return .offline }
+        guard let status = try await call(["op": "refreshRoon"], as: RoonRefresh.self) else {
+            throw DJError("Roon didn’t return a refresh status.")
+        }
+        return status
+    }
+
+    func rooms() async throws -> [DJRoom] {
+        guard running else { return [] }
+        return try await call(["op": "rooms"], as: [DJRoom].self) ?? []
+    }
+
+    func history(in room: DJRoom) async throws -> [DJHistoryRow] {
+        try await call(["op": "history", "room": room.id], as: [DJHistoryRow].self) ?? []
+    }
+
+    func upcoming(in room: DJRoom) async throws -> [DJTrack]? {
+        guard room.canReadQueue else { return nil }
+        var result = [DJTrack]()
+        var offset = 0
+        while true {
+            try Task.checkCancellation()
+            let page = try await queue(in: room, offset: offset)
+            if page.partial { return nil }
+            result += page.items.map {
+                DJTrack(id: "", title: $0.title, artist: $0.artist ?? "", album: $0.album, duration: $0.duration)
+            }
+            guard let next = page.next else { break }
+            guard next > offset else { return nil }
+            offset = next
+        }
+        if result.isEmpty { return room.playing ? nil : [] }
+        guard let current = room.current,
+              let index = result.firstIndex(where: { DJLineup.matches($0, current) }) else { return nil }
+        // Roon starts at the current item. Some players include played rows too.
+        guard index == 0 || !room.id.hasPrefix("roon:") else { return nil }
+        return Array(result.dropFirst(index + 1))
+    }
+
+    func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] {
+        try Task.checkCancellation()
+        let listener = catalogListener
+        if room.id.hasPrefix("roon:"), !listener.isEmpty {
+            let page = try await catalog(in: room, profile: listener, query: query)
+            try Task.checkCancellation()
+            guard listener == catalogListener else { throw DJError("Choose music again for this listener.") }
+            if page.items.contains(where: { $0.kind == "track" }) {
+                return page.items.map {
+                    DJTrack(id: "catalog:" + $0.id, title: $0.title, artist: $0.artist, album: $0.album, kind: $0.kind)
+                }
+            }
+        }
+        return try await call(["op": "search", "room": room.id, "query": query], as: [DJTrack].self) ?? []
+    }
+
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws {
+        try Task.checkCancellation()
+        if track.id.hasPrefix("catalog:") {
+            return try await playCatalog(in: room, profile: catalogListener,
+                                         item: String(track.id.dropFirst("catalog:".count)), enqueue: enqueue)
+        }
+        _ = try await call(["op": "play", "room": room.id, "id": track.id, "enqueue": enqueue], as: Empty.self)
+    }
+
+    func control(_ action: DJAction, in room: DJRoom) async throws {
+        _ = try await call(["op": "control", "room": room.id, "action": action.rawValue], as: Empty.self)
+    }
+
+    func adjust(roomID: String, output: String?, steps: Int) async throws {
+        var request: [String: Any] = ["op": "volume", "room": roomID, "steps": steps]
+        request["outputID"] = output
+        _ = try await call(request, as: Empty.self)
+    }
+
+    func seek(_ seconds: Int, in room: DJRoom) async throws {
+        _ = try await call(["op": "control", "room": room.id, "action": ["seek": ["seconds": seconds]]], as: Empty.self)
+    }
+
+    func artwork(_ key: String, in room: DJRoom) async throws -> Data? {
+        let text = try await call(["op": "artwork", "room": room.id, "key": key], as: String.self)
+        return text.flatMap { Data(base64Encoded: $0) }
+    }
+
+    func details(in room: DJRoom) async throws -> PlayingDetails? {
+        try await call(["op": "details", "room": room.id], as: PlayingDetails.self)
+    }
+
+    func queue(in room: DJRoom, offset: Int) async throws -> QueuePage {
+        guard let page = try await call(["op": "queue", "room": room.id, "offset": offset], as: QueuePage.self)
+            else { throw DJError("The player didn’t return a queue.") }
+        return page
+    }
+
+    func libraryStatus() async throws -> LibraryStatus {
+        guard running else { return .disabled }
+        return try await call(["op": "libraryStatus"], as: LibraryStatus.self) ?? .unavailable
+    }
+
+    func listeners(in room: DJRoom) async throws -> [RoonListener] {
+        try await call(["op": "profiles", "room": room.id], as: [RoonListener].self) ?? []
+    }
+
+    func albums(in room: DJRoom, profile: String, shelf: RoonShelf, offset: Int) async throws -> RoonAlbums {
+        guard let page = try await call(["op": "albums", "room": room.id, "profile": profile,
+                                        "shelf": shelf.rawValue, "offset": offset], as: RoonAlbums.self) else {
+            throw DJError("Roon did not return the selected collection.")
+        }
+        return page
+    }
+
+    func catalog(in room: DJRoom, profile: String, query: String) async throws -> RoonAlbums {
+        guard let page = try await call(["op": "catalog", "room": room.id, "profile": profile,
+                                        "query": query], as: RoonAlbums.self)
+            else { throw DJError("Roon didn’t return a catalog.") }
+        return page
+    }
+
+    func playCatalog(in room: DJRoom, profile: String, item: String, enqueue: Bool) async throws {
+        _ = try await call(["op": "playCatalog", "room": room.id, "profile": profile,
+                            "id": item, "enqueue": enqueue], as: Empty.self)
+    }
+
+    func mark(in room: DJRoom, profile: String, item: String, shelf: RoonShelf, action: RoonMark) async throws -> RoonMarks {
+        guard let result = try await call(["op": "mark", "room": room.id, "profile": profile, "id": item,
+                                           "shelf": shelf.rawValue, "action": action.rawValue], as: RoonMarks.self)
+            else { throw DJError("Roon didn’t confirm the change.") }
+        return result
+    }
+
+    func inventory() async throws -> Amplifiers {
+        guard let devices = try await call(["op": "devices"], as: Amplifiers.self) else {
+            throw DJError("Could not read the amplifier list.")
+        }
+        return devices
+    }
+
+    func link(_ device: String?, in room: DJRoom) async throws {
+        var request = ["op": "link", "room": room.id]
+        request["device"] = device
+        _ = try await call(request, as: Empty.self)
+    }
+}

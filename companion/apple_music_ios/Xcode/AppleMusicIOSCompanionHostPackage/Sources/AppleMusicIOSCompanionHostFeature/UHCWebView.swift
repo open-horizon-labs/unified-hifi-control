@@ -1,11 +1,7 @@
 import SwiftUI
 import WebKit
 
-/// UHC's own web UI, embedded. The phone deliberately does not reimplement
-/// zone control natively: the web UI is already responsive, already the admin
-/// surface, and already the thing that gets fixed when a control bug is
-/// found. A second hand-written iOS surface would be a second place for those
-/// fixes to be forgotten.
+/// The remote server's own controls and administration, separate from local rooms.
 struct UHCWebView: UIViewRepresentable {
     let url: URL
     @Binding var reloadToken: Int

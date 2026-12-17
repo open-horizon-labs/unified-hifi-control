@@ -1174,10 +1174,12 @@ pub struct LmsAdapter {
 
 impl LmsAdapter {
     pub fn new(bus: SharedBus) -> Self {
-        Self::new_with_runtime(bus, None)
+        let adapter = Self::new_session(bus, None);
+        adapter.load_config_sync();
+        adapter
     }
 
-    fn new_with_runtime(bus: SharedBus, runtime_bridge: Option<Arc<LmsRuntimeBridge>>) -> Self {
+    fn new_session(bus: SharedBus, runtime_bridge: Option<Arc<LmsRuntimeBridge>>) -> Self {
         let state = Arc::new(RwLock::new(LmsState::default()));
         #[allow(clippy::expect_used)] // HTTP client creation only fails if TLS setup fails
         let client = Client::builder()
@@ -1185,17 +1187,14 @@ impl LmsAdapter {
             .build()
             .expect("Failed to create HTTP client");
         let rpc = LmsRpc::new(state.clone(), client);
-        let adapter = Self {
+        Self {
             state,
             rpc,
             bus,
             runtime_bridge,
             shutdown: Arc::new(RwLock::new(CancellationToken::new())),
             task: Arc::new(Mutex::new(None)),
-        };
-        // Load saved config synchronously at startup
-        adapter.load_config_sync();
-        adapter
+        }
     }
 
     /// Load config from disk (sync, for startup)
@@ -1312,16 +1311,24 @@ impl LmsAdapter {
         username: Option<String>,
         password: Option<String>,
     ) {
-        {
-            let mut state = self.state.write().await;
-            state.host = Some(host);
-            state.port = port.unwrap_or(DEFAULT_PORT);
-            state.username = username;
-            state.password = password;
-            state.connected = false;
-        }
-        // Persist to disk
+        self.configure_session(host, port, username, password).await;
         self.save_config().await;
+    }
+
+    /// Set the shared polling and CLI endpoint without copying Keychain credentials to disk.
+    pub(crate) async fn configure_session(
+        &self,
+        host: String,
+        port: Option<u16>,
+        username: Option<String>,
+        password: Option<String>,
+    ) {
+        let mut state = self.state.write().await;
+        state.host = Some(host);
+        state.port = port.unwrap_or(DEFAULT_PORT);
+        state.username = username;
+        state.password = password;
+        state.connected = false;
     }
 
     /// Check if configured
@@ -4221,10 +4228,17 @@ pub fn create_lms_adapters_with_runtime(
     bus: SharedBus,
     runtime_bridge: Option<Arc<LmsRuntimeBridge>>,
 ) -> (Arc<LmsAdapter>, Arc<LmsCliAdapter>) {
-    let lms = Arc::new(LmsAdapter::new_with_runtime(
-        bus.clone(),
-        runtime_bridge.clone(),
-    ));
+    let (lms, cli) = create_lms_session(bus, runtime_bridge);
+    lms.load_config_sync();
+    (lms, cli)
+}
+
+/// Construct both observers without importing a server's saved endpoint or credentials.
+pub(crate) fn create_lms_session(
+    bus: SharedBus,
+    runtime_bridge: Option<Arc<LmsRuntimeBridge>>,
+) -> (Arc<LmsAdapter>, Arc<LmsCliAdapter>) {
+    let lms = Arc::new(LmsAdapter::new_session(bus.clone(), runtime_bridge.clone()));
 
     // Create CLI adapter with shared state and the same publication source.
     let cli = Arc::new(LmsCliAdapter::new(

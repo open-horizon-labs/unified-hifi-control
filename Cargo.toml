@@ -7,9 +7,16 @@ description = "Source-agnostic hi-fi control bridge for hardware surfaces and Ho
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/open-horizon-labs/unified-hifi-control"
 
+[workspace]
+members = ["crates/phone"]
+default-members = ["."]
+resolver = "2"
+
 [features]
 # Default to a complete server for standalone cargo build/test (dx build uses explicit features)
 default = ["server", "naa-proxy"]
+# In-process adapters and tools, without starting the HTTP/MCP listener or NAA relay.
+standalone = ["server"]
 server = [
     "dioxus/fullstack",
     "dioxus/server",

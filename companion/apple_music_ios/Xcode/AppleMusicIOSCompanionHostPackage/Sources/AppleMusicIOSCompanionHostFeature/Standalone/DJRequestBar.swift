@@ -1,0 +1,137 @@
+import HiPhiDJ
+import SwiftUI
+
+@MainActor
+struct DJDirection: View {
+    @ObservedObject var session: DJSession
+    private var set: DJPerformance { session.performance }
+
+    var body: some View {
+        if set.direction != nil || set.activity != nil || set.notice != nil || set.confirmation != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                Divider()
+                if let direction = set.direction {
+                    HStack {
+                        Text(direction).font(.headline).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button(set.active ? "End set" : "Reset") { session.endSet() }
+                            .accessibilityHint("Stops new selections. Leaves the player’s queue alone.")
+                            .frame(minHeight: 44)
+                    }
+                }
+                if let next = set.next {
+                    Text("Next · \(next.title) — \(next.artist)").foregroundStyle(.secondary)
+                }
+                if let activity = set.activity {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(activity).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel") { set.interrupt() }.frame(minHeight: 44)
+                    }
+                }
+                if let confirmation = set.confirmation {
+                    Text(confirmation)
+                    HStack {
+                        Button("Continue") { set.accept() }.buttonStyle(.borderedProminent)
+                        Button("Cancel", role: .cancel) { session.endSet() }.buttonStyle(.bordered)
+                    }
+                }
+                if let notice = set.notice {
+                    HStack(alignment: .top) {
+                        Text(notice).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Dismiss", systemImage: "xmark.circle.fill") { set.dismissNotice() }
+                            .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+            }
+            .font(.subheadline).buttonStyle(.borderless)
+        }
+    }
+}
+
+@MainActor
+struct DJRequestBar: View {
+    @ObservedObject var session: DJSession
+    let discover: (String, SelectionMode) -> Void
+    @State private var speech = DJDictation()
+    @State private var text = ""
+    @FocusState.Binding var focused: Bool
+    @Environment(\.scenePhase) private var phase
+    private var term: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !focused && !speech.recording && term.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { cues }.fixedSize(horizontal: true, vertical: false)
+                    ScrollView(.horizontal) { HStack(spacing: 8) { cues } }.scrollIndicators(.hidden)
+                }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).font(.subheadline.weight(.medium))
+                .disabled(session.busy).frame(maxWidth: .infinity)
+            }
+            if let issue = speech.issue, term.isEmpty { Text(issue).font(.footnote).foregroundStyle(.secondary) }
+            HStack(spacing: 0) {
+                TextField(speech.recording ? "Listening…" : session.modelAvailable ? "What should I play?" : "Search songs, artists or albums",
+                          text: $text, axis: .vertical)
+                    .accessibilityLabel("Music request").accessibilityIdentifier("Music request")
+                    .textFieldStyle(.plain).focused($focused).lineLimit(1...4)
+                    .disabled(speech.recording).submitLabel(.send).onSubmit { send() }
+                    .padding(.leading, 16).padding(.vertical, 10)
+                if speech.recording || speech.preparing {
+                    Button("Stop dictation", systemImage: "stop.circle.fill") { speech.stop() }
+                        .foregroundStyle(.red).font(.title2).frame(width: 44, height: 44)
+                } else if term.isEmpty {
+                    Button("Dictate request", systemImage: "mic.fill") {
+                        focused = false
+                        Task { await speech.start() }
+                    }.frame(width: 44, height: 44)
+                } else {
+                    Button("Clear request", systemImage: "xmark.circle.fill") { text = ""; focused = false }
+                        .foregroundStyle(.secondary).frame(width: 44, height: 44)
+                    Button("Send request", systemImage: "arrow.up.circle.fill") { send() }
+                        .font(.title).frame(width: 44, height: 44).disabled(session.busy)
+                        .accessibilityHint(session.modelAvailable ? "Music requests play immediately. Ask for a preview to review first." : "Search the player’s catalog.")
+                        .contextMenu {
+                            if session.modelAvailable {
+                                Button("Preview without playing", systemImage: "music.note.list") { send(preview: true) }
+                            }
+                        }
+                }
+            }
+            .padding(.trailing, 3).frame(minHeight: 50)
+            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 24))
+            .buttonStyle(.borderless).labelStyle(.iconOnly)
+        }
+        .frame(maxWidth: 560).padding(.horizontal, 16).padding(.vertical, 6)
+        .frame(maxWidth: .infinity).background(.regularMaterial)
+        .onChange(of: speech.transcript) { _, words in text = words }
+        .onChange(of: phase) { _, value in
+            if value == .background || (value == .inactive && speech.recording) { speech.stop() }
+        }
+        .onDisappear { speech.stop() }
+    }
+
+    @ViewBuilder private var cues: some View {
+        if session.modelAvailable {
+            if session.room?.current != nil {
+                Button("More like this") { session.requestMusic("After this, more like this") }
+            }
+            Button("Surprise me") { session.requestMusic("Surprise me") }
+            if session.room?.current != nil {
+                Button("Not this") { session.requestMusic("Not this") }
+            }
+        } else {
+            Button("Mix from history", systemImage: "shuffle") { discover("", .mix) }
+        }
+    }
+
+    private func send(preview: Bool = false) {
+        guard !term.isEmpty, !session.busy else { return }
+        focused = false
+        if session.modelAvailable { session.requestMusic(term, preview: preview) }
+        else { discover(term, .search) }
+        text = ""
+    }
+}

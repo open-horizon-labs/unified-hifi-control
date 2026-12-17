@@ -1,5 +1,51 @@
 # Apple Music iPhone companion
 
+**DJ** and **Controls** share a pinned room. Play, skip, adjust volume or
+change rooms from either tab. You don’t need a separate server.
+For a remote system, choose **Controls → Open UHC server**.
+
+When Apple Intelligence is available, type a request or tap the mic to
+dictate on device. Review the text, then send. A music request starts playing
+as soon as DJ finds and verifies an opener. Try “Lively rock instead of EDM,”
+then “More bluesy.” Ask for a **preview** to choose before playing, or ask
+about the recording without changing the music. **Search**, **Mix from
+history** and ordinary controls work without Apple Intelligence.
+
+DJ prepares more music while the app is open if it can read and confirm
+the room’s queue. The player keeps its queue when you lock the phone.
+**End set** stops new picks without clearing queued tracks. If another
+controller changes the queue, DJ won’t automatically take it back.
+
+**Settings → Music on this device** lets you enable Apple Music or pair it
+with a UHC server. Neither is required for local players. AirPlay output,
+listening preferences and listening memory are also in Settings.
+
+In the standalone **DJ** tab, choose **Connect local players → Roon → Connect**.
+Allow Local Network access. In Roon, select the same server, open
+**Settings → Extensions** and enable **Hi-Fi Control DJ (iOS)**. This is
+separate from **Unified Hi-Fi Control** on your NAS. If the entry is missing,
+keep DJ open, tap **Request approval again** and check Roon on another device.
+If several servers answer, choose yours. The app
+remembers the server, not its IP address. For a server outside the phone’s
+local IPv4 range or a network that blocks discovery, turn on **Enter address manually**.
+
+Turn on **Roon library** for the separate native connection. Pin a Roon room,
+choose **Library**, then choose a listener. Browse **Favorites**, **Listen Later**
+(including played albums) or **Search**. Open an exact album or track to
+play, queue, add or remove a favorite. Albums can also be added to Listen Later,
+marked played or unplayed, and removed. DJ feedback is local, not a Roon favorite.
+
+Tap the cover for recording details, **Lyrics** for available Roon lyrics,
+or **Queue** to see what the player reports. Tap or hold volume controls
+or release the slider to change the room’s level. **Listening preferences**
+guides the DJ across sessions. Clear local observations and feedback in
+**Listening memory**. The room can supply additional history when you
+reconnect. Past queue entries alone don’t count as listens.
+
+After returning to Wi-Fi, tap **Refresh rooms** or pull down in the DJ tab.
+The app reconnects to your saved Roon Server or requests a fresh room list
+if already connected.
+
 This iOS 17+ Swift Package is the native execution-owner side of UHC's
 `applemusic:` adapter. A signed host app embeds it, requests the documented
 MusicKit authorization, and pairs that app instance with UHC.

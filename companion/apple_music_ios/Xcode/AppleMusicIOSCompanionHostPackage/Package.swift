@@ -19,6 +19,7 @@ let package = Package(
         // the iOS companion and the watchOS controller browse for _uhc._tcp
         // through exactly one implementation.
         .package(path: "../../../uhckit"),
+        .package(path: "../../../dj"),
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
@@ -28,8 +29,11 @@ let package = Package(
             dependencies: [
                 .product(name: "AppleMusicIOSCompanion", package: "apple_music_ios"),
                 .product(name: "UHCKit", package: "uhckit"),
+                .product(name: "HiPhiDJ", package: "dj"),
+                "PhoneBridge",
             ]
         ),
+        .systemLibrary(name: "PhoneBridge"),
         .testTarget(
             name: "AppleMusicIOSCompanionHostFeatureTests",
             dependencies: [
