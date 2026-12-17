@@ -33,13 +33,13 @@ impl QueueItemId {
 
 #[mcp_tool(
     name = "hifi_queue",
-    description = "Read the queue. Native Roon supports paged reads and edits guarded by queue_ref and queue_revision from a fresh read; Music Assistant supports edits and transfers."
+    description = "Read the queue. Native Roon and LMS use paged reads and edits guarded by queue_ref and queue_revision from a fresh read. Music Assistant supports edits and transfers."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiQueueTool {
     /// Zone ID.
     pub zone_id: String,
-    /// read (default), jump, reorder, remove, clear, transfer. Native Roon clear removes upcoming items only; transfer is Music Assistant only.
+    /// read (default), jump, reorder, remove, clear, transfer. Guarded clear removes upcoming items only; transfer is Music Assistant only.
     #[serde(default = "default_action")]
     pub action: String,
     /// Music Assistant jump/reorder/remove: queue item ID.
@@ -51,30 +51,30 @@ pub struct HifiQueueTool {
     /// transfer: Music Assistant destination.
     #[serde(default)]
     pub target_zone_id: Option<String>,
-    /// Native Roon read: zero-based offset from the currently playing item. Default: 0.
+    /// Paged read: offset from the current item. Default: 0.
     #[json_schema(minimum = 0)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
-    /// Native Roon read: maximum items to return (1–100). Default: 50.
+    /// Paged read: maximum items to return (1–100). Default: 50.
     #[json_schema(minimum = 1, maximum = 100)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Native Roon edits: opaque queue reference from a fresh read of this zone.
+    /// Guarded edits: opaque queue reference from a fresh read of this zone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_ref: Option<String>,
-    /// Native Roon edits: queue revision from the same read that returned queue_ref.
+    /// Guarded edits: revision from the same read as queue_ref.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_revision: Option<String>,
-    /// Native Roon jump: queue_item_id of the current or an upcoming item. Use an integer or exact decimal string.
+    /// Guarded jump: ID of the current or an upcoming item. Integer or exact decimal string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_item_id: Option<QueueItemId>,
-    /// Native Roon remove/reorder: queue_item_id values of the upcoming items to edit.
+    /// Guarded remove/reorder: queue_item_id values of upcoming items.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_item_ids: Option<Vec<QueueItemId>>,
-    /// Native Roon reorder: next, end, before, or after. Before and after require anchor_item_id.
+    /// Guarded reorder: next, end, before, or after. Before and after require anchor_item_id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<String>,
-    /// Native Roon reorder before/after: queue_item_id of the anchor. Use an integer or exact decimal string.
+    /// Guarded reorder before/after: anchor queue_item_id. Integer or exact decimal string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor_item_id: Option<QueueItemId>,
 }
@@ -139,7 +139,9 @@ pub async fn handle_queue(
     }
     // Explicit native input must not silently become a standard request (in
     // particular a guarded edit must never become an unguarded provider write).
-    let native = paging
+    let lms_native = target == ZoneTarget::Lms && operation != "queue_transfer";
+    let native = lms_native
+        || paging
         || guarded
         || (operation != "queue_transfer"
             && target == ZoneTarget::Roon
@@ -147,22 +149,9 @@ pub async fn handle_queue(
                 .await
                 .is_some());
     if native {
-        if operation == "queue_read" {
-            let offset = args.offset.unwrap_or(0);
-            let limit = args.limit.unwrap_or(50);
-            let result = crate::music_actions::native(
-                state,
-                "hifi_queue",
-                operation,
-                &args.zone_id,
-                operation,
-                json!({"offset": offset, "limit": limit}),
-            )
-            .await?;
-            return Ok(with_standard_read_fields(result, &args.zone_id, limit));
-        }
-
-        let unexpected = if args.position.is_some() {
+        let unexpected = if operation == "queue_read" && !lms_native {
+            None
+        } else if args.position.is_some() {
             Some("position")
         } else if args.item_id.is_some() {
             Some("item_id")
@@ -195,20 +184,49 @@ pub async fn handle_queue(
             );
         }
 
+        if operation == "queue_read" {
+            let offset = args.offset.unwrap_or(0);
+            let limit = args.limit.unwrap_or(50);
+            let params = json!({"offset": offset, "limit": limit});
+            if lms_native {
+                if !(1..=100).contains(&limit) {
+                    return envelope().await.refused(
+                        "Queue limit must be 1 to 100.",
+                        Refusal::invalid_parameter("limit", &["1–100"], "Use a bounded page size."),
+                    );
+                }
+                return lms_queue(state, envelope().await, &args.zone_id, operation, params).await;
+            }
+            let result = crate::music_actions::native(
+                state,
+                "hifi_queue",
+                operation,
+                &args.zone_id,
+                operation,
+                params,
+            )
+            .await?;
+            return Ok(with_standard_read_fields(result, &args.zone_id, limit));
+        }
+
+        let params = json!({
+            "queue_ref": args.queue_ref,
+            "queue_revision": args.queue_revision,
+            "queue_item_id": args.queue_item_id,
+            "queue_item_ids": args.queue_item_ids,
+            "placement": args.placement,
+            "anchor_item_id": args.anchor_item_id,
+        });
+        if lms_native {
+            return lms_queue(state, envelope().await, &args.zone_id, operation, params).await;
+        }
         return crate::music_actions::native(
             state,
             "hifi_queue",
             operation,
             &args.zone_id,
             operation,
-            json!({
-                "queue_ref": args.queue_ref,
-                "queue_revision": args.queue_revision,
-                "queue_item_id": args.queue_item_id,
-                "queue_item_ids": args.queue_item_ids,
-                "placement": args.placement,
-                "anchor_item_id": args.anchor_item_id,
-            }),
+            params,
         )
         .await;
     }
@@ -315,6 +333,35 @@ pub async fn handle_queue(
             Err(e) => env.failed(format!("Queue error: {e}")),
         },
         _ => env.failed("Queue read is not implemented for this provider"),
+    }
+}
+
+async fn lms_queue(
+    state: &AppState,
+    env: Envelope,
+    zone: &str,
+    operation: &str,
+    mut params: Value,
+) -> Result<CallToolResult, CallToolError> {
+    if state.aggregator.get_zone(zone).await.is_none() {
+        let detail = "Unknown zone; call hifi_zones";
+        return env.refused(
+            detail,
+            Refusal::UnknownTarget {
+                parameter: "zone_id",
+                discover_with: "hifi_zones",
+                detail: detail.into(),
+            },
+        );
+    }
+    params["zone_id"] = json!(zone);
+    match state
+        .adapter_registry
+        .library_content("lms", operation, &params)
+        .await
+    {
+        Ok(data) => Ok(env.json_result(&data)),
+        Err(e) => env.failed(format!("Lyrion queue error: {e}")),
     }
 }
 

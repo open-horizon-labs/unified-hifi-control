@@ -114,7 +114,15 @@ async fn every_zone(state: &AppState, env: Envelope) -> CallToolResult {
     // with each zone, so listing a hidden zone here would put it back in front of the assistant
     // that `hifi_zones` just withheld it from.
     let mut zones = Vec::new();
+    // One server, potentially many rooms. Discover plugins just once per report.
+    let lms_actions = tokio::sync::OnceCell::new();
     for zone in crate::zone_list::visible_zones(state).await {
+        let extensions = || crate::music_actions::domains::extensions(state, &zone.zone_id);
+        let music_actions = if zone.zone_id.starts_with("lms:") {
+            lms_actions.get_or_init(extensions).await.clone()
+        } else {
+            extensions().await
+        };
         zones.push(McpCapabilityZone {
             provider: ZoneTarget::classify(&zone.zone_id).provider(),
             has_volume_control: state.aggregator.has_volume_control(&zone.zone_id).await,
@@ -123,7 +131,7 @@ async fn every_zone(state: &AppState, env: Envelope) -> CallToolResult {
                 &zone.zone_id,
             )
             .await,
-            music_actions: crate::music_actions::domains::extensions(state, &zone.zone_id).await,
+            music_actions,
             zone_id: zone.zone_id,
             zone_name: Some(zone.zone_name),
         });

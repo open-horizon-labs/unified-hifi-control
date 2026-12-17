@@ -39,6 +39,14 @@
 //! - `LMS_POLL_INTERVAL`: Base poll interval in seconds (default: 2)
 //! - When CLI active, polling runs at 15x base interval (default: 30s)
 
+mod catalog;
+mod favorite_folders;
+mod favorites;
+mod modes;
+mod queue;
+mod recording;
+mod saved;
+
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
@@ -274,9 +282,23 @@ fn describe_send_failure(command: &str, error: &reqwest::Error) -> anyhow::Error
 
 /// Render a `slim.request` command array for an error message or log line.
 fn describe_command(player_id: Option<&str>, params: &[Value]) -> String {
+    let sensitive_tail = matches!(
+        (
+            params.first().and_then(Value::as_str),
+            params.get(1).and_then(Value::as_str)
+        ),
+        (Some("favorites"), Some("exists" | "add" | "delete"))
+            | (
+                Some("playlist"),
+                Some("load" | "play" | "add" | "insert" | "resume")
+            )
+    );
     let words: Vec<String> = params
         .iter()
-        .map(|p| match p {
+        .enumerate()
+        .map(|(index, p)| match p {
+            _ if sensitive_tail && index >= 2 => "<redacted>".into(),
+            Value::String(s) if s.starts_with("url:") || s.contains("://") => "<redacted>".into(),
             Value::String(s) => s.clone(),
             other => other.to_string(),
         })
@@ -508,11 +530,8 @@ impl LmsRpc {
             "params": [player_id.unwrap_or(""), params]
         });
 
-        debug!(
-            player_id = player_id.unwrap_or("<server>"),
-            params = ?body["params"][1],
-            "LMS request"
-        );
+        let command = describe_command(player_id, &params);
+        debug!(%command, "LMS request");
 
         let mut request = self
             .client
@@ -531,8 +550,6 @@ impl LmsRpc {
         // LMS's failure signal is the *absence* of a response, so every branch
         // below has to describe the command that provoked it or the log is
         // useless. See describe_command / LMS_FAILURE_NOTE.
-        let command = describe_command(player_id, &params);
-
         let response = request
             .send()
             .await
@@ -563,21 +580,9 @@ impl LmsRpc {
             ));
         }
 
-        let data: Value = serde_json::from_slice(&body).map_err(|e| {
-            anyhow!(
-                "LMS returned a body that is not JSON for `{}`: {} (first 200 \
-                 bytes: {:?})",
-                command,
-                e,
-                String::from_utf8_lossy(&body[..body.len().min(200)])
-            )
-        })?;
-
-        debug!(
-            player_id = player_id.unwrap_or("<server>"),
-            result = ?data.get("result"),
-            "LMS response"
-        );
+        // Replies echo CLI arguments and may contain private URLs and titles.
+        let mut data: Value = serde_json::from_slice(&body)
+            .map_err(|e| anyhow!("LMS returned a body that is not JSON for `{command}`: {e}"))?;
 
         // Replaces a check for a JSON-RPC `error` member, which was dead code:
         // LMS never emits one (Slim::Web::JSONRPC::requestMethod closes the
@@ -585,13 +590,9 @@ impl LmsRpc {
         // its absence means something that is not a healthy LMS answered - which
         // also catches the hypothetical `error`-emitting responder the old check
         // was aiming at, instead of silently handing callers Value::Null.
-        data.get("result").cloned().ok_or_else(|| {
-            anyhow!(
-                "LMS reply for `{}` has no `result` member: {}",
-                command,
-                truncate_for_log(&data.to_string())
-            )
-        })
+        data.get_mut("result")
+            .map(Value::take)
+            .ok_or_else(|| anyhow!("LMS reply for `{command}` has no `result` member"))
     }
 
     async fn get_player_status(&self, player_id: &str) -> Result<LmsPlayer> {
@@ -909,6 +910,7 @@ impl LmsDurableTarget {
                 id: *id,
             },
             Self::SavedPlaylist { id } => LmsPlayTarget::SavedPlaylist { id: *id },
+            Self::Favorite { url } => LmsPlayTarget::Favorite { url: url.clone() },
             Self::Url { url } => LmsPlayTarget::Url { url: url.clone() },
         }
     }
@@ -920,7 +922,7 @@ impl LmsDurableTarget {
 /// Extracted from `search_and_play`'s three-way branch (issue #396) so
 /// `hifi_play_ref` can execute a *specific* target — not `results[0]` — via
 /// [`LmsAdapter::play_target`], without `LmsRpc::execute` becoming public.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LmsPlayTarget {
     /// `playlistcontrol cmd:<...> <kind>_id:<id>`. Durable: an LMS database
     /// id, surviving both UHC and LMS restarts. Invalidated only by a rescan
@@ -929,6 +931,8 @@ pub enum LmsPlayTarget {
     Library { kind: LmsSearchResultType, id: i64 },
     /// Whole saved playlist, validated before using `playlistcontrol playlist_id`.
     SavedPlaylist { id: i64 },
+    /// A saved Favorite's exact LMS URL, checked for membership and playback identity.
+    Favorite { url: String },
     /// `playlist <load|add|insert> <url>`. Mostly durable: a plugin-resolvable
     /// URL that survives restarts and dies only if the plugin is removed or a
     /// subscription lapses.
@@ -944,6 +948,24 @@ pub enum LmsPlayTarget {
     /// only so `play_target` can still serve `search_and_play`'s existing,
     /// unref'd first-result path unchanged.
     GlobalSearchItem { item_id: String },
+}
+
+impl std::fmt::Debug for LmsPlayTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Library { kind, id } => f
+                .debug_struct("Library")
+                .field("kind", kind)
+                .field("id", id)
+                .finish(),
+            Self::SavedPlaylist { id } => f.debug_struct("SavedPlaylist").field("id", id).finish(),
+            Self::Favorite { .. } => f.debug_struct("Favorite").finish_non_exhaustive(),
+            Self::Url { .. } => f.debug_struct("Url").finish_non_exhaustive(),
+            Self::GlobalSearchItem { .. } => {
+                f.debug_struct("GlobalSearchItem").finish_non_exhaustive()
+            }
+        }
+    }
 }
 
 impl LmsPlayTarget {
@@ -2245,19 +2267,12 @@ impl LmsAdapter {
         if path == RADIO_ROOT_PATH {
             return self.list_radio_root(player, offset, limit).await;
         }
-        if let Some(rest) = path.strip_prefix("radio:") {
-            // `radio:<cmd>` is a menu named by `radios`; `radio:<cmd>:<item_id>`
-            // is a level inside it. The item id is XMLBrowser's own, and only
-            // its owning menu can interpret it.
-            let (menu, item_id) = match rest.split_once(':') {
-                Some((menu, item)) => (menu, Some(item)),
-                None => (rest, None),
-            };
+        if path.starts_with("radio:") || path == "favorites:folder" {
             return self
-                .browse_radio(menu, item_id, player, offset, limit)
+                .favorite_browse_page(path, player, &[], offset, limit)
                 .await;
         }
-        Err(anyhow!("unknown LMS collection path {path:?}"))
+        Err(anyhow!("unknown LMS collection path"))
     }
 
     /// LMS's native `tags:ZZ` index preserves its locale-dependent sort order.
@@ -2523,171 +2538,19 @@ impl LmsAdapter {
         Ok(json!({"items": items, "next_offset": next_offset}))
     }
 
-    /// `radios <start> <count>` -- the top of LMS's internet-radio hierarchy.
-    ///
-    /// Each row names a menu (`cmd`: `local`, `music`, `news`, `search`, ...)
-    /// served by whichever radio plugin is installed; on a stock server that is
-    /// TuneIn. The rows are navigable only -- nothing at this level plays --
-    /// so each becomes a `radio:<cmd>` collection path.
-    ///
-    /// Distinct from [`Self::list_favorites`] on purpose: a saved favorite that
-    /// happens to be a stream lives in the favorites list, while this is the
-    /// provider's own station directory. See `collections_content` on why the
-    /// Radio tab reaches this and the Favorites tab does not.
     async fn list_radio_root(
         &self,
         player: Option<&str>,
         offset: usize,
         limit: usize,
     ) -> Result<Value> {
-        let raw = self
-            .rpc
-            .execute(player, vec![json!("radios"), json!(offset), json!(limit)])
-            .await?;
-        // LMS spells this loop with the doubled `s` its command name produces.
-        let items: Vec<Value> = raw
-            .get("radioss_loop")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let title = row.get("name").and_then(Value::as_str)?.to_string();
-                let menu = row.get("cmd").and_then(Value::as_str)?;
-                Some(json!({"title": title, "path": format!("radio:{menu}")}))
-            })
-            .collect();
-        let next_offset = next_offset(&raw, offset, limit, items.len());
-        Ok(json!({"items": items, "next_offset": next_offset}))
+        self.favorite_browse_page(RADIO_ROOT_PATH, player, &[], offset, limit)
+            .await
     }
 
-    /// `<menu> items <start> <count> [item_id:<id>] want_url:1` -- one level of
-    /// a radio menu.
-    ///
-    /// # Two things this level needs that it must ask for
-    ///
-    /// `want_url:1` for the same reason [`Self::list_favorites`] sends it: a
-    /// station's stream url is a requested field, and it is the only playback
-    /// handle a station has. And the query needs a **player**, unlike every
-    /// library query in this file -- a server-level XMLBrowser request is the
-    /// bad-params failure that closes the socket (`tests/fixtures/lms/PROVENANCE.md`).
-    ///
-    /// # Why the ids are not durable
-    ///
-    /// XMLBrowser item ids are minted per request (`4f1345bf.0` one call,
-    /// `755cb784.0` the next) and mean nothing outside the feed LMS cached for
-    /// them. They resolve for as long as that cache lives -- which is how LMS's
-    /// own web UI walks this tree -- but they cannot outlive a server restart,
-    /// so a bookmarked deep radio location can go stale where a library one
-    /// cannot. The location this path hangs off records each step's **title**
-    /// as well, so re-walking the trail by name is possible later without
-    /// changing any token already handed out.
-    async fn browse_radio(
-        &self,
-        menu: &str,
-        item_id: Option<&str>,
-        player: Option<&str>,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value> {
-        let player = player.ok_or_else(|| {
-            anyhow!("LMS radio browsing needs a zone: XMLBrowser refuses a server-level request")
-        })?;
-        let mut params = vec![
-            json!(menu),
-            json!("items"),
-            json!(offset),
-            json!(limit),
-            json!("want_url:1"),
-        ];
-        if let Some(id) = item_id {
-            params.push(json!(format!("item_id:{id}")));
-        }
-        let raw = self.rpc.execute(Some(player), params).await?;
-        let items: Vec<Value> = raw
-            .get("loop_loop")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let title = row
-                    .get("name")
-                    .or_else(|| row.get("title"))
-                    .and_then(Value::as_str)?
-                    .to_string();
-                let id = row.get("id").and_then(Value::as_str);
-                // `hasitems` and `isaudio` are independent: a station can be
-                // playable with nothing inside it, a genre is navigable and
-                // plays nothing, and TuneIn serves rows that are both.
-                let navigable = lms_flag(row.get("hasitems"));
-                let playable = lms_flag(row.get("isaudio"));
-                let mut item = json!({"title": title});
-                if navigable {
-                    if let Some(id) = id {
-                        item["path"] = json!(format!("radio:{menu}:{id}"));
-                    }
-                }
-                if playable {
-                    if let Some(url) = row.get("url").and_then(Value::as_str) {
-                        item["url"] = json!(url);
-                    }
-                }
-                // A row with neither is a label or a dead end; listing it would
-                // be a row that does nothing when tapped.
-                (item.get("path").is_some() || item.get("url").is_some()).then_some(item)
-            })
-            .collect();
-        let next_offset = next_offset(&raw, offset, limit, items.len());
-        Ok(json!({"items": items, "next_offset": next_offset}))
-    }
-
-    /// `favorites items <start> <count>` -- the flat favourites list. LMS
-    /// favorites carry no durable entity id, only a `url` (verified live,
-    /// #403's gap-table note); a folder-shaped favorite (`hasitems`) is
-    /// listed but not itself browsable in this slice -- narrower than a full
-    /// walk, called out in #531's PR body rather than silently dropped.
     async fn list_favorites(&self, offset: usize, limit: usize) -> Result<Value> {
-        let raw = self
-            .rpc
-            .execute(
-                None,
-                vec![
-                    json!("favorites"),
-                    json!("items"),
-                    json!(offset),
-                    json!(limit),
-                    // `favorites items` omits `url` unless the request asks for
-                    // it, and a favorite has no other playback handle -- LMS
-                    // gives them no durable entity id. Without this every row
-                    // failed the `url` guard below and the Favorites and Radio
-                    // tabs came back empty. Same rule as the `tags:` constants
-                    // above: a field that is not requested is simply absent.
-                    // Recorded both ways in
-                    // `tests/fixtures/lms/collections_favorites_*.json`.
-                    json!("want_url:1"),
-                ],
-            )
-            .await?;
-        let items: Vec<Value> = raw
-            .get("loop_loop")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let title = row
-                    .get("name")
-                    .or_else(|| row.get("title"))
-                    .and_then(Value::as_str)?
-                    .to_string();
-                let url = row.get("url").and_then(Value::as_str)?.to_string();
-                // #549: `favorites items` hands back `icon` (usually an
-                // absolute URL) on its own, unlike albums/titles/playlists
-                // tracks -- no `tags:` request needed for it.
-                let image_key = row.get("icon").and_then(Value::as_str).map(str::to_string);
-                Some(json!({"title": title, "url": url, "image_key": image_key}))
-            })
-            .collect();
-        let next_offset = next_offset(&raw, offset, limit, items.len());
-        Ok(json!({"items": items, "next_offset": next_offset}))
+        self.favorite_browse_page("favorites", None, &[], offset, limit)
+            .await
     }
 
     /// Search and play the first matching result
@@ -2757,13 +2620,7 @@ impl LmsAdapter {
             }
         };
 
-        info!(
-            action = action_verb,
-            what = what,
-            player_id = player_id,
-            url = result.url.as_deref().unwrap_or("library"),
-            "LMS search_and_play"
-        );
+        info!(action = action_verb, player_id, "LMS search_and_play");
 
         Ok(format!("{} {}", action_verb, what))
     }
@@ -2828,6 +2685,10 @@ impl LmsAdapter {
                             json!(item_id_param),
                         ],
                     )
+                    .await?;
+            }
+            LmsPlayTarget::Favorite { url } => {
+                self.play_collection_favorite(url, player_id, action)
                     .await?;
             }
             LmsPlayTarget::Url { url } => {
@@ -4020,6 +3881,33 @@ impl LibraryAdapter for LmsAdapter {
 
     async fn content(&self, operation: &str, params: &Value) -> Result<Value> {
         match operation {
+            "queue_read" | "queue_jump" | "queue_reorder" | "queue_remove" | "queue_clear" => {
+                self.queue_content(operation, params).await
+            }
+            "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
+            | "play_next_ref" => self.modes_content(operation, params).await,
+            "now_playing" => self.recording_content(operation, params).await,
+            "collections_favorite_folders" => {
+                self.favorite_folders_content(operation, params).await
+            }
+            "favorites_probe" | "marks" | "set_favorite" | "favorite_albums" => {
+                self.favorites_content(operation, params).await
+            }
+            "library_albums" | "library_tracks" | "library_genres" | "library_status"
+            | "find_album" | "album_details" | "album_tracks" | "album_track_times"
+            | "artist_details" | "artist_appearances" => {
+                self.catalog_content(operation, params).await
+            }
+            "saved_writes_available"
+            | "list_playlists"
+            | "get_playlist"
+            | "list_playlist_items"
+            | "get_playlist_artists"
+            | "list_playlist_genres"
+            | "create_playlist"
+            | "move_playlist_items"
+            | "remove_playlist_items"
+            | "delete_playlist" => self.saved_content(operation, params).await,
             "multiroom_status" => self.multiroom_status().await,
             "multiroom_set_members" => {
                 let leader = params

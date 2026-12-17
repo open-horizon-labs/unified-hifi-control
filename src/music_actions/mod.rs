@@ -3,6 +3,8 @@
 mod catalog;
 pub mod domains;
 mod lists;
+mod lms_favorites;
+mod lyrion;
 mod personal;
 pub mod playlist;
 mod references;

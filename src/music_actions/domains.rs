@@ -133,7 +133,45 @@ fn actions(writes: bool) -> MusicActions {
     map
 }
 pub(crate) async fn extensions(state: &AppState, zone: &str) -> MusicActions {
-    ready(state, zone).await.map(actions).unwrap_or_default()
+    if !zone.starts_with("lms:") {
+        return ready(state, zone).await.map(actions).unwrap_or_default();
+    }
+
+    // Both facilities belong to the shared Lyrion server. A disabled plugin
+    // or a slow server must not hide the player's independent transport.
+    let params = json!({"zone_id": zone});
+    let probe = |operation| {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state
+                .adapter_registry
+                .library_content("lms", operation, &params),
+        )
+    };
+    let (favorites, saved) =
+        tokio::join!(probe("favorites_probe"), probe("saved_writes_available"));
+    let saved_writes = matches!(saved, Ok(Ok(ref data)) if data["writes_enabled"] == true);
+    let mut map = MusicActions::new();
+    for &(tool, routes) in EXTENSIONS {
+        for &(name, op) in routes {
+            let available = match tool {
+                "hifi_profiles" | "hifi_now_playing" | "hifi_queue" => true,
+                "hifi_favorites" => matches!(favorites, Ok(Ok(_))),
+                "hifi_control" => op != "set_auto_radio",
+                "hifi_playlist" => {
+                    playlist::lyrion::READ.contains(&op)
+                        || saved_writes && playlist::lyrion::WRITE.contains(&op)
+                }
+                "hifi_play_ref" => matches!(name, "play" | "queue" | "next"),
+                _ => super::lyrion::READ.contains(&op),
+            };
+            if available {
+                map.entry(tool).or_default().push(name);
+            }
+        }
+    }
+    map.insert("hifi_play", vec!["play", "queue", "next", "insert"]);
+    map
 }
 
 #[mcp_tool(
@@ -259,7 +297,7 @@ pub struct HifiListenLaterTool {
 }
 #[mcp_tool(
     name = "hifi_profiles",
-    description = "List provider listeners. Use the selected id as profile_id.",
+    description = "List listeners for profile_id. Lyrion uses a shared server profile.",
     read_only_hint = true
 )]
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -271,6 +309,28 @@ pub struct HifiProfilesTool {
 
 type Reply = Result<CallToolResult, CallToolError>;
 pub async fn handle_profiles(state: &AppState, args: HifiProfilesTool) -> Reply {
+    if args.zone_id.starts_with("lms:") {
+        use crate::mcp::envelope::{Envelope, Provider, Refusal, Scope};
+        let scope = Scope::for_zone(state, &args.zone_id, Provider::Lms).await;
+        let known = scope.zone_name.is_some();
+        let env = Envelope::read("hifi_profiles", "list")
+            .param("zone_id", &*args.zone_id)
+            .scope(scope);
+        if !known {
+            let detail = "Unknown LMS zone; call hifi_zones";
+            return env.refused(
+                detail,
+                Refusal::UnknownTarget {
+                    parameter: "zone_id",
+                    discover_with: "hifi_zones",
+                    detail: detail.into(),
+                },
+            );
+        }
+        return Ok(env.json_result(&json!({
+            "profiles": [{"id": "server", "name": "Shared Lyrion library"}]
+        })));
+    }
     native(
         state,
         "hifi_profiles",
@@ -291,10 +351,32 @@ macro_rules! handler {
                 .find(|(name, _)| *name == action)
                 .map_or("", |(_, op)| *op);
             normalize(&mut value, op, action);
-            native(state, $tool, action, &args.zone_id, op, value).await
+            dispatch(state, $tool, action, &args.zone_id, op, value).await
         }
     };
 }
+async fn dispatch(
+    state: &AppState,
+    tool: &'static str,
+    action: &str,
+    zone: &str,
+    op: &str,
+    value: Value,
+) -> Reply {
+    if zone.starts_with("lms:") {
+        match tool {
+            "hifi_album" | "hifi_artist" | "hifi_library" => {
+                return super::lyrion::handle(state, tool, action, zone, op, value).await;
+            }
+            "hifi_favorites" => {
+                return super::lms_favorites::handle(state, tool, action, zone, op, value).await;
+            }
+            _ => {}
+        }
+    }
+    native(state, tool, action, zone, op, value).await
+}
+
 fn normalize(value: &mut Value, op: &str, action: &str) {
     if let Value::Object(fields) = value {
         fields.remove("zone_id");
