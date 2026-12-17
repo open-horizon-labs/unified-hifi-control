@@ -2102,11 +2102,11 @@
     }
   },
   "hifi_queue": {
-    "description": "Read the queue. Native Roon and LMS use paged reads and edits guarded by queue_ref and queue_revision from a fresh read. Music Assistant supports edits and transfers.",
+    "description": "Read or edit a queue. Native Roon and LMS edits need fresh guards. For occupied LMS targets, confirm replacement before sending the target's guards.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "read (default), jump, reorder, remove, clear, transfer. Guarded clear removes upcoming items only; transfer is Music Assistant only.",
+          "description": "read (default), jump, reorder, remove, clear (guarded: upcoming only), transfer (move); LMS also copy, swap.",
           "type": "string"
         },
         "anchor_item_id": {
@@ -2209,21 +2209,21 @@
           ]
         },
         "queue_ref": {
-          "description": "Guarded edits: opaque queue reference from a fresh read of this zone.",
+          "description": "Fresh read's guard. LMS room actions: read target_zone_id, not source.",
           "type": [
             "string",
             "null"
           ]
         },
         "queue_revision": {
-          "description": "Guarded edits: revision from the same read as queue_ref.",
+          "description": "Revision paired with queue_ref.",
           "type": [
             "string",
             "null"
           ]
         },
         "target_zone_id": {
-          "description": "transfer: Music Assistant destination.",
+          "description": "Room actions: another zone on the same provider (LMS or Music Assistant).",
           "type": [
             "string",
             "null"

@@ -216,7 +216,7 @@ Two things this table does **not** claim:
 | `queue_reorder` | ⛔ | ✅ | 🚧 #392 | ⛔ | 🚧 #209 | 🚧 #483 | ⛔ | ✅ |
 | `queue_remove` | ⛔ | ✅ | 🚧 #392 | ⛔ | 🚧 #209 | 🚧 #483 | ⛔ | ✅ |
 | `queue_clear` | ⛔ | ✅ | 🚧 #392 | ⛔ | 🚧 #209 | 🚧 #483 | ⛔ | ✅ |
-| `queue_transfer` | ⛔ | 🚧 #400 | ⛔ | ⛔ | 🚧 #209 | 🚧 #462 | ⛔ | ✅ |
+| `queue_transfer` | ⛔ | ✅ | ⛔ | ⛔ | 🚧 #209 | 🚧 #462 | ⛔ | ✅ |
 | `play_next` | 🚧 #399 | ✅ | 🚧 #392 | 🚧 #396 | 🚧 #209 | 🚧 #483 | 🚧 #474 | ✅ |
 | `repeat_mode` | 🚧 #360 | ✅ | 🚧 #392 | 🚧 #392 | ✅ | 🚧 #462 | ✅ | ✅ |
 | `shuffle_mode` | 🚧 #360 | ✅ | 🚧 #392 | 🚧 #392 | ✅ | 🚧 #462 | ✅ | ✅ |
@@ -280,7 +280,6 @@ Every non-supported cell states the fact it rests on, so the claim can be checke
 - 🚧 **applemusic / `queue_clear`** (#483) — the native companion content bridge is specified but not enabled; this capability remains pending its approved owner-scoped transport and companion validation.
 - ⛔ **spotify / `queue_clear`** — Spotify's Web API exposes Get the User's Queue and Add Item to Playback Queue, but no endpoint to jump, reorder, remove, clear, or transfer active queue contents. Verified from the Spotify Web API Player reference, not inferred from a device.
 - ⛔ **roon / `queue_transfer`** — The Roon API's transport service exposes a queue subscription and play_from_here and no mutation at all -- no move, remove or clear. The pinned roon-api fork (ohc/main) exposes subscribe_queue and play_from_here and nothing further.
-- 🚧 **lms / `queue_transfer`** (#400) — sync <playerid> was verified live (#403) to merge a player into another's sync group by adopting the leader's queue, which destroys the source's queue rather than transferring it; the CLI reference names no dedicated queue-to-queue transfer command. A composite emulation -- read the source's playlist, replay it against the target with playlistcontrol, then playlist clear the source -- is buildable from primitives #400 already verified live, but is not wired.
 - ⛔ **openhome / `queue_transfer`** — OpenHome's Playlist:1 (Read/Insert/DeleteId/DeleteAll) is scoped to one room's renderer; the service set defines no action that moves one room's playlist into another's. Songcast (Sender:1/Receiver:1) relays audio to a group, it does not merge queue state. Verified from the OpenHome service definitions, not from a device.
 - ⛔ **upnp / `queue_transfer`** — AVTransport:1 holds a single current transport URI plus one SetNextAVTransportURI; it has no playlist to enumerate or mutate. Verified from the UPnP AV service definitions, not from a device.
 - 🚧 **hqplayer / `queue_transfer`** (#209) — UHC's HQPlayer adapter speaks transport, volume, seek and pipeline settings; whether HQPlayer's control protocol reaches content operations has not been verified here. Reported as not-yet-implemented rather than as a provider limit, because an unverified 'never' is the more expensive error.

@@ -283,7 +283,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_search` | Search provider catalogs *(Roon, LMS, Spotify)* |
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
 | `hifi_play_ref` | Play or queue an exact search result |
-| `hifi_queue` | Read the current provider queue (including Roon); edit Music Assistant queues |
+| `hifi_queue` | Read and edit queues; move between rooms on LMS or Music Assistant, or copy and swap LMS queues |
 | `hifi_album` | Find editions, tracks, credits, reviews and descriptions |
 | `hifi_artist` | Read artist details, related performers and appearances |
 | `hifi_profiles` | List listener profiles |
@@ -309,6 +309,10 @@ For example, use `hifi_profiles` to select a listener. Pass `{"zone_id":"roon:of
 For the optional native Roon connection, set `UHC_ROON_NATIVE_CORE_ID` to the paired Core ID and `UHC_ROON_NATIVE_HOST` to its LAN IP (TCP 9332). For non-UUID Core IDs supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits). **Settings → Capabilities → Allow native Roon writes** lets controllers edit playback and collections. It defaults off and takes effect without restarting. Standard extension controls remain available independently.
 
 `hifi_queue` reads up to 50 items through the standard Roon extension. For native edits, use `queue_revision` with the matching `queue_ref` from a fresh read; `clear` keeps the current item. Refresh after a reconnect or concurrent edit. An accepted write is not confirmation: check state before acting again. Do not retry a timed-out mutation blindly.
+
+In the Library's room picker, **Move** takes the music to another room, **Copy** keeps the original queue, and **Swap** exchanges two queues. Use two separate, ungrouped LMS players on the same server. This does not join a sync group.
+
+Controllers use `hifi_queue` or `POST /api/queue` with `zone_id`, `target_zone_id` and `action` (`transfer`, `copy` or `swap`). Read the **destination** with `action: "read"` before replacing music. If it isn't empty, confirm the replacement with the listener, then pass that read's `queue_ref` and `queue_revision`. A changed queue needs fresh confirmation. If a handoff is interrupted, inspect both rooms before taking further action.
 
 **The local MCP endpoint is unauthenticated by default.** Only expose it to people and clients you trust with playback and listening history. To require [controller authentication](docs/controller-auth.md), set `UHC_REQUIRE_CONTROLLER_AUTH=1`. See [Security and Network Exposure](#security-and-network-exposure).
 

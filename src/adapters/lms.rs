@@ -290,7 +290,7 @@ fn describe_command(player_id: Option<&str>, params: &[Value]) -> String {
         (Some("favorites"), Some("exists" | "add" | "delete"))
             | (
                 Some("playlist"),
-                Some("load" | "play" | "add" | "insert" | "resume")
+                Some("load" | "play" | "add" | "insert" | "resume" | "addtracks" | "deletetracks")
             )
     );
     let words: Vec<String> = params
@@ -512,40 +512,51 @@ impl LmsRpc {
     }
 
     async fn base_url(&self) -> Result<String> {
-        let state = self.state.read().await;
-        let host = state
-            .host
-            .as_ref()
-            .ok_or_else(|| anyhow!("LMS host not configured"))?;
-        Ok(format!("http://{}:{}", host, state.port))
+        self.state.read().await.base_url()
     }
 
     async fn execute(&self, player_id: Option<&str>, params: Vec<Value>) -> Result<Value> {
-        let base_url = self.base_url().await?;
-        let url = format!("{}/jsonrpc.js", base_url);
+        self.execute_checked(None, player_id, params).await
+    }
 
-        let body = json!({
-            "id": LMS_REQUEST_ID,
-            "method": "slim.request",
-            "params": [player_id.unwrap_or(""), params]
-        });
+    async fn execute_at(
+        &self,
+        base_url: &str,
+        player_id: Option<&str>,
+        params: Vec<Value>,
+    ) -> Result<Value> {
+        self.execute_checked(Some(base_url), player_id, params)
+            .await
+    }
 
-        let command = describe_command(player_id, &params);
-        debug!(%command, "LMS request");
-
-        let mut request = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&body);
-
-        // Add basic auth if configured
-        {
+    async fn execute_checked(
+        &self,
+        expected: Option<&str>,
+        player_id: Option<&str>,
+        params: Vec<Value>,
+    ) -> Result<Value> {
+        // Capture endpoint and credentials together, but never hold the lock
+        // over I/O. Queue URLs are private to the server that returned them.
+        let request = {
             let state = self.state.read().await;
+            let mut url = state.base_url()?;
+            if expected.is_some_and(|server| server != url) {
+                return Err(anyhow!("Lyrion server changed; refresh the queue"));
+            }
+            url.push_str("/jsonrpc.js");
+            let mut request = self.client.post(url);
             if let (Some(username), Some(password)) = (&state.username, &state.password) {
                 request = request.basic_auth(username, Some(password));
             }
-        }
+            request
+        };
+        let command = describe_command(player_id, &params);
+        debug!(%command, "LMS request");
+        let request = request.json(&json!({
+            "id": LMS_REQUEST_ID,
+            "method": "slim.request",
+            "params": [player_id.unwrap_or(""), params]
+        }));
 
         // LMS's failure signal is the *absence* of a response, so every branch
         // below has to describe the command that provoked it or the log is
@@ -1021,6 +1032,16 @@ struct LmsState {
     players: HashMap<String, LmsPlayer>,
     /// Whether CLI subscription is active (for reduced polling frequency)
     cli_subscription_active: bool,
+}
+
+impl LmsState {
+    fn base_url(&self) -> Result<String> {
+        let host = self
+            .host
+            .as_deref()
+            .ok_or_else(|| anyhow!("LMS host not configured"))?;
+        Ok(format!("http://{host}:{}", self.port))
+    }
 }
 
 /// The one lossless ingress for LMS facts when the reliable runtime is composed.
@@ -3881,7 +3902,8 @@ impl LibraryAdapter for LmsAdapter {
 
     async fn content(&self, operation: &str, params: &Value) -> Result<Value> {
         match operation {
-            "queue_read" | "queue_jump" | "queue_reorder" | "queue_remove" | "queue_clear" => {
+            "queue_read" | "queue_jump" | "queue_reorder" | "queue_remove" | "queue_clear"
+            | "queue_transfer" | "queue_copy" | "queue_swap" => {
                 self.queue_content(operation, params).await
             }
             "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
@@ -4449,6 +4471,32 @@ mod tests {
         assert_eq!(LmsPlayTarget::from_search_hit(&nothing), None);
     }
 
+    #[tokio::test]
+    async fn a_reconfigured_server_cannot_receive_an_old_playlists_private_urls() {
+        let state = LmsState {
+            host: Some("127.0.0.1".into()),
+            port: 9000,
+            ..Default::default()
+        };
+        let rpc = LmsRpc::new(Arc::new(RwLock::new(state)), Client::new());
+        let original = rpc.base_url().await.unwrap();
+        rpc.state.write().await.port = 9001;
+        let err = rpc
+            .execute_at(
+                &original,
+                Some("kitchen"),
+                vec![
+                    json!("playlist"),
+                    json!("addtracks"),
+                    json!("listRef"),
+                    json!(["https://stream.example/private"]),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Lyrion server changed; refresh the queue");
+    }
+
     #[test]
     fn describe_command_names_the_player_and_the_command() {
         let described = describe_command(
@@ -4468,6 +4516,22 @@ mod tests {
         // Server-scoped calls pass no player id; the message must still be clear.
         let server = describe_command(None, &[json!("search"), json!(0), json!(10)]);
         assert_eq!(server, "<server> search 0 10");
+    }
+
+    #[test]
+    fn playlist_transfer_diagnostics_do_not_disclose_stream_credentials() {
+        for verb in ["addtracks", "deletetracks"] {
+            let command = [
+                json!("playlist"),
+                json!(verb),
+                json!("listRef"),
+                json!(["https://audio.example/private?token=secret"]),
+            ];
+            let description = describe_command(Some("kitchen"), &command);
+            assert!(description.contains(verb));
+            assert!(!description.contains("private"));
+            assert!(!description.contains("secret"));
+        }
     }
 
     #[test]

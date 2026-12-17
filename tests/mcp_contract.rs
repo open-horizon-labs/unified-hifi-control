@@ -6462,6 +6462,7 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
         "queue_reorder",
         "queue_remove",
         "queue_clear",
+        "queue_transfer",
         "play_next",
         "repeat_mode",
         "shuffle_mode",
@@ -6473,11 +6474,6 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
             "a DJ must discover lms/{capability} before trying it"
         );
     }
-    assert_eq!(
-        support_of(&caps["queue_transfer"]),
-        NOT_IMPLEMENTED,
-        "joining a sync group is not a transfer"
-    );
 
     assert_eq!(
         support_of(&caps["multiroom_sync"]),
@@ -6497,6 +6493,72 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
             "lms/{capability} is wired to hifi_collections since #531"
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn lms_room_actions_require_distinct_known_rooms_and_destination_guards() {
+    let _settings = SettingsFixture::with_hqplayer(true);
+    let bus = create_bus();
+    let state = build_state_with_bus(bus.clone(), None, None).await;
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    seed_zone(&bus, &state, "lms:abc", "Desk").await;
+    seed_zone(&bus, &state, "lms:xyz", "Study").await;
+    let app = TestApp::with_state(state);
+    let caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":"lms:abc"}))
+            .await,
+    );
+    let actions = caps["zones"][0]["music_actions"]["hifi_queue"]
+        .as_array()
+        .unwrap();
+    for action in ["transfer", "copy", "swap"] {
+        assert!(actions.contains(&json!(action)), "{caps}");
+        let args = json!({
+            "zone_id":"lms:abc", "target_zone_id":"lms:xyz", "action":action,
+            "queue_ref":"target-ref", "queue_revision":"target-revision"
+        });
+        for (field, value) in [
+            ("target_zone_id", json!("lms:abc")),
+            ("target_zone_id", json!("roon:xyz")),
+            ("target_zone_id", Value::Null),
+            ("queue_ref", Value::Null),
+            ("queue_revision", Value::Null),
+            ("offset", json!(0)),
+            ("queue_item_id", json!(1)),
+            ("position", json!(0)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            let result = app.call_tool("hifi_queue", invalid).await;
+            assert_eq!(
+                result["structuredContent"]["outcome"], "invalid",
+                "{result}"
+            );
+        }
+        let mut missing = args.clone();
+        missing["target_zone_id"] = json!("lms:missing");
+        let result = app.call_tool("hifi_queue", missing).await;
+        assert_eq!(
+            result["structuredContent"]["refusal"]["reason"], "unknown_target",
+            "{result}"
+        );
+        let result = app.call_tool("hifi_queue", args).await;
+        assert!(
+            result_text(&result).contains("LMS host not configured"),
+            "{result}"
+        );
+        if action != "transfer" {
+            let other = json!({"zone_id":"musicassistant:a","target_zone_id":"musicassistant:b","action":action});
+            let result = app.call_tool("hifi_queue", other).await;
+            assert_eq!(
+                result["structuredContent"]["outcome"], "invalid",
+                "{result}"
+            );
+        }
+    }
+    task.abort();
 }
 
 /// OpenHome and UPnP volume was ❌ in AGENTS.md and `not_implemented` in #395.
@@ -6614,6 +6676,7 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
     let aggregator = state.aggregator.clone();
     let task = tokio::spawn(async move { aggregator.run().await });
     seed_zone(&bus, &state, "lms:abc", "Library player").await;
+    seed_zone(&bus, &state, "lms:xyz", "Other player").await;
     let app = TestApp::with_state(state);
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
 
@@ -6838,8 +6901,8 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
     // capability rather than inventing one.
     task.abort();
     assert_eq!(
-        proved, 68,
-        "{proved} supported cells exercised, expected 68. Update the count when support changes."
+        proved, 69,
+        "{proved} supported cells exercised, expected 69. Update the count when support changes."
     );
 }
 

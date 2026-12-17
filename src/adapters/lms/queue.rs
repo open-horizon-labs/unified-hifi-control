@@ -1,5 +1,7 @@
 //! The DJ queue contract over Lyrion's positional playlist commands.
 
+mod transfer;
+
 use super::{lms_i64, lms_player_id, row_image_key, LmsAdapter, LmsRpc};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -146,8 +148,8 @@ fn queue_row(row: &Value, revision: &Fingerprint, slot: u32) -> Value {
 }
 
 fn identity(row: &Value) -> Result<Fingerprint> {
-    // Lyrion can queue a stream without a library ID. Use its URL for private
-    // readback only, never in a token payload, result row, or outbound write.
+    // Lyrion can queue a stream without a library ID. Its URL is private to
+    // Lyrion, never part of a token payload or result row.
     let mut digest = Sha256::new();
     if let Some(url) = row["url"].as_str().filter(|url| !url.is_empty()) {
         digest.update([0]);
@@ -258,7 +260,7 @@ fn parse_edit(operation: &str, params: &Value) -> Result<Edit> {
 struct Queue<'a> {
     rpc: &'a LmsRpc,
     player: &'a str,
-    server: String,
+    server: &'a str,
 }
 
 impl LmsAdapter {
@@ -269,10 +271,11 @@ impl LmsAdapter {
             !player.chars().any(|c| c.is_whitespace() || c.is_control()),
             "invalid Lyrion zone id"
         );
+        let server = self.rpc.base_url().await?;
         let queue = Queue {
             rpc: &self.rpc,
             player: &player,
-            server: self.rpc.base_url().await?,
+            server: &server,
         };
         if operation == "queue_read" {
             only_fields(params, &["offset", "limit"], false)?;
@@ -291,20 +294,28 @@ impl LmsAdapter {
             );
             return queue.page(zone, offset, limit).await;
         }
-        let edit = parse_edit(operation, params)?;
-        let reference = text(params, "queue_ref")?;
-        let revision = text(params, "queue_revision")?;
         let _permit = EDIT_PERMIT
             .try_acquire()
             .context("another Lyrion queue edit is in progress; refresh before editing")?;
-        queue.edit(edit, reference, revision).await
+        match operation {
+            "queue_transfer" => queue.handoff(transfer::Action::Move, params).await,
+            "queue_copy" => queue.handoff(transfer::Action::Copy, params).await,
+            "queue_swap" => queue.handoff(transfer::Action::Swap, params).await,
+            _ => {
+                let edit = parse_edit(operation, params)?;
+                let reference = text(params, "queue_ref")?;
+                let revision = text(params, "queue_revision")?;
+                queue.edit(edit, reference, revision).await
+            }
+        }
     }
 }
 
 impl Queue<'_> {
     async fn status(&self, start: u32, count: u32, tags: &str) -> Result<Value> {
         self.rpc
-            .execute(
+            .execute_at(
+                self.server,
                 Some(self.player),
                 vec![json!("status"), json!(start), json!(count), json!(tags)],
             )
@@ -322,7 +333,7 @@ impl Queue<'_> {
 
     async fn page(&self, zone: &str, offset: u32, limit: u32) -> Result<Value> {
         let stamp = Stamp::parse(&self.status(0, 0, DISPLAY_TAGS).await?)?;
-        let revision = stamp.revision(&self.server, self.player);
+        let revision = stamp.revision(self.server, self.player);
         let current = stamp.current.unwrap_or(stamp.tracks);
         let count = stamp.tracks - current;
         let returned = count.saturating_sub(offset).min(limit);
@@ -349,14 +360,24 @@ impl Queue<'_> {
         }))
     }
 
-    async fn edit(&self, edit: Edit, reference: &str, requested_revision: &str) -> Result<Value> {
-        let mut stamp = Stamp::parse(&self.status(0, 0, IDENTITY_TAGS).await?)?;
-        let revision = stamp.revision(&self.server, self.player);
+    fn check_guard(
+        &self,
+        stamp: &Stamp,
+        reference: &str,
+        requested_revision: &str,
+    ) -> Result<Fingerprint> {
+        let revision = stamp.revision(self.server, self.player);
         ensure!(
             hex::encode(revision) == requested_revision
                 && hex::encode(proof(0, &revision, 0)) == reference,
             "stale or invalid Lyrion queue guard; read this zone's queue before editing"
         );
+        Ok(revision)
+    }
+
+    async fn edit(&self, edit: Edit, reference: &str, requested_revision: &str) -> Result<Value> {
+        let mut stamp = Stamp::parse(&self.status(0, 0, IDENTITY_TAGS).await?)?;
+        let revision = self.check_guard(&stamp, reference, requested_revision)?;
         let current = stamp.current.context("Lyrion queue has no current item")?;
         ensure!(
             stamp.tracks <= MAX_EDIT_QUEUE,
@@ -476,13 +497,12 @@ impl Queue<'_> {
     }
 
     async fn write(&self, verb: &str, index: u32, destination: Option<u32>) -> Result<()> {
-        self.same_server().await?;
         let mut params = vec![json!("playlist"), json!(verb), json!(index)];
         if let Some(to) = destination {
             params.push(json!(to));
         }
         self.rpc
-            .execute(Some(self.player), params)
+            .execute_at(self.server, Some(self.player), params)
             .await
             .context("Lyrion did not acknowledge the queue command; refresh before retrying")?;
         Ok(())

@@ -376,8 +376,8 @@ fn routed(target: ZoneTarget, capability: Capability) -> Option<Support> {
         | Capability::QueueReorder
         | Capability::QueueRemove
         | Capability::QueueClear
+        | Capability::QueueTransfer
         | Capability::PlayNext => matches!(target, ZoneTarget::Lms | ZoneTarget::MusicAssistant),
-        Capability::QueueTransfer => target == ZoneTarget::MusicAssistant,
         // #517: LMS (#513) and Roon (#515) both implement the
         // multiroom_status/multiroom_set_members/multiroom_ungroup contract at
         // the adapter layer, exactly like Music Assistant. `hifi_zone_group`
@@ -544,19 +544,6 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
     (ZoneTarget::Roon, Capability::Favorites, Gap::NotWired("#531",
         "Roon exposes My Favorites and tags as browse hierarchies, so this arrives with \
          browse.")),
-
-    // -------------------------------------------------------------------------
-    // LMS. **Not one ProviderCannot** -- every gap here is UHC's, verified live
-    // against Lyrion 9.1.2 in #402/#403. This is the row the issue's third
-    // acceptance criterion is about.
-    // -------------------------------------------------------------------------
-    (ZoneTarget::Lms, Capability::QueueTransfer, Gap::NotWired("#400",
-        "sync <playerid> was verified live (#403) to merge a player into another's sync group by \
-         adopting the leader's queue, which destroys the source's queue rather than transferring \
-         it; the CLI reference names no dedicated queue-to-queue transfer command. A composite \
-         emulation -- read the source's playlist, replay it against the target with \
-         playlistcontrol, then playlist clear the source -- is buildable from primitives #400 \
-         already verified live, but is not wired.")),
 
     // -------------------------------------------------------------------------
     // OpenHome. Transport, skip and (since #398) volume are routed.

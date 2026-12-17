@@ -33,13 +33,13 @@ impl QueueItemId {
 
 #[mcp_tool(
     name = "hifi_queue",
-    description = "Read the queue. Native Roon and LMS use paged reads and edits guarded by queue_ref and queue_revision from a fresh read. Music Assistant supports edits and transfers."
+    description = "Read or edit a queue. Native Roon and LMS edits need fresh guards. For occupied LMS targets, confirm replacement before sending the target's guards."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiQueueTool {
     /// Zone ID.
     pub zone_id: String,
-    /// read (default), jump, reorder, remove, clear, transfer. Guarded clear removes upcoming items only; transfer is Music Assistant only.
+    /// read (default), jump, reorder, remove, clear (guarded: upcoming only), transfer (move); LMS also copy, swap.
     #[serde(default = "default_action")]
     pub action: String,
     /// Music Assistant jump/reorder/remove: queue item ID.
@@ -48,7 +48,7 @@ pub struct HifiQueueTool {
     /// Music Assistant reorder: zero-based destination.
     #[serde(default)]
     pub position: Option<i64>,
-    /// transfer: Music Assistant destination.
+    /// Room actions: another zone on the same provider (LMS or Music Assistant).
     #[serde(default)]
     pub target_zone_id: Option<String>,
     /// Paged read: offset from the current item. Default: 0.
@@ -59,10 +59,10 @@ pub struct HifiQueueTool {
     #[json_schema(minimum = 1, maximum = 100)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Guarded edits: opaque queue reference from a fresh read of this zone.
+    /// Fresh read's guard. LMS room actions: read target_zone_id, not source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_ref: Option<String>,
-    /// Guarded edits: revision from the same read as queue_ref.
+    /// Revision paired with queue_ref.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_revision: Option<String>,
     /// Guarded jump: ID of the current or an upcoming item. Integer or exact decimal string.
@@ -95,12 +95,16 @@ pub async fn handle_queue(
         "remove" => "queue_remove",
         "clear" => "queue_clear",
         "transfer" => "queue_transfer",
+        "copy" => "queue_copy",
+        "swap" => "queue_swap",
         _ => {
             return Envelope::write("hifi_queue", "queue").refused(
                 "Unknown queue action.",
                 crate::mcp::envelope::Refusal::invalid_parameter(
                     "action",
-                    &["read", "jump", "reorder", "remove", "clear", "transfer"],
+                    &[
+                        "read", "jump", "reorder", "remove", "clear", "transfer", "copy", "swap",
+                    ],
                     "Choose a documented queue action.",
                 ),
             )
@@ -119,15 +123,26 @@ pub async fn handle_queue(
     };
 
     let paging = args.offset.is_some() || args.limit.is_some();
-    let guarded = args.queue_ref.is_some()
-        || args.queue_revision.is_some()
-        || args.queue_item_id.is_some()
+    let selection = args.queue_item_id.is_some()
         || args.queue_item_ids.is_some()
         || args.placement.is_some()
         || args.anchor_item_id.is_some();
-    if (paging && operation != "queue_read")
-        || (guarded && matches!(operation, "queue_read" | "queue_transfer"))
-    {
+    if matches!(operation, "queue_transfer" | "queue_copy" | "queue_swap") {
+        let env = envelope().await;
+        if paging || selection || args.item_id.is_some() || args.position.is_some() {
+            return env.refused(
+                "A room action cannot select individual tracks.",
+                Refusal::invalid_parameter(
+                    "action",
+                    &["transfer", "copy", "swap"],
+                    "Omit paging and item fields.",
+                ),
+            );
+        }
+        return transfer_queue(state, env, target, operation, &args).await;
+    }
+    let guarded = selection || args.queue_ref.is_some() || args.queue_revision.is_some();
+    if (paging && operation != "queue_read") || (guarded && operation == "queue_read") {
         return envelope().await.refused(
             "Paging fields are for reads; native guard and selection fields are for edits.",
             Refusal::invalid_parameter(
@@ -139,12 +154,11 @@ pub async fn handle_queue(
     }
     // Explicit native input must not silently become a standard request (in
     // particular a guarded edit must never become an unguarded provider write).
-    let lms_native = target == ZoneTarget::Lms && operation != "queue_transfer";
+    let lms_native = target == ZoneTarget::Lms;
     let native = lms_native
         || paging
         || guarded
-        || (operation != "queue_transfer"
-            && target == ZoneTarget::Roon
+        || (target == ZoneTarget::Roon
             && crate::music_actions::ready(state, &args.zone_id)
                 .await
                 .is_some());
@@ -237,7 +251,6 @@ pub async fn handle_queue(
         "queue_jump" => Capability::QueueJump,
         "queue_reorder" => Capability::QueueReorder,
         "queue_remove" => Capability::QueueRemove,
-        "queue_transfer" => Capability::QueueTransfer,
         _ => Capability::QueueClear,
     };
     if !matches!(support(target, capability), Support::Supported) {
@@ -245,46 +258,6 @@ pub async fn handle_queue(
             "Queue read is not available for {} zones",
             target.label()
         ));
-    }
-    if operation == "queue_transfer" {
-        let target_zone_id = match args.target_zone_id.as_deref() {
-            Some(id) if !id.trim().is_empty() => id,
-            _ => {
-                return env.refused(
-                    "transfer requires target_zone_id.",
-                    crate::mcp::envelope::Refusal::invalid_parameter(
-                        "target_zone_id",
-                        &["a zone_id from hifi_zones"],
-                        "Provide the destination zone's zone_id.",
-                    ),
-                )
-            }
-        };
-        let target_target = ZoneTarget::classify(target_zone_id);
-        if !matches!(target.for_library(), LibraryRoute::MusicAssistant)
-            || !matches!(target_target.for_library(), LibraryRoute::MusicAssistant)
-        {
-            return env.refused(
-                "transfer requires both zones to be Music Assistant zones.",
-                crate::mcp::envelope::Refusal::invalid_parameter(
-                    "target_zone_id",
-                    &["a Music Assistant zone_id from hifi_zones"],
-                    "Queue transfer is only implemented between two Music Assistant zones.",
-                ),
-            );
-        }
-        return match state
-            .adapter_registry
-            .library_content(
-                "musicassistant",
-                operation,
-                &serde_json::json!({"zone_id": args.zone_id, "target_zone_id": target_zone_id}),
-            )
-            .await
-        {
-            Ok(value) => Ok(env.json_result(&value)),
-            Err(e) => env.failed(format!("Queue error: {e}")),
-        };
     }
     match target.for_library() {
         LibraryRoute::Roon => match state
@@ -333,6 +306,96 @@ pub async fn handle_queue(
             Err(e) => env.failed(format!("Queue error: {e}")),
         },
         _ => env.failed("Queue read is not implemented for this provider"),
+    }
+}
+
+// A room operation is never an edit on the source's individual items. For LMS
+// the guard authorizes replacing one specific snapshot of the other room.
+async fn transfer_queue(
+    state: &AppState,
+    env: Envelope,
+    provider: ZoneTarget,
+    operation: &str,
+    args: &HifiQueueTool,
+) -> Result<CallToolResult, CallToolError> {
+    let destination = args.target_zone_id.as_deref().unwrap_or_default();
+    let valid_id = |id: &str| {
+        id.split_once(':')
+            .is_some_and(|(_, raw)| !raw.is_empty() && raw.trim() == raw)
+    };
+    if !matches!(
+        support(provider, Capability::QueueTransfer),
+        Support::Supported
+    ) || !valid_id(&args.zone_id)
+        || (operation != "queue_transfer" && provider != ZoneTarget::Lms)
+    {
+        return env.refused(
+            "This zone doesn't support the requested room action.",
+            Refusal::invalid_parameter(
+                "zone_id",
+                &["a supported zone from hifi_zones"],
+                "Check hifi_capabilities. Copy and swap require LMS.",
+            ),
+        );
+    }
+    if ZoneTarget::classify(destination) != provider
+        || !valid_id(destination)
+        || destination == args.zone_id
+    {
+        return env.refused(
+            "Choose another room on the same provider.",
+            Refusal::invalid_parameter(
+                "target_zone_id",
+                &["another zone from hifi_zones"],
+                "Provide a different destination on the same provider.",
+            ),
+        );
+    }
+    let mut params = json!({"zone_id": args.zone_id, "target_zone_id": destination});
+    match (&args.queue_ref, &args.queue_revision) {
+        (None, None) => {}
+        (Some(reference), Some(revision))
+            if provider == ZoneTarget::Lms && !reference.is_empty() && !revision.is_empty() =>
+        {
+            params["queue_ref"] = json!(reference);
+            params["queue_revision"] = json!(revision);
+        }
+        _ => {
+            return env.refused(
+                "Only LMS accepts a destination guard, and both fields are required together.",
+                Refusal::invalid_parameter(
+                    "queue_ref",
+                    &["paired with queue_revision for LMS only"],
+                    "Use the confirmed destination's latest queue snapshot.",
+                ),
+            )
+        }
+    }
+    if provider == ZoneTarget::Lms {
+        for (parameter, zone) in [
+            ("zone_id", args.zone_id.as_str()),
+            ("target_zone_id", destination),
+        ] {
+            if state.aggregator.get_zone(zone).await.is_none() {
+                let detail = "Unknown LMS room; refresh hifi_zones.";
+                return env.refused(
+                    detail,
+                    Refusal::UnknownTarget {
+                        parameter,
+                        discover_with: "hifi_zones",
+                        detail: detail.into(),
+                    },
+                );
+            }
+        }
+    }
+    match state
+        .adapter_registry
+        .library_content(provider.label(), operation, &params)
+        .await
+    {
+        Ok(value) => Ok(env.json_result(&value)),
+        Err(e) => env.failed(format!("Queue error: {e}")),
     }
 }
 

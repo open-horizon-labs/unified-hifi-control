@@ -83,6 +83,9 @@ const EXTENSIONS: &[(&str, Routes)] = &[
             ("remove", "queue_remove"),
             ("reorder", "queue_reorder"),
             ("clear", "queue_clear"),
+            ("transfer", "queue_transfer"),
+            ("copy", "queue_copy"),
+            ("swap", "queue_swap"),
         ],
     ),
     (
