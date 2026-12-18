@@ -3,9 +3,8 @@ import Observation
 
 @MainActor protocol DJDirecting {
     func plan(_ request: String, previous: DJBrief?, room: DJRoom, history: [DJEvent], preferences: String) async throws -> DJPlan
-    func resolve(_ recording: DJRecording, for plan: DJPlan, room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> DJTrack?
     func more(for plan: DJPlan, room: DJRoom, history: [DJEvent], excluding: [DJTrack]) async throws -> [DJRecording]
-    func rank(_ prompt: String) async throws -> Int
+    func rank(_ prompt: String, matching: Bool) async throws -> Int
     func ask(_ question: String, about track: DJTrack, facts: [String]) async throws -> String
 }
 
@@ -146,7 +145,9 @@ public final class DJPerformance {
             throw DJError("This player can’t browse the Roon library.")
         }
         return try await DJSelection(brief: plan.brief, room: room, history: history)
-            .surprise(player: source, excluding: excluding, preferences: plan.preferences, rank: director.rank)
+            .surprise(player: source, excluding: excluding, preferences: plan.preferences) { prompt in
+                try await director.rank(prompt, matching: false)
+            }
     }
 
     private func opener(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer,
@@ -157,22 +158,45 @@ public final class DJPerformance {
             }
             return pick
         }
+        let catalog = DJCatalog(plan: plan, room: room, history: history, player: player)
         for recording in plan.recordings {
-            try Task.checkCancellation()
-            if let hit = try await director.resolve(recording, for: plan, room: room, history: history, player: player) { return hit }
-        }
-        if plan.named == nil {
-            let rejected = plan.recordings.map { DJTrack(id: "", title: $0.title, artist: $0.artist) }
-            let alternatives = try await director.more(for: plan, room: room, history: history, excluding: rejected)
-            for recording in alternatives {
-                try Task.checkCancellation()
-                if let hit = try await director.resolve(recording, for: plan, room: room, history: history, player: player) { return hit }
-            }
+            if let hit = try await catalog.proposal(recording) { return hit }
         }
         if let named = plan.named {
             throw DJError("I couldn’t find “\(named.title)” by \(named.artist) in \(room.name). Check the title or artist.")
         }
-        throw DJError("I couldn’t find a match in \(room.name). Try an artist or a song title.")
+        if let hit = try await catalog.recover(plan.recordings, excluding: excluding, rank: match) { return hit }
+        let rejected = plan.recordings.map { DJTrack(id: "", title: $0.title, artist: $0.artist) }
+        let alternatives = try await director.more(for: plan, room: room, history: history, excluding: rejected)
+        for recording in alternatives {
+            if let hit = try await catalog.proposal(recording) { return hit }
+        }
+        if let hit = try await catalog.recover(alternatives, excluding: excluding, rank: match) { return hit }
+        throw DJError("I couldn’t find a track in \(room.name) that fits “\(plan.brief.summary)”.")
+    }
+
+    private func match(_ prompt: String) async throws -> Int {
+        try await director.rank(prompt, matching: true)
+    }
+
+    private func followups(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer,
+                           used: [DJTrack], queued: [DJTrack] = []) async throws -> [DJTrack] {
+        let proposals = try await director.more(for: plan, room: room, history: history, excluding: used)
+        let catalog = DJCatalog(plan: plan, room: room, history: history, player: player)
+        var tracks = [DJTrack]()
+        for proposal in proposals {
+            guard let hit = try await catalog.proposal(proposal),
+                  !used.contains(where: { hit.sameSong(as: $0) }),
+                  !queued.contains(where: { hit.sameSong(as: $0) }),
+                  !tracks.contains(where: { hit.sameSong(as: $0) }) else { continue }
+            tracks.append(hit)
+            if used.count + tracks.count == plan.count { break }
+        }
+        if tracks.isEmpty,
+           let hit = try await catalog.recover(proposals + plan.recordings, excluding: used + queued, rank: match) {
+            tracks.append(hit)
+        }
+        return tracks
     }
 
     private func selections(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> [DJTrack] {
@@ -185,16 +209,9 @@ public final class DJPerformance {
             return tracks
         }
         while plan.count.map({ tracks.count < $0 }) ?? true {
-            let candidates = try await director.more(for: plan, room: room, history: history, excluding: tracks)
-            let before = tracks.count
-            for candidate in candidates {
-                try Task.checkCancellation()
-                guard let match = try await director.resolve(candidate, for: plan, room: room, history: history, player: player),
-                      !tracks.contains(where: { DJLineup.matches($0, match) }) else { continue }
-                tracks.append(match)
-                if tracks.count == plan.count { break }
-            }
-            if plan.count == nil || tracks.count == before { break }
+            let more = try await followups(plan, in: room, history: history, player: player, used: tracks)
+            tracks += more
+            if plan.count == nil || more.isEmpty { break }
         }
         return tracks
     }
@@ -240,22 +257,18 @@ public final class DJPerformance {
                 return
             }
             while fresh.count.map({ played.count < $0 }) ?? true {
-                let before = played.count
-                let candidates = try await director.more(for: fresh, room: current.room, history: history, excluding: played)
-                for candidate in candidates {
-                    try Task.checkCancellation()
-                    guard let hit = try await director.resolve(candidate, for: fresh, room: current.room, history: history, player: player),
-                          !played.contains(where: { DJLineup.matches($0, hit) }) else { continue }
+                let tracks = try await followups(fresh, in: current.room, history: history, player: player,
+                                                 used: played, queued: current.upcoming ?? [])
+                guard !tracks.isEmpty else {
+                    notice = "No more matches. The rest of the queue stays as it is."
+                    lease = nil
+                    break
+                }
+                for hit in tracks {
                     current = try await current.send(hit, enqueue: true, player: player)
                     try Task.checkCancellation()
                     lease = current
                     played.append(hit)
-                    if played.count == fresh.count { break }
-                }
-                if before == played.count {
-                    notice = "No more matches. The rest of the queue stays as it is."
-                    lease = nil
-                    break
                 }
                 if fresh.count == nil { break }
             }

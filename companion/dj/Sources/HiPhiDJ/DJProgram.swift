@@ -145,7 +145,7 @@ struct DJProgram {
             .split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
     }
 
-    private struct Recordings {
+    struct Recordings {
         private var ids = Set<String>()
         private var songs = Set<String>()
 

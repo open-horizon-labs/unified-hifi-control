@@ -3,7 +3,7 @@ import XCTest
 @testable import HiPhiDJ
 
 /// Plays back scripted replies and records every request a model would receive.
-private final class ScriptedGenerator: DJGenerator, @unchecked Sendable {
+final class ScriptedGenerator: DJGenerator, @unchecked Sendable {
     struct Request {
         let instructions: String
         let prompt: String
@@ -39,7 +39,7 @@ final class OnDeviceModelTests: XCTestCase {
                               volume: nil, canSearch: true, canQueue: true)
 
     private func direction(intent: String = "play", count: Int = 0, title: String = "", artist: String = "") -> String {
-        #"{"intent":"\#(intent)","change":"replace","direction":"Rock","energy":"Lively","avoid":["EDM"],"count":\#(count),"title":"\#(title)","artist":"\#(artist)"}"#
+        #"{"intent":"\#(intent)","change":"replace","direction":"Rock","energy":"Lively","avoid":["EDM"],"count":\#(count),"title":"\#(title)","artist":"\#(artist)","searches":["The Fuses"]}"#
     }
 
     private func model(_ generator: ScriptedGenerator) -> LocalDJ {
