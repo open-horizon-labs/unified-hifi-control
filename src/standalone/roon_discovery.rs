@@ -2,6 +2,7 @@
 //! entitlement. Roon also answers the same SOOD service query via ordinary unicast.
 //! Only run on a connection request, never on the room refresh timer.
 use anyhow::{ensure, Result};
+use futures::stream::{FuturesUnordered, StreamExt};
 use if_addrs::IfAddr;
 use serde::Serialize;
 use std::{collections::BTreeMap, net::Ipv4Addr, ops::Range, time::Duration};
@@ -68,17 +69,15 @@ fn response(packet: &[u8], host: Ipv4Addr, transaction: &str) -> Option<Server> 
     })
 }
 
-async fn query(
-    ip: Ipv4Addr,
-    range: Range<u32>,
-    servers: &mut BTreeMap<String, Server>,
-) -> Result<()> {
+async fn query(ip: Ipv4Addr, range: Range<u32>) -> Result<BTreeMap<String, Server>> {
+    let mut servers = BTreeMap::new();
     let socket = UdpSocket::bind((ip, 0)).await?;
     let tid = Uuid::new_v4().to_string();
     let packet = format!("SOOD\x02Q\x04_tid\x00\x24{tid}\x10query_service_id\x00\x24{SERVICE}");
     let send = async {
         let mut sent = false;
-        for target in range.clone().filter(|&addr| addr != u32::from(ip)) {
+        // A desktop can run the Core on the same machine.
+        for target in range.clone() {
             sent |= socket
                 .send_to(packet.as_bytes(), (Ipv4Addr::from(target), PORT))
                 .await
@@ -98,12 +97,12 @@ async fn query(
     loop {
         tokio::select! {
             biased;
-            done = &mut send => return done,
+            done = &mut send => return done.map(|()| servers),
             result = socket.recv_from(&mut buffer) => {
                 let (len, from) = result?;
                 let std::net::SocketAddr::V4(from) = from else { continue };
                 let host = *from.ip();
-                if from.port() != PORT || host == ip || !range.contains(&u32::from(host)) {
+                if from.port() != PORT || !range.contains(&u32::from(host)) {
                     continue;
                 }
                 if let Some(server) = response(&buffer[..len], host, &tid) {
@@ -114,31 +113,60 @@ async fn query(
     }
 }
 
+fn is_lan_interface(name: &str, ios: bool) -> bool {
+    // Only on iOS: en* covers Wi-Fi and Ethernet, not cellular, VPNs or peer links.
+    !ios || name.starts_with("en")
+}
+
 pub async fn discover() -> Result<Vec<Server>> {
-    let mut servers = BTreeMap::new();
-    let mut attempted = false;
+    let mut scans = FuturesUnordered::new();
     for interface in if_addrs::get_if_addrs()? {
-        // Apple en* covers Wi-Fi and Ethernet, not cellular, VPNs or peer links.
-        if !interface.is_oper_up() || interface.is_p2p() || !interface.name.starts_with("en") {
+        if !interface.is_oper_up()
+            || interface.is_p2p()
+            || !is_lan_interface(&interface.name, cfg!(target_os = "ios"))
+        {
             continue;
         }
         let IfAddr::V4(addr) = interface.addr else {
             continue;
         };
-        if !addr.ip.is_private() {
-            continue;
-        }
-        attempted = true;
-        let range = hosts(addr.ip, addr.netmask);
-        timeout(Duration::from_secs(4), query(addr.ip, range, &mut servers)).await??;
-        if !servers.is_empty() {
-            break;
+        if addr.ip.is_private() {
+            let range = hosts(addr.ip, addr.netmask);
+            if !range.is_empty() {
+                scans.push(timeout(Duration::from_secs(4), query(addr.ip, range)));
+            }
         }
     }
     ensure!(
-        attempted,
-        "Join the same Wi-Fi network as your Roon Server or enter its address manually."
+        !scans.is_empty(),
+        "Join the same local network as your Roon Server or enter its address manually."
     );
+    // A host can have Wi-Fi, Ethernet and virtual interfaces simultaneously.
+    // One failed interface or a reply from another Core must not hide the selected one.
+    let mut servers = BTreeMap::new();
+    let mut succeeded = false;
+    let mut first_error = None;
+    while let Some(scan) = scans.next().await {
+        match scan {
+            Ok(Ok(found)) => {
+                succeeded = true;
+                for (id, server) in found {
+                    servers.entry(id).or_insert(server);
+                }
+            }
+            Ok(Err(error)) => {
+                first_error.get_or_insert(error);
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.into());
+            }
+        }
+    }
+    if !succeeded {
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
     Ok(servers.into_values().collect())
 }
 
@@ -170,6 +198,14 @@ mod tests {
         assert!(select(&[], "saved").is_err());
         assert_eq!(select(&servers, "saved").unwrap().id, "saved");
         assert_eq!(select(&servers[..1], "").unwrap().id, "other");
+    }
+
+    #[test]
+    fn android_wifi_and_linux_ethernet_are_not_subject_to_the_ios_interface_filter() {
+        assert!(is_lan_interface("en0", true));
+        assert!(!is_lan_interface("awdl0", true));
+        assert!(is_lan_interface("wlan0", false));
+        assert!(is_lan_interface("eth0", false));
     }
 
     #[test]

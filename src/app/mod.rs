@@ -5,26 +5,26 @@
 
 // The standalone phone shares request and settings types, not the browser UI or its assets.
 pub mod api;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod base_path;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod cloud_connection;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod components;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod controller_auth;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod embedded_assets;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod pages;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod settings_context;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod sse;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod theme;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use self::{
     components::BootstrapPrompt,
     pages::{
@@ -35,7 +35,7 @@ use self::{
     sse::use_sse_provider,
     theme::use_theme_provider,
 };
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use dioxus::prelude::*;
 
 /// Secure origin required by the browser's Web Serial firmware flasher.
@@ -90,7 +90,7 @@ impl Default for McpEndpoint {
 }
 
 /// Root app component with routing
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[component]
 pub fn App() -> Element {
     // SSR injects a reachable LAN endpoint. During hydration, read the same
@@ -161,7 +161,7 @@ pub fn App() -> Element {
 /// location use one readable path grammar for every provider. The armed
 /// playback zone is client preference, not content identity, so it never
 /// appears in these URLs.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Routable, Debug, PartialEq)]
 pub enum Route {
     #[route("/")]

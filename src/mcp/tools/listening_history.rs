@@ -129,7 +129,7 @@ pub async fn handle_listening_history(
 
     // An explicit zone can be addressed even when hidden, just like hifi_now_playing.
     // Scope before computing coverage so private rooms cannot affect counts or dates.
-    let settings = crate::api::load_app_settings();
+    let settings = state.app_settings();
     let snapshot = state.aggregator.listening_history(zone_id, provider, |id| {
         zone_id.is_some()
             || (crate::zone_list::adapter_enabled(id, &settings)

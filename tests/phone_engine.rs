@@ -12,13 +12,15 @@ use lms::MockLmsServer;
 use roon_core::FakeRoonCore;
 use serde_json::json;
 use std::time::Duration;
-use unified_hifi_control::phone::{dispatch, Request};
+use unified_hifi_control::adapters::roon::{PHONE_EXTENSION_ID, PHONE_EXTENSION_NAME};
+use unified_hifi_control::phone::{companion_request, dispatch, Request};
 use unified_hifi_control::standalone::{StandaloneConfig, StandaloneEngine};
 
 #[tokio::test]
 async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_pinned_room() {
     let directory = tempfile::tempdir().unwrap();
     std::env::set_var("CONFIG_DIR", directory.path());
+    std::env::set_var("UHC_CONFIG_DIR", directory.path());
     let mut library = roon_core::FakeLibrary::standard();
     let tracks = roon_core::FakeItem::list("Tracks").with_children(vec![
         roon_core::FakeItem::action_list("Play All"),
@@ -60,12 +62,12 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         .await;
     let settings: StandaloneConfig = serde_json::from_value(json!({
         "roon":true, "roonHost":"127.0.0.1", "roonPort":core.addr().port(),
+        "journal":true,
         "roonCoreID":"c15245cb-7696-49de-be0a-af0a8f6c4f98",
         "lms":true, "lmsHost":"127.0.0.1", "lmsPort":lms.addr().port()
     }))
     .unwrap();
     let engine = StandaloneEngine::start(settings).await.unwrap();
-    let request = |value| serde_json::from_value::<Request>(value).unwrap();
     let registrations = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let sent = core
@@ -80,10 +82,11 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     .await
     .expect("phone should request authorization before it has any rooms");
     let registration = &registrations[0].body;
-    assert_eq!(registration["display_name"], "HiPhi DJ (iOS)");
-    assert_eq!(
-        registration["extension_id"],
-        "com.openhorizonlabs.uhc.companion"
+    assert_eq!(registration["display_name"], PHONE_EXTENSION_NAME);
+    assert_eq!(registration["extension_id"], PHONE_EXTENSION_ID);
+    assert!(
+        engine.changes().await.unwrap(),
+        "approval must wake the host"
     );
     assert!(
         registration.get("token").is_none(),
@@ -138,6 +141,15 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     })
     .await
     .expect("both adapter projections must reach the phone");
+    let listed = engine.call_tool("hifi_zones".into(), None).await.unwrap();
+    let listed = listed["structuredContent"]["data"].as_array().unwrap();
+    for id in [&zone[..], "roon:zone_fake_1"] {
+        assert!(listed.iter().any(|row| row["zone_id"] == id));
+    }
+    assert!(!engine
+        .tools()
+        .iter()
+        .any(|tool| tool.name.starts_with("hifi_hqplayer")));
     assert_eq!(
         dispatch(&engine, connection()).await.unwrap()["state"],
         "connected"
@@ -150,7 +162,28 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         2
     );
 
-    let rooms = dispatch(&engine, Request::Rooms).await.unwrap();
+    check_playback(&engine, &core, &lms, player, &zone).await;
+    check_browsing(&engine, &core, &lms, player, &zone).await;
+    check_refresh(&engine, &core, &zone).await;
+    engine.shutdown().await;
+    core.assert_no_unhandled_requests().await;
+    check_reconnect(&core).await;
+    core.stop().await;
+    lms.stop().await;
+}
+
+fn request(value: serde_json::Value) -> Request {
+    serde_json::from_value(value).unwrap()
+}
+
+async fn check_playback(
+    engine: &StandaloneEngine,
+    core: &FakeRoonCore,
+    lms: &MockLmsServer,
+    player: &str,
+    zone: &str,
+) {
+    let rooms = dispatch(engine, Request::Rooms).await.unwrap();
     let den = rooms
         .as_array()
         .unwrap()
@@ -161,10 +194,26 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     assert_eq!(den["volumeMax"], 100.0);
     assert_eq!(den["volumeMin"], 0.0);
     assert_eq!(den["current"]["title"], "Spring");
+    assert_eq!(den["state"], "playing");
+    let vote = |title: &str| {
+        json!({
+            "op": "feedback", "room": "roon:zone_fake_1", "feedback": "like",
+            "track": {"title":title, "artist":"Trio","album":"Seasons"}
+        })
+    };
+    assert!(companion_request(engine, vote("Yesterday")).await.is_err());
+    companion_request(engine, vote("Spring")).await.unwrap();
     assert_eq!(den["current"]["duration"], 231.0);
+    let stale_seek = request(json!({"op":"control","room":"roon:zone_fake_1",
+        "action":{"seek":{"seconds":60,"track":{"title":"Winter","artist":"Trio","album":"Seasons"}}}}));
+    assert!(dispatch(engine, stale_seek)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("changed"));
     let key = den["current"]["artworkKey"].as_str().unwrap();
     let image = dispatch(
-        &engine,
+        engine,
         request(json!({"op":"artwork","room":"roon:zone_fake_1","key":key})),
     )
     .await
@@ -173,7 +222,7 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     assert_eq!(den["canReadQueue"], true);
     assert_eq!(den["canSeek"], false);
     let info = dispatch(
-        &engine,
+        engine,
         request(json!({"op":"details","room":"roon:zone_fake_1"})),
     )
     .await
@@ -181,20 +230,20 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     assert_eq!(info["track"]["album"], "Seasons");
     assert!(info["lyrics"].is_null());
     assert!(dispatch(
-        &engine,
+        engine,
         request(json!({"op":"artwork","room":"roon:zone_fake_1","key":"wrong-record"}))
     )
     .await
     .unwrap()
     .is_null());
     assert!(dispatch(
-        &engine,
+        engine,
         request(json!({"op":"control","room":"roon:zone_fake_1","action":{"seek":{"seconds":60}}}))
     )
     .await
     .is_err());
     assert!(dispatch(
-        &engine,
+        engine,
         request(json!({"op":"volume","room":"roon:zone_fake_1","outputID":"old-output","steps":2}))
     )
     .await
@@ -206,9 +255,18 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         .find(|r| r["id"] == zone)
         .unwrap();
     lms.clear_commands().await;
+    let stale_volume = request(
+        json!({"op":"volume","room":zone,"outputID":study["outputID"],
+        "steps":2,"expectedVolume":study["volume"].as_f64().unwrap() + 5.0}),
+    );
+    assert!(dispatch(engine, stale_volume).await.is_err());
+    assert!(lms.write_commands(player).await.is_empty());
     dispatch(
-        &engine,
-        request(json!({"op":"volume","room":zone,"outputID":study["outputID"],"steps":2})),
+        engine,
+        request(
+            json!({"op":"volume","room":zone,"outputID":study["outputID"],
+            "expectedVolume":study["volume"],"steps":2}),
+        ),
     )
     .await
     .unwrap();
@@ -217,29 +275,69 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         [vec!["mixer", "volume", "+5"]]
     );
     let queue = dispatch(
-        &engine,
+        engine,
         request(json!({"op":"queue","room":"roon:zone_fake_1","offset":0})),
     )
     .await
     .unwrap();
     assert_eq!(queue["items"][0]["title"], "Spring");
     assert!(queue["next"].is_null());
-    assert!(dispatch(&engine,request(json!({"op":"mark","room":"roon:zone_fake_1","profile":"other","id":"guess","shelf":"listenLater","action":"add"}))).await.is_err());
+    core.set_queue(
+        "zone_fake_1",
+        (0..153)
+            .map(|n| json!({
+                "queue_item_id": n + 1, "length": 231,
+                "one_line":{"line1":n.to_string()}, "two_line":{"line1":n.to_string(),"line2":"Trio"},
+                "three_line":{"line1":n.to_string(),"line2":"Trio","line3":"Seasons"}
+            }))
+            .collect(),
+    )
+    .await;
+    let mut offset = 0;
+    loop {
+        let page = dispatch(
+            engine,
+            request(json!({"op":"queue","room":"roon:zone_fake_1","offset":offset})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["partial"], false);
+        for row in page["items"].as_array().unwrap() {
+            assert_eq!(row["title"], offset.to_string());
+            offset += 1;
+        }
+        if page["next"].is_null() {
+            break;
+        }
+        assert_eq!(page["next"], offset);
+        assert!(!page["items"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(offset, 153);
+}
+
+async fn check_browsing(
+    engine: &StandaloneEngine,
+    core: &FakeRoonCore,
+    lms: &MockLmsServer,
+    player: &str,
+    zone: &str,
+) {
+    assert!(dispatch(engine,request(json!({"op":"mark","room":"roon:zone_fake_1","profile":"other","id":"guess","shelf":"listenLater","action":"add"}))).await.is_err());
     // An opt-in for a different core must not reveal profiles or disrupt ordinary playback.
     assert!(dispatch(
-        &engine,
+        engine,
         request(json!({"op":"profiles", "room":"roon:zone_fake_1"}))
     )
     .await
     .is_err());
     assert!(dispatch(
-        &engine,
+        engine,
         request(json!({"op":"albums","room":zone,"profile":"a1","shelf":"favorites","offset":0}))
     )
     .await
     .is_err());
     let hits = dispatch(
-        &engine,
+        engine,
         request(json!({"op":"search", "room":zone, "query":"kind of blue"})),
     )
     .await
@@ -248,12 +346,28 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     lms.clear_commands().await;
     let play =
         |room: &str, id: &str| request(json!({"op":"play", "room":room, "id":id, "enqueue":true}));
-    assert!(dispatch(&engine, play("roon:zone_fake_1", token))
+    let preview = companion_request(
+        engine,
+        json!({"op":"cue","action":"preview","room":zone,"query":"kind of blue"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["tracks"][0]["title"], "Kind of Blue");
+    // LMS scopes even a read-only global search to a player. The recorder
+    // excludes polling, not explicit catalog reads. Reject any other command.
+    let commands = lms.write_commands(player).await;
+    assert!(
+        commands.iter().all(|parts| matches!(parts.as_slice(),
+            [verb, action, ..] if verb == "globalsearch" && action == "items")),
+        "preview changed the player: {commands:?}"
+    );
+    lms.clear_commands().await;
+    assert!(dispatch(engine, play("roon:zone_fake_1", token))
         .await
         .is_err());
-    assert!(dispatch(&engine, play(&zone, "made-up")).await.is_err());
+    assert!(dispatch(engine, play(zone, "made-up")).await.is_err());
     assert!(lms.write_commands(player).await.is_empty());
-    dispatch(&engine, play(&zone, token)).await.unwrap();
+    dispatch(engine, play(zone, token)).await.unwrap();
     assert_eq!(
         lms.write_commands(player).await,
         [vec!["playlistcontrol", "cmd:add", "album_id:101"]]
@@ -261,7 +375,7 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     // Discovery works on the extension alone, not just when a native listener was selected.
     let room = "roon:zone_fake_1";
     let page = dispatch(
-        &engine,
+        engine,
         request(json!({"op":"discovery","room":room,"offset":0})),
     )
     .await
@@ -275,25 +389,28 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     assert_eq!(song["title"], "Lonely Boy");
     assert_eq!(song["artist"], "Patrick Carney, The Black Keys");
     let id = song["id"].as_str().unwrap();
-    assert!(dispatch(&engine, play(&zone, id)).await.is_err());
-    dispatch(&engine, play(room, id)).await.unwrap();
+    assert!(dispatch(engine, play(zone, id)).await.is_err());
+    dispatch(engine, play(room, id)).await.unwrap();
     assert!(core
         .browsed_titles()
         .await
         .ends_with(&["Lonely Boy".into(), "Queue".into()]));
+}
+
+async fn check_refresh(engine: &StandaloneEngine, core: &FakeRoonCore, zone: &str) {
     // A resumed phone can miss a subscription update. The ordinary four-second
     // sample stays passive; an explicit refresh must recover the new snapshot.
     core.set_zones(vec![roon_core::default_zone("zone_returned", "Kitchen")])
         .await;
-    let previous = dispatch(&engine, Request::Rooms).await.unwrap();
+    let previous = dispatch(engine, Request::Rooms).await.unwrap();
     assert!(previous
         .as_array()
         .unwrap()
         .iter()
         .any(|r| r["id"] == "roon:zone_fake_1"));
     let refresh = request(json!({"op":"refreshRoon"}));
-    assert_eq!(dispatch(&engine, refresh).await.unwrap(), "updated");
-    let current = dispatch(&engine, Request::Rooms).await.unwrap();
+    assert_eq!(dispatch(engine, refresh).await.unwrap(), "updated");
+    let current = dispatch(engine, Request::Rooms).await.unwrap();
     let current = current.as_array().unwrap();
     assert!(current
         .iter()
@@ -301,8 +418,8 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     assert!(!current.iter().any(|r| r["id"] == "roon:zone_fake_1"));
     assert!(current.iter().any(|r| r["id"] == zone));
     core.set_zones(Vec::new()).await;
-    dispatch(&engine, Request::RefreshRoon).await.unwrap();
-    let remaining = dispatch(&engine, Request::Rooms).await.unwrap();
+    dispatch(engine, Request::RefreshRoon).await.unwrap();
+    let remaining = dispatch(engine, Request::Rooms).await.unwrap();
     assert!(remaining
         .as_array()
         .unwrap()
@@ -314,11 +431,14 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
             .len(),
         1
     );
-    engine.shutdown().await;
-    core.assert_no_unhandled_requests().await;
+}
+
+async fn check_reconnect(core: &FakeRoonCore) {
+    let connection = || request(json!({"op":"roonConnection"}));
     let restored = StandaloneEngine::start(
         serde_json::from_value(json!({
-            "roon": true, "roonHost": "127.0.0.1", "roonPort": core.addr().port()
+            "roon": true, "roonHost": "127.0.0.1", "roonPort": core.addr().port(),
+            "journal":true
         }))
         .unwrap(),
     )
@@ -335,7 +455,38 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         .requests_named("com.roonlabs.registry:1/register")
         .await;
     assert_eq!(sent[2].body["token"], core.token());
+    let journal = json!({"op":"journal","room":"roon:zone_fake_1","artist":"Trio"});
+    let rows = companion_request(&restored, journal.clone()).await.unwrap();
+    assert_eq!(rows[0]["title"], "Spring");
+    assert_eq!(rows[0]["feedback"], "like");
+    companion_request(&restored, json!({"op":"clearJournal"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        companion_request(&restored, journal).await.unwrap(),
+        json!([])
+    );
+    core.set_zones(vec![roon_core::default_zone("zone_online", "Den")])
+        .await;
+    dispatch(&restored, Request::RefreshRoon).await.unwrap();
+    assert_eq!(
+        dispatch(&restored, Request::Rooms).await.unwrap()[0]["name"],
+        "Den"
+    );
+    let _hold = core.hold_registration().await;
+    core.disconnect().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dispatch(&restored, Request::Rooms)
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            restored.changes().await.unwrap();
+        }
+    })
+    .await
+    .expect("a dropped Core connection must retire the room");
     restored.shutdown().await;
-    core.stop().await;
-    lms.stop().await;
 }

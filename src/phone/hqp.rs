@@ -44,8 +44,7 @@ impl PhoneHqp {
     }
 }
 
-pub(super) async fn rooms(engine: &StandaloneEngine) -> Value {
-    let zones = engine.rooms().await;
+pub(super) async fn rooms(engine: &StandaloneEngine, zones: Vec<Zone>) -> Value {
     let Some(session) = &engine.hqp else {
         return Value::Array(zones.into_iter().map(room_view).collect());
     };

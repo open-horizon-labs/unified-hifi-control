@@ -4,7 +4,7 @@ import PhoneBridge
 import Security
 
 struct RoonConnection: Decodable, Equatable {
-    enum State: String, Decodable { case connecting, authorizing, connected }
+    enum State: String, Decodable { case connecting, authorizing, connected, offline }
     let state: State
     let server: String?
     let `extension`: String?

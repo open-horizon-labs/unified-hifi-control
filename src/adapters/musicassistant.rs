@@ -660,6 +660,10 @@ impl MusicAssistantAdapter {
     }
 
     async fn read_active_queue(&self, zone_id: &str) -> Result<Value> {
+        self.queue_window(zone_id, None).await
+    }
+
+    async fn queue_window(&self, zone_id: &str, from_current: Option<u64>) -> Result<Value> {
         let queue_id = self.queue_id_for_zone(zone_id).await?;
         let queue: Value = self
             .command("player_queues/get", Some(json!({ "queue_id": queue_id })))
@@ -669,13 +673,20 @@ impl MusicAssistantAdapter {
                 "Music Assistant active queue {queue_id} was not found"
             ));
         }
+        // Companion pages start at the playing row, not at the beginning
+        // of the already-played portion of a group queue.
+        let current = queue["current_index"].as_u64().unwrap_or(0);
+        let offset = match from_current {
+            Some(index) => current.checked_add(index).context("Invalid queue offset")?,
+            None => 0,
+        };
         let items: Value = self
             .command(
                 "player_queues/items",
                 Some(json!({
                     "queue_id": queue_id,
                     "limit": QUEUE_READ_ITEM_LIMIT,
-                    "offset": 0,
+                    "offset": offset,
                 })),
             )
             .await?;
@@ -683,6 +694,15 @@ impl MusicAssistantAdapter {
             return Err(anyhow!(
                 "Music Assistant returned non-list queue items for active queue {queue_id}"
             ));
+        }
+        if from_current.is_some() {
+            let count = queue["items"]
+                .as_u64()
+                .context("Missing Music Assistant queue size")?;
+            let remaining = count
+                .checked_sub(current)
+                .context("Invalid Music Assistant queue position")?;
+            return Ok(json!({"count":remaining, "items":items}));
         }
         Ok(json!({ "queue": queue, "items": items }))
     }
@@ -1436,6 +1456,11 @@ impl LibraryAdapter for MusicAssistantAdapter {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("Music Assistant queue operation requires zone_id"))?;
+        #[cfg(feature = "standalone")]
+        if operation == "queue_read" {
+            let offset = params["offset"].as_u64().context("Missing queue offset")?;
+            return self.queue_window(zone_id, Some(offset)).await;
+        }
         let before = self.read_active_queue(zone_id).await?;
         let queue_id = before["queue"]["queue_id"]
             .as_str()
@@ -2206,6 +2231,28 @@ mod tests {
         assert_eq!(wire["args"]["player_id"], "kitchen");
         assert_eq!(wire["args"]["volume_level"], 55);
         assert!(wire.get("token").is_none());
+    }
+
+    #[cfg(feature = "standalone")]
+    #[tokio::test]
+    async fn companion_queue_paging_starts_at_current_even_for_a_grouped_room() {
+        let (config, state, server) = mock_musicassistant_server().await;
+        let adapter = MusicAssistantAdapter::new(crate::bus::create_bus(), config).unwrap();
+        for offset in [0, 100, 200] {
+            let page = adapter
+                .content(
+                    "queue_read",
+                    &json!({"zone_id":"musicassistant:sonos-kitchen","offset":offset}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page["count"], 231);
+            let requests = state.requests.lock().unwrap();
+            let args = &requests.last().unwrap().body["args"];
+            assert_eq!(args["queue_id"], "group-living-room");
+            assert_eq!(args["offset"], offset + 3);
+        }
+        server.abort();
     }
 
     #[tokio::test]

@@ -59,6 +59,8 @@ pub struct ZoneAggregator {
     adapter_errors: Arc<RwLock<HashMap<String, String>>>,
     observed_playback: PlaybackObservationHistory,
     roon_native_write_grant: watch::Sender<Option<CancellationToken>>,
+    #[cfg(feature = "standalone")]
+    companion_updates: Option<watch::Sender<()>>,
     bus: SharedBus,
 }
 
@@ -181,7 +183,23 @@ impl ZoneAggregator {
             adapter_errors: Arc::new(RwLock::new(HashMap::new())),
             observed_playback,
             roon_native_write_grant: watch::Sender::new(None),
+            #[cfg(feature = "standalone")]
+            companion_updates: None,
             bus,
+        }
+    }
+
+    /// Private invalidation for projections that have no authoritative public bus event.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn with_companion_updates(mut self, updates: watch::Sender<()>) -> Self {
+        self.companion_updates = Some(updates);
+        self
+    }
+
+    #[cfg(feature = "standalone")]
+    fn notify_companion(&self) {
+        if let Some(updates) = &self.companion_updates {
+            updates.send_modify(|_| {});
         }
     }
 
@@ -454,6 +472,8 @@ impl ZoneAggregator {
                             Some((zone_ids, summary, volume, volume_changed))
                         }
                     };
+                    #[cfg(feature = "standalone")]
+                    self.notify_companion();
                     if let Some((zone_ids, summary, volume, volume_changed)) = announcements {
                         if let (true, Some(control)) = (volume_changed, volume.as_ref()) {
                             // Compatibility hint for consumers that match volume by output id
@@ -488,6 +508,8 @@ impl ZoneAggregator {
                             (!zone_ids.is_empty()).then_some((zone_ids, summary))
                         }
                     };
+                    #[cfg(feature = "standalone")]
+                    self.notify_companion();
                     if let Some((zone_ids, summary)) = announcement {
                         self.bus.publish(BusEvent::LinkedDeviceChanged {
                             zone_ids,
@@ -733,6 +755,8 @@ impl ZoneAggregator {
             announcements.sort_by(|a, b| a.0.cmp(&b.0));
             announcements
         };
+        #[cfg(feature = "standalone")]
+        self.notify_companion();
         for (zone_id, device, volume_control) in announcements {
             self.bus.publish(BusEvent::LinkedDeviceChanged {
                 zone_ids: vec![zone_id],
@@ -937,6 +961,8 @@ impl ZoneAggregator {
         );
         let mut changed_zones = Vec::new();
         let mut removed_zones = Vec::new();
+        #[cfg(feature = "standalone")]
+        let mut supplemental_changed = false;
         for ProjectionEntry { key, payload } in update.entries {
             match &payload {
                 ProjectionPayload::RoonHistory(_) => {
@@ -1126,6 +1152,13 @@ impl ZoneAggregator {
                     }
                     continue;
                 }
+                #[cfg(feature = "standalone")]
+                ProjectionPayload::RoonSupplemental(_) if key == PROJECTION_KEY => {
+                    supplemental_changed |= aggregate
+                        .projection_entries
+                        .get(PROJECTION_KEY)
+                        .is_none_or(|(_, previous)| previous != &payload);
+                }
                 ProjectionPayload::Marker(_) | ProjectionPayload::RoonSupplemental(_) => {}
             }
             aggregate
@@ -1133,6 +1166,10 @@ impl ZoneAggregator {
                 .insert(key, (revision, payload));
         }
         drop(aggregate);
+        #[cfg(feature = "standalone")]
+        if supplemental_changed {
+            self.notify_companion();
+        }
         // Reliable projection is the canonical mutation lane. Existing in-app bus consumers still
         // receive notifications, but only after the aggregator has committed the complete state
         // they subsequently re-read. Its own subscriber sees idempotent partial updates; it is
@@ -2083,6 +2120,72 @@ mod tests {
 mod device_configuration_order_tests {
     use super::*;
     use crate::devices::{links::DeviceLinkStore, service::DeviceService};
+
+    #[cfg(feature = "standalone")]
+    #[tokio::test(start_paused = true)]
+    async fn companion_device_invalidation_waits_for_projection_commit() {
+        let bus = crate::bus::create_bus();
+        let (updates, mut changes) = watch::channel(());
+        let aggregator = Arc::new(ZoneAggregator::new(bus).with_companion_updates(updates));
+        let gate = aggregator.state.write().await;
+        let zone_id = "roon:kitchen";
+        let device_id = DeviceId::new("marantz", "FAKEDEVICE").unwrap();
+        let link = DeviceLink {
+            zone_id: zone_id.into(),
+            device_id,
+            source_id: None,
+        };
+        let installing = tokio::spawn({
+            let aggregator = aggregator.clone();
+            let link = link.clone();
+            async move {
+                aggregator
+                    .install_device_configuration(vec![link], HashMap::new())
+                    .await;
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), changes.changed())
+                .await
+                .is_err()
+        );
+        drop(gate);
+        tokio::time::timeout(std::time::Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(aggregator.get_device_link(zone_id).await, Some(link));
+        installing.await.unwrap();
+    }
+
+    #[cfg(feature = "standalone")]
+    #[tokio::test]
+    async fn companion_notices_private_roon_changes_but_not_stale_updates() {
+        let (updates, mut changes) = watch::channel(());
+        let aggregator =
+            ZoneAggregator::new(crate::bus::create_bus()).with_companion_updates(updates);
+        let status = RoonSupplementalObservation::AwaitingPairedCore;
+        let update = ProjectionUpdate {
+            source: ProjectionSource {
+                adapter: "roon".into(),
+                instance: Some("supplemental".into()),
+                epoch: 1,
+            },
+            sequence: 1,
+            kind: ProjectionKind::Snapshot,
+            caused_by: None,
+            entries: vec![ProjectionEntry {
+                key: PROJECTION_KEY.into(),
+                payload: ProjectionPayload::RoonSupplemental(Some(status.clone())),
+            }],
+        };
+        aggregator.commit_reliable_projection(update.clone()).await;
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(aggregator.roon_supplemental().await, Some(status));
+        let _ = changes.borrow_and_update();
+        aggregator.commit_reliable_projection(update).await;
+        assert!(!changes.has_changed().unwrap());
+    }
 
     /// Persist/apply is one configuration operation. A later edit must not
     /// save another document while the earlier one is waiting for projection.
