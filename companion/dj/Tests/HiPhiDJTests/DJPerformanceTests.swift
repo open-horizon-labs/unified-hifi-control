@@ -24,6 +24,46 @@ final class DJPerformanceTests: XCTestCase {
         XCTAssertEqual(player.queue.last?.artist, "Guest")
     }
 
+    func testOpenerCanStartWithoutGivingDJControlOfTheRestOfTheQueue() async {
+        let player = PerformanceRig()
+        player.keepTail = true
+        player.queue = [player.foreign]
+        let set = DJPerformance(director: player)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy"])
+        XCTAssertEqual(player.queue, [player.foreign])
+        XCTAssertFalse(set.active)
+        XCTAssertTrue(set.trace.report.contains("Playback confirmed"))
+        XCTAssertFalse(set.trace.report.contains("Stopped"))
+        XCTAssertTrue(set.notice?.contains(player.foreign.title) == true)
+    }
+
+    func testTroubleChoosingNextDoesNotSoundLikeTheFirstSongFailed() async {
+        let player = PerformanceRig()
+        let set = DJPerformance(director: player)
+        player.moreError = URLError(.cannotConnectToHost)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy", "choose more"])
+        XCTAssertEqual(player.current.title, rock.title)
+        XCTAssertTrue(set.notice?.contains("next") == true)
+        XCTAssertFalse(set.active)
+        XCTAssertTrue(set.trace.report.contains("Playback confirmed"))
+        XCTAssertTrue(set.trace.report.contains(player.moreError!.localizedDescription))
+    }
+
+    func testUnexpectedReplyAfterAddingNextDoesNotStopTheSetOrDuplicateTheSong() async {
+        let player = PerformanceRig()
+        let set = DJPerformance(director: player)
+        player.uncertainQueue = true
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy", "choose more", "queue Tick Tick Boom"])
+        XCTAssertEqual(player.queue.map(\.title), ["Tick Tick Boom"])
+        XCTAssertEqual(set.next?.title, "Tick Tick Boom")
+        XCTAssertTrue(set.trace.report.contains("Queue confirmed"))
+        XCTAssertTrue(set.trace.report.contains("Unexpected menu"))
+        XCTAssertNil(set.notice)
+    }
+
     func testPlayNowTakesOverExistingQueueButQuestionsAndPreviewsNeverWrite() async {
         let player = PerformanceRig()
         let set = DJPerformance(director: player)
@@ -286,6 +326,181 @@ final class DJPerformanceTests: XCTestCase {
         XCTAssertFalse(set.active)
     }
 
+    func testSeasonalStyleUsesActualRoomChoicesInsteadOfTheCurrentTrackOrAnInventedTitle() async throws {
+        let player = PerformanceRig()
+        let request = "Pink type music but seasonal"
+        let song = DJTrack(id: "roon:den|private", title: "Underneath the Tree", artist: "Kelly Clarkson",
+                           album: "Wrapped in Red", genre: "Holiday Pop")
+        player.results = { term in
+            term == "Kelly Clarkson" ? [
+                DJTrack(id: "album", title: "Wrapped in Red", artist: song.artist, kind: "album"),
+                DJTrack(id: "wrong", title: "Because of You", artist: song.artist),
+                song
+            ] : []
+        }
+        let generator = ScriptedGenerator(
+            #"{"intent":"play","change":"similar","direction":"P!nk","energy":"","avoid":[],"count":1,"title":"Pink","artist":"P!nk","searches":["roon:den|private","Kelly Clarkson"]}"#,
+            #"{"title":"Holiday Lights","artist":"P!nk"}"#,
+            #"{"number":2}"#)
+        let set = DJPerformance(model: LocalDJ(source: .onDevice(name: "Gemma", generator: generator)))
+        await set.request(" " + request, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Underneath the Tree"])
+        XCTAssertEqual(player.current, song)
+        XCTAssertFalse(player.queries.contains(where: { $0.contains("private") || $0 == request }))
+        XCTAssertEqual(generator.requests.last?.schema, DJSchema.library)
+        for call in generator.requests.dropFirst() {
+            let rows = try JSONDecoder().decode([[String]].self, from: Data(call.prompt.utf8))
+            XCTAssertTrue(rows.contains(["request", request]))
+            XCTAssertTrue(rows.contains { $0.first == "month" && $0.count == 2 })
+            XCTAssertFalse(call.prompt.contains("Bromley"))
+            XCTAssertFalse(call.prompt.contains("private"))
+        }
+    }
+
+    func testSeasonalCueSurvivesLiteralModelSearchAndAnAvailableButOffBriefGuess() async {
+        let player = PerformanceRig()
+        let piano = DJTrack(id: "piano", title: "River Flows in You", artist: "Yiruma", genre: "Piano")
+        let holiday = DJTrack(id: "holiday", title: "Christmas Wrapping", artist: "The Waitresses", genre: "New Wave")
+        player.results = { term in
+            if term.contains("Yiruma") { return [piano] }
+            return term == "Christmas" ? [holiday] : []
+        }
+        let model = LocalDJ(direct: { _ in
+            DJChange(direction: "Avril type music", energy: "empty", count: 1, searches: ["avril music december"])
+        }, suggest: { _, _ in [DJRecording(piano)] }, choose: { prompt in
+            let rows = try JSONDecoder().decode([[String]].self, from: Data(prompt.utf8))
+            return rows.first(where: { $0.contains(holiday.title) }).flatMap { Int($0[0]) } ?? 0
+        })
+        let set = DJPerformance(model: model)
+        await set.request("Avril type music but seasonal for December", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Christmas Wrapping"])
+    }
+
+    func testStyleReferenceSearchWorksEvenWhenModelSuggestsNothing() async {
+        let player = PerformanceRig()
+        let track = DJTrack(id: "good", title: "Sweetest Taboo", artist: "Sade")
+        player.results = { term in term == "Sade" ? [track] : [] }
+        let model = LocalDJ(direct: { _ in DJChange(change: .similar, direction: "Sophisticated pop", count: 1) },
+                            suggest: { _, _ in [] }, choose: { _ in 1 })
+        let set = DJPerformance(model: model)
+        await set.request("Play some Sade-style music, but slower", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Sweetest Taboo"])
+    }
+
+    func testAnEnergyCorrectionKeepsBothPartsOfAStyleRequestButAReplacementDoesNot() async throws {
+        let player = PerformanceRig()
+        var changes = [DJChange(direction: "Holiday pop"), DJChange(change: .adjust, energy: "Faster"),
+                       DJChange(direction: "Jazz")]
+        var proposals = [String]()
+        let model = LocalDJ(direct: { _ in changes.removeFirst() }, suggest: { prompt, _ in
+            proposals.append(prompt)
+            return []
+        })
+        var prior: DJBrief?
+        for text in ["Blondie type music for Christmas", "Faster", "Switch to jazz"] {
+            prior = try await model.plan(text, previous: prior, room: player.room, history: [], preferences: "").brief
+        }
+        XCTAssertTrue(proposals[1].contains("Blondie"))
+        XCTAssertTrue(proposals[1].contains("Christmas"))
+        XCTAssertFalse(proposals[2].contains("Blondie"))
+        XCTAssertFalse(proposals[2].contains("Christmas"))
+    }
+
+    func testLiteralSongCalledEmptyStillRequiresThatRecording() async {
+        let player = PerformanceRig()
+        player.catalog = [DJTrack(id: "other", title: "Stupid Girl", artist: "Garbage")]
+        let generator = ScriptedGenerator(
+            #"{"intent":"play","change":"replace","direction":"","energy":"empty","avoid":[],"count":1,"title":"Empty","artist":"Garbage","searches":[]}"#)
+        let set = DJPerformance(model: LocalDJ(source: .onDevice(name: "Gemma", generator: generator)))
+        await set.request("Play Empty by Garbage", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertTrue(set.notice?.contains("Empty") == true)
+        XCTAssertEqual(generator.requests.count, 1)
+    }
+
+    func testCatalogRecoveryKeepsPreviewReadOnlyAndCanFillAFiniteQueueWithoutRepeats() async {
+        for preview in [true, false] {
+            let player = PerformanceRig()
+            let start = player.current
+            player.queue = [player.foreign]
+            let ballad = DJTrack(id: "ballad", title: "A Case of You", artist: "Joni Mitchell")
+            let next = DJTrack(id: "next", title: "River", artist: "Joni Mitchell")
+            player.results = { term in term == "Joni Mitchell" ? [ballad, next] : [] }
+            let model = LocalDJ(direct: { _ in DJChange(direction: "Joni Mitchell", count: 2) },
+                                suggest: { _, _ in [] }, choose: { _ in 1 })
+            let set = DJPerformance(model: model)
+            await set.request("Queue two quiet Joni Mitchell songs", in: player.room, history: [], preferences: "",
+                              player: player, previewOnly: preview).value
+            XCTAssertEqual(player.current, start)
+            XCTAssertEqual(preview ? set.preview : Array(player.queue.dropFirst()), [ballad, next])
+            XCTAssertEqual(player.log, preview ? [] : ["queue A Case of You", "queue River"])
+            XCTAssertEqual(player.queue.first, player.foreign)
+            XCTAssertFalse(set.active)
+        }
+    }
+
+    func testCatalogRecoveryUsesNearMissesAndReachesPastContextWindowWithoutRelaxingVetoes() async {
+        let player = PerformanceRig()
+        let skipped = DJTrack(id: "", title: "Skip", artist: "The Black Keys")
+        let history = [DJEvent(date: Date(), roomID: player.room.id, track: skipped, feedback: .skip)]
+        player.queue = [player.foreign]
+        let track = DJTrack(id: "good", title: "Gold on the Ceiling", artist: rock.artist)
+        player.results = { [current = player.current, guest = player.foreign] term in
+            guard term == self.rock.title else { return [] }
+            return [
+                current, guest,
+                DJTrack(id: "roon:den|skipped", title: skipped.title, artist: "Writer, The Black Keys"),
+                DJTrack(id: "other", title: "Dance", artist: "Band", genre: "Electronic Dance Music"),
+                DJTrack(id: "tribute", title: self.rock.title, artist: self.rock.artist, album: "Karaoke"),
+                DJTrack(id: "bad", title: "Wrong", artist: "Someone Else"), track
+            ]
+        }
+        var sizes = [Int]()
+        let model = LocalDJ(direct: { _ in DJChange(direction: "Rock", avoid: ["EDM"], count: 1) },
+                            suggest: { _, _ in [self.rock] }, choose: { prompt in
+            let rows = try JSONDecoder().decode([[String]].self, from: Data(prompt.utf8)).filter { Int($0[0]) != nil }
+            sizes.append(rows.count)
+            if rows.count > 1 { throw DJContextOverflow() }
+            return rows.first?.contains(track.title) == true ? 1 : 0
+        })
+        let set = DJPerformance(model: model)
+        await set.request(cue, in: player.room, history: history, preferences: "", player: player).value
+        XCTAssertEqual(sizes, [2, 1, 1])
+        XCTAssertEqual(player.current, track)
+        XCTAssertEqual(player.queries.filter { $0 == self.rock.title }.count, 1)
+    }
+
+    func testRecoveryNeverGuessesOnAbstentionOutOfRangeOrAnExplicitRecording() async {
+        for number in [0, -1, 2, Int.max, 1] {
+            let player = PerformanceRig()
+            player.catalog = [player.foreign]
+            let exact = number == 1
+            var ranked = false
+            let model = LocalDJ(direct: { _ in DJChange(direction: "Rock", count: 1, named: exact ? self.rock : nil) },
+                                suggest: { _, _ in [self.rock] }, choose: { _ in ranked = true; return number })
+            let set = DJPerformance(model: model)
+            await set.request(exact ? "Play Lonely Boy by The Black Keys" : cue, in: player.room,
+                              history: [], preferences: "", player: player).value
+            XCTAssertEqual(ranked, !exact)
+            XCTAssertTrue(player.log.isEmpty)
+            XCTAssertNotNil(set.notice)
+        }
+    }
+
+    func testQueueChangeDuringCatalogRankingVetoesTheWrite() async {
+        let player = PerformanceRig()
+        player.catalog = [DJTrack(id: "valid", title: "Little Black Submarines", artist: rock.artist)]
+        let model = LocalDJ(direct: { _ in DJChange(direction: "Rock", count: 1) },
+                            suggest: { _, _ in [self.rock] }, choose: { _ in
+            player.queue.append(player.foreign)
+            return 1
+        })
+        let set = DJPerformance(model: model)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.queue, [player.foreign])
+        XCTAssertTrue(player.log.isEmpty)
+    }
+
     func testUnresolvableTrackNeverSubstitutesFirstSearchHitOrRepeatsWrite() async {
         let player = PerformanceRig()
         let set = DJPerformance(director: player)
@@ -322,12 +537,15 @@ final class DJPerformanceTests: XCTestCase {
         }
         return page
     }
-    func rank(_ prompt: String) async throws -> Int { XCTFail(); return 0 }
+    func rank(_ prompt: String, matching: Bool) async throws -> Int { XCTFail(); return 0 }
     let foreign = DJTrack(id: "guest", title: "Other", artist: "Guest")
     var current = DJTrack(id: "", title: "Bromley", artist: "Joy Orbison / Overmono")
     var queue = [DJTrack]()
     var playing = true
     var readable = true
+    var keepTail = false
+    var moreError: Error?
+    var uncertainQueue = false
     var log = [String]()
     var startSearch: (() -> Void)?
     var searchContinuation: CheckedContinuation<Void, Never>?
@@ -342,26 +560,42 @@ final class DJPerformanceTests: XCTestCase {
     func upcoming(in room: DJRoom) async throws -> [DJTrack]? { readable ? queue : nil }
     func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
         log.append((enqueue ? "queue " : "play ") + track.title)
-        if enqueue { queue.append(track) } else { current = track; queue = []; playing = true }
+        if enqueue {
+            queue.append(track)
+            if uncertainQueue {
+                throw DJError("Check the queue.", playerReply: "Unexpected menu", unconfirmedWrite: true)
+            }
+        } else {
+            current = track
+            if !keepTail { queue = [] }
+            playing = true
+        }
     }
     func control(_ action: DJAction, in room: DJRoom) async throws { XCTFail() }
-    func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] { catalog }
+    var queries = [String]()
+    var results: ((String) -> [DJTrack])?
+    func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] {
+        XCTAssertEqual(room.id, self.room.id)
+        queries.append(query)
+        if let startSearch { await withCheckedContinuation { searchContinuation = $0; startSearch() } }
+        if unavailable { return [] }
+        return results?(query) ?? catalog
+    }
     func plan(_ request: String, previous: DJBrief?, room: DJRoom, history: [DJEvent], preferences: String) async throws -> DJPlan {
         receivedBrief = previous?.summary
         let blues = request.hasPrefix("Actually") || request.hasPrefix("Show me")
         let track = blues ? DJRecording(title: "Blue", artist: "Joni Mitchell") : DJRecording(title: "Lonely Boy", artist: "The Black Keys")
+        catalog = [DJTrack(id: track.title, title: track.title, artist: track.artist)]
         return DJPlan(brief: DJBrief(summary: blues ? "Blues" : "Energetic rock"),
                       intent: request.contains("?") ? .question : request.hasPrefix("Show me") ? .preview : .play,
                       recordings: [track], continuous: !blues, count: blues ? 1 : nil)
     }
-    func resolve(_ recording: DJRecording, for plan: DJPlan, room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> DJTrack? {
-        if let startSearch { await withCheckedContinuation { searchContinuation = $0; startSearch() } }
-        if unavailable { return nil }
-        return DJTrack(id: recording.title, title: recording.title, artist: recording.artist)
-    }
     func more(for plan: DJPlan, room: DJRoom, history: [DJEvent], excluding: [DJTrack]) async throws -> [DJRecording] {
         log.append("choose more")
-        return current.title == "Lonely Boy" ? [DJRecording(title: "Tick Tick Boom", artist: "The Hives")] : [DJRecording(title: "Have Love Will Travel", artist: "The Sonics")]
+        if let moreError { throw moreError }
+        let next = current.title == "Lonely Boy" ? DJRecording(title: "Tick Tick Boom", artist: "The Hives") : DJRecording(title: "Have Love Will Travel", artist: "The Sonics")
+        catalog = [DJTrack(id: next.title, title: next.title, artist: next.artist)]
+        return [next]
     }
     func ask(_ question: String, about track: DJTrack, facts: [String]) async throws -> String { "A recording credit" }
 }

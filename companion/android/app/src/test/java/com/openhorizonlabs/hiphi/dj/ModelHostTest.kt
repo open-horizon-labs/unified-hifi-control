@@ -249,16 +249,19 @@ class ModelHostTest {
     @Test
     fun providerChangeDiscardsAnAnswerAlreadyQueuedForDelivery() = runBlocking {
         val requests = ModelRequests()
+        val release = CompletableDeferred<Unit>()
         val completed = CountDownLatch(1)
         val reply = async(start = CoroutineStart.UNDISPATCHED) {
             runCatching {
                 requests.run(ModelChoice.Gemma) {
                     coroutineContext[Job]!!.invokeOnCompletion { completed.countDown() }
+                    release.await()
                     "answer"
                 }
             }.exceptionOrNull()?.message
         }
-        // Hold the caller's event loop so the worker finishes but its reply cannot yet be delivered.
+        // UNDISPATCHED has suspended in work.await(). Only now may the worker finish.
+        release.complete(Unit)
         assertTrue(completed.await(5, TimeUnit.SECONDS))
         requests.stop("The model changed.")
         assertEquals("The model changed.", withTimeout(5_000) { reply.await() })
@@ -267,15 +270,18 @@ class ModelHostTest {
     @Test
     fun withdrawingPermissionDiscardsAProviderFailureQueuedForDelivery() = runBlocking {
         val requests = ModelRequests()
+        val release = CompletableDeferred<Unit>()
         val completed = CountDownLatch(1)
         val error = async(start = CoroutineStart.UNDISPATCHED) {
             runCatching {
                 requests.run(ModelChoice.Sol) {
                     coroutineContext[Job]!!.invokeOnCompletion { completed.countDown() }
+                    release.await()
                     throw ModelFailure("Original service error.")
                 }
             }.exceptionOrNull()?.message
         }
+        release.complete(Unit)
         assertTrue(completed.await(5, TimeUnit.SECONDS))
         requests.stop("Permission withdrawn.") { it.remote }
         assertEquals("Permission withdrawn.", withTimeout(5_000) { error.await() })

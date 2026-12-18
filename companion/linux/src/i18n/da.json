@@ -1,9 +1,16 @@
 {
+  "%1 Favorites": "Favoritter i %1",
   "Back": "Tilbage",
   "Cancel": "Annuller",
+  "Changes shared LMS Favorites and your DJ likes.": "Ændrer fælles favoritter i LMS og dine likes i DJ.",
+  "Changes your Roon Favorites and DJ likes.": "Ændrer dine favoritter i Roon og dine likes i DJ.",
+  "Checking %1…": "Tjekker %1…",
   "Connect": "Opret forbindelse",
   "Conversation": "Samtale",
+  "Couldn’t confirm %1 Favorites. Refresh and try again.": "Kunne ikke bekræfte favoritter i %1. Opdater, og prøv igen.",
   "Keyboard shortcuts": "Tastaturgenveje",
+  "Like in %1": "Like i %1",
+  "Only changes DJ likes on this computer.": "Ændrer kun dine likes i DJ på denne computer.",
   "Open settings": "Åbn indstillinger",
   "Pause": "Sæt på pause",
   "Play": "Afspil",
@@ -13,5 +20,8 @@
   "Settings": "Indstillinger",
   "Setup needed": "Kræver opsætning",
   "Sign in with ChatGPT": "Log ind med ChatGPT",
+  "This ends the DJ set and clears this journal, including hidden entries and feedback. It keeps your DJ likes and your players’ favorites and history.": "Dette afslutter DJ-sættet og rydder journalen, også skjulte poster og feedback. Dine likes i DJ og dine afspilleres favoritter og historik bevares.",
+  "This track is banned in Roon.": "Dette nummer er blokeret i Roon.",
+  "Unlike in %1": "Fjern like i %1",
   "What should we play?": "Hvad skal vi høre?"
 }

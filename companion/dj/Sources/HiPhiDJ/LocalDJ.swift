@@ -65,6 +65,7 @@ public final class LocalDJ {
         let question = DJPlan(brief: previous ?? DJBrief(summary: ""), intent: .question, recordings: [])
         if readOnly == .question { return question }
         let input = DJProgram.key(text)
+        var cue = DJMusicCue(text, month: Date().formatted(.dateTime.month(.wide).locale(Locale(identifier: "en_US"))))
         let change: DJChange
         switch input {
         case "more like this":
@@ -74,7 +75,7 @@ public final class LocalDJ {
         case "surprise me":
             change = DJChange(change: .surprise)
         default:
-            var rows = [["request", text]]
+            var rows = cue.rows
             if let previous { rows.append(["previous", previous.summary] + previous.exclusions) }
             if let track = room.current, input.contains(#/\b(this|that|it|more|less|slower|faster)\b/#) {
                 rows.append(["current", track.artist, track.title, track.genre ?? ""])
@@ -92,7 +93,11 @@ public final class LocalDJ {
             }
         }
         guard room.canSearch else { throw DJError("Choose a room that supports music search.") }
-        let brief = change.brief(for: text, previous: previous, current: room.current)
+        var brief = change.brief(for: text, previous: previous, current: room.current)
+        if change.change == .adjust, let prior = brief.cue {
+            cue.adjust(prior, avoiding: brief.exclusions)
+        }
+        brief.cue = cue
         DJTrace.record("Interpreted request", [intent.rawValue, change.change.rawValue, change.energy, change.direction]
             .filter { !$0.isEmpty }.joined(separator: " · "))
         if input == "surprise me", room.id.hasPrefix("roon:") {
@@ -106,7 +111,12 @@ public final class LocalDJ {
             }
         }
 
-        let named = change.named.flatMap { DJProgram.contains(text, $0.title) ? $0 : nil }
+        let named = change.named.flatMap { song -> DJRecording? in
+            guard DJProgram.contains(text, song.title) else { return nil }
+            if let reference = cue.reference, DJProgram.contains(reference, song.title),
+               !DJProgram.contains(text, "\(song.title) by") { return nil }
+            return song
+        }
         if let named, DJProgram.contains(text, "\(named.title) by"),
            !DJProgram.contains(text, "\(named.title) by \(named.artist)") {
             throw DJError("I couldn’t match that artist to the song. Check the title and artist or use Search.")
@@ -120,8 +130,10 @@ public final class LocalDJ {
             recordings = try await picks(brief: brief, room: room, history: history, preferences: preferences,
                                          excluding: [], first: true)
         }
-        return DJPlan(brief: brief, intent: intent, recordings: recordings, count: count,
-                      named: named, preferences: preferences)
+        var plan = DJPlan(brief: brief, intent: intent, recordings: recordings, count: count,
+                          named: named, preferences: preferences)
+        plan.searches = change.searches
+        return plan
     }
 
     public func more(for plan: DJPlan, room: DJRoom, history: [DJEvent],
@@ -163,29 +175,12 @@ public final class LocalDJ {
 
     public func resolve(_ recording: DJRecording, for plan: DJPlan, room: DJRoom, history: [DJEvent],
                         player: any DJPlayer) async throws -> DJTrack? {
-        try Task.checkCancellation()
-        guard room.canSearch else { throw DJError("Choose a room that supports music search.") }
-        let selection = DJSelection(brief: plan.brief, room: room, history: history)
-        guard plan.intent != .question, selection.allows(recording, named: plan.named),
-              let queries = try? DJProgram.searchTerms(["\(recording.artist) \(recording.title)", recording.title]) else {
-            return nil
-        }
-        for query in queries {
-            let results = try await player.search(query, in: room)
-            try Task.checkCancellation()
-            DJTrace.record("Search · \(room.name)", "“\(query)” · matches: \(results.count)")
-            for result in results {
-                let reason = selection.rejection(result, recording: recording)
-                DJTrace.record(reason ?? "Matched", "\(result.title) — \(result.artist)")
-                if reason == nil { return result }
-            }
-        }
-        return nil
+        try await DJCatalog(plan: plan, room: room, history: history, player: player).exact(recording)
     }
 
-    func rank(_ prompt: String) async throws -> Int {
+    func rank(_ prompt: String, matching: Bool) async throws -> Int {
         if let choose { return try await choose(prompt) }
-        return try await source.libraryChoice(prompt)
+        return try await source.libraryChoice(prompt, matching: matching)
     }
 
     public func ask(_ question: String, about track: DJTrack, facts: [String]) async throws -> String {

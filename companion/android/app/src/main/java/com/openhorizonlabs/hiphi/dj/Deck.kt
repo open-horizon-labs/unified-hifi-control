@@ -32,12 +32,16 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -281,7 +285,7 @@ fun Transport(dj: DJSession) {
     val track = room.optJSONObject("current")
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (track != null) Progress(dj, room, track)
-        Buttons(dj, room, track)
+        Buttons(dj, room)
         Volume(dj, room)
     }
 }
@@ -354,7 +358,7 @@ private fun Progress(dj: DJSession, room: JSONObject, track: JSONObject) {
 }
 
 @Composable
-private fun Buttons(dj: DJSession, room: JSONObject, track: JSONObject?) {
+private fun Buttons(dj: DJSession, room: JSONObject) {
     val playing = room.optBoolean("playing")
     val skip = room.optBoolean("canSkip")
     val blocked = !dj.running || dj.transportPending
@@ -364,7 +368,7 @@ private fun Buttons(dj: DJSession, room: JSONObject, track: JSONObject?) {
         if (dj.roomId == roomId && dj.epoch == epoch) dj.transport(action)
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (track != null) key(roomId, epoch, trackKey(track)) { Feedback(dj, track, Modifier.weight(1f)) }
+        dj.trackFeedback?.let { target -> key(target) { Feedback(dj, target, Modifier.weight(1f)) } }
         Control(Icons.Filled.SkipPrevious, "Previous", !skip || blocked, Modifier.weight(1f)) { transport("previous") }
         Control(
             if (playing) Icons.Filled.PauseCircle else Icons.Filled.PlayCircle,
@@ -389,33 +393,60 @@ private fun Control(
     }
 }
 
-private val feedbackChoices = listOf(
-    Triple("Like", Icons.Filled.ThumbUp, "like"),
-    Triple("Dislike", Icons.Filled.ThumbDown, "dislike"),
-    Triple("Mark as skipped", Icons.Filled.SkipNext, "skip"),
-)
+internal val Favorite?.icon: ImageVector
+    get() = when (this?.action) {
+        "profile" -> Icons.Filled.Person
+        "retry" -> Icons.Filled.Refresh
+        "unlike" -> Icons.Filled.Favorite
+        else -> if (this == null) Icons.Filled.ThumbUp else Icons.Filled.FavoriteBorder
+    }
 
 @Composable
-private fun Feedback(dj: DJSession, track: JSONObject, modifier: Modifier) {
+private fun Feedback(dj: DJSession, target: TrackFeedback, modifier: Modifier) {
     var open by remember { mutableStateOf(false) }
-    val roomId = dj.roomId
-    val epoch = dj.epoch
+    val favorite = target.favorite
+    val action = if (favorite == null) "like" else favorite.action
+    fun send(value: String) {
+        open = false
+        dj.feedback(target, favorite, value)
+    }
     Box(modifier, contentAlignment = Alignment.Center) {
-        IconButton(onClick = { open = true }, modifier = Modifier.size(touch)) {
-            Icon(Icons.Filled.ThumbsUpDown, "DJ feedback", Modifier.size(24.dp))
+        IconButton(onClick = { open = true }, modifier = Modifier.size(touch).semantics {
+            if (favorite != null) stateDescription = favorite.issue.ifBlank { favorite.label }
+        }) {
+            when (favorite?.saved) {
+                true -> Icon(Icons.Filled.Favorite, "DJ feedback", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                false -> Icon(Icons.Filled.FavoriteBorder, "DJ feedback", Modifier.size(24.dp))
+                null -> Icon(Icons.Filled.ThumbsUpDown, "DJ feedback", Modifier.size(24.dp))
+            }
         }
         PaneMenu(expanded = open, onDismissRequest = { open = false }) {
-            for ((text, icon, value) in feedbackChoices) DropdownMenuItem(
-                text = { Text(text) }, leadingIcon = { Icon(icon, null) },
-                onClick = {
-                    open = false
-                    if (dj.roomId == roomId && dj.epoch == epoch &&
-                        track.sameRecording(dj.room?.optJSONObject("current"))
-                    ) dj.feedback(value, track)
-                },
+            if (favorite != null && favorite.issue.isNotBlank() && action != "profile") Text(
+                favorite.issue, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).width(220.dp),
+            )
+            DropdownMenuItem(
+                text = { Text(favorite?.label ?: "Like in DJ") }, leadingIcon = { Icon(favorite.icon, null) },
+                enabled = !dj.busy && action != null, onClick = { if (action != null) send(action) },
+            )
+            if (favorite?.service == "Roon" && action == "retry") DropdownMenuItem(
+                text = { Text("Choose a Roon profile") }, leadingIcon = { Icon(Icons.Filled.Person, null) },
+                enabled = !dj.busy, onClick = { send("profile") },
+            )
+            DropdownMenuItem(
+                text = { Text("Dislike in DJ") }, leadingIcon = { Icon(Icons.Filled.ThumbDown, null) },
+                enabled = !dj.busy, onClick = { send("dislike") },
+            )
+            DropdownMenuItem(
+                text = { Text("Mark as skipped in DJ") }, leadingIcon = { Icon(Icons.Filled.SkipNext, null) },
+                enabled = !dj.busy, onClick = { send("skip") },
             )
             Text(
-                "Saved on this device. Doesn’t change your library.",
+                when (favorite?.service) {
+                    "LMS" -> "LMS Favorites are shared. DJ feedback stays on this device."
+                    "Roon" -> "Likes use your Roon profile. DJ feedback stays on this device."
+                    else -> "Saved on this device only."
+                },
                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp).width(220.dp),
             )

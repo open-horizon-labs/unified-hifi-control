@@ -2,6 +2,7 @@
 #include "agent.h"
 #include "companion.h"
 #include "embedded.h"
+#include "favorite.h"
 #include "hqp.h"
 #include "music.h"
 #include "taste.h"
@@ -38,7 +39,12 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList revisions READ revisionList NOTIFY changed)
     Q_PROPERTY(QVariantMap track MEMBER track WRITE setTrack NOTIFY changed)
     Q_PROPERTY(QString trackRevision MEMBER trackRevision NOTIFY changed)
-    Q_PROPERTY(bool liked MEMBER liked NOTIFY changed)
+    Q_PROPERTY(bool liked READ displayedLike NOTIFY changed)
+    Q_PROPERTY(QString likeRevision READ likeRevision NOTIFY changed)
+    Q_PROPERTY(QString likeProvider READ likeProvider NOTIFY changed)
+    Q_PROPERTY(QString likeError READ likeError NOTIFY changed)
+    Q_PROPERTY(bool likePending READ likePending NOTIFY changed)
+    Q_PROPERTY(bool canRate READ canRate NOTIFY changed)
     Q_PROPERTY(bool canNext READ canNext NOTIFY changed)
     Q_PROPERTY(bool canPrevious READ canPrevious NOTIFY changed)
     Q_PROPERTY(bool canLike READ canLike NOTIFY changed)
@@ -85,7 +91,13 @@ class Backend : public QObject {
     QString transportAction() const;
     bool canUndo() const { return !revisions.isEmpty(); }
     Q_INVOKABLE bool transport(const QString &action);
-    bool canLike() const { return valid && pinned() && !trackRevision.isEmpty(); }
+    bool canRate() const { return valid && pinned() && !trackRevision.isEmpty(); }
+    bool canLike() const { return canRate() && !likePending() && likeError().isEmpty(); }
+    bool displayedLike() const { return likeProvider().isEmpty() ? liked : favorite.liked(); }
+    QString likeRevision() const { return favorite.revision(); }
+    QString likeProvider() const { return favorite.provider(); }
+    QString likeError() const { return favorite.error(); }
+    bool likePending() const { return favorite.pending(); }
     bool canNext() const { return pinned() && !guide && !trackRevision.isEmpty() && track.value("canSkip", true).toBool(); }
     bool canPrevious() const { return canNext() && track.value("canSkip").toBool(); }
     Q_INVOKABLE bool setLiked(bool desired, const QString &revision);
@@ -108,6 +120,7 @@ class Backend : public QObject {
     void sleeping(bool suspending);
 
   private:
+    friend class BackendTests;
     void show(QString message);
     void trace(const QString &stage, const QString &detail);
     void adopt(const QJsonObject &object);
@@ -140,6 +153,8 @@ class Backend : public QObject {
     void syncPin();
     void syncHqp();
     void handoffHqp(const QString &revision, Hqp::WriteReady ready);
+    void syncFavorite();
+    bool saveLike(bool desired);
     bool applyLike(bool desired);
     void forwardFeedback(const QString &vote);
     void say(const QString &speaker, const QString &text);
@@ -161,6 +176,7 @@ class Backend : public QObject {
     Voice voice;
     Embedded embedded;
     Music music;
+    Favorite favorite{&embedded};
     Hqp hqp_;
     Companion *companion_ = nullptr;
     Agent agent;

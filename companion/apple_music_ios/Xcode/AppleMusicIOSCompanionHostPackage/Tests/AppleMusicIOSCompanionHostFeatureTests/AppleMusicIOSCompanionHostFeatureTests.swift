@@ -38,6 +38,41 @@ import MusicKit
     }
 }
 
+@Test func trackFavoritesFollowTheSourceAndListenerNotThePairedDAC() throws {
+    let track = DJTrack(id: "", title: "I", artist: "Trio")
+    func target(_ id: String, _ status: LibraryStatus, _ profile: String = "aa") -> FavoriteTarget? {
+        let room = DJRoom(id: id, name: "hqp", provider: "Music", playing: true, current: track,
+                          volume: nil, canSearch: true, canQueue: true, hqpTarget: "hqplayer:amp")
+        return FavoriteTarget(room, library: status, listener: profile, revision: 0)
+    }
+    let roon = try #require(target("roon:office", .ready))
+    #expect(roon.profile == "aa")
+    #expect(roon != target("roon:office", .ready, "bb"))
+    #expect(roon != target("roon:den", .ready))
+    #expect(target("roon:office", .readOnly) == nil)
+    #expect(target("lms:desk", .disabled)?.profile == "server")
+    #expect(target("hqplayer:amp", .ready) == nil)
+}
+
+@Test @MainActor func playerRepliesTellListenersWhatToCheckWithoutShowingToolInstructions() {
+    let reply = "Error: Play error: Roon returned another menu instead of invoking the action."
+    for enqueue in [true, false] {
+        let issue = LANPlayer.issue(reply, for: ["op": "play", "enqueue": enqueue])
+        #expect(issue.localizedDescription.contains(enqueue ? "queue" : "Now Playing"))
+        #expect(!issue.localizedDescription.contains("menu"))
+    }
+    let expired = LANPlayer.issue("Error: ref is unknown or expired. Refs are short-lived -- call hifi_search again",
+                                  for: ["op": "play"])
+    #expect(expired.localizedDescription.contains("Search again"))
+    #expect(!expired.localizedDescription.contains("hifi_search"))
+    let changed = "Playback or the queue changed. I left the room alone."
+    #expect(LANPlayer.issue(changed, for: ["op": "playCatalog"]).localizedDescription == changed)
+    for op in ["search", "catalog", "queue", "control", "volume", "mark", "favoriteCurrent", "discovery"] {
+        let issue = LANPlayer.issue("Error: backend: unexpected MOO frame", for: ["op": op])
+        #expect(!issue.localizedDescription.contains("MOO"))
+    }
+}
+
 @Test func cancelledPlayerRequestDoesNotEnterTheRustLaneAfterQueuing() async throws {
     let (requests, worker) = AsyncStream<@Sendable () -> Void>.makeStream()
     let turn = Task {

@@ -126,6 +126,158 @@ class BackendTests : public QObject {
         QCOMPARE(stored(dir)["likes"].toArray().size(), 1);
     }
 
+    void providerLikesFollowTheRecordingAndListener() {
+        const QJsonObject track{{"title", "Night Game"}, {"artist", "Paul Simon"},
+                                {"album", "Still Crazy"}, {"duration", 195}, {"artworkKey", "cover"}};
+        QJsonObject request;
+        Embedded::Reply reply;
+        std::shared_ptr<std::atomic_bool> cancelled;
+        int calls = 0;
+        Favorite heart([&](auto command, auto done, auto cancel) {
+            request = std::move(command);
+            reply = std::move(done);
+            cancelled = std::move(cancel);
+            ++calls;
+        });
+        QSignalSpy confirmed(&heart, &Favorite::confirmed);
+        heart.select("roon:a", "first", track, "ready", {});
+        QCOMPARE(heart.provider(), "Roon");
+        QCOMPARE(request.value("action").toString(), "status");
+        QCOMPARE(request.value("track").toObject(), track);
+        QVERIFY(!heart.setLiked(true, heart.revision()));
+        reply(QJsonObject{{"favorite", true}, {"profile", "alex"}}, {});
+        QVERIFY(heart.liked());
+        QVERIFY(confirmed.isEmpty());
+        heart.select("roon:a", "first", track, "ready", {});
+        QCOMPARE(calls, 1);
+        const auto before = heart.revision();
+        QVERIFY(heart.setLiked(false, before));
+        QCOMPARE(request.value("action").toString(), "remove");
+        QCOMPARE(request.value("profile").toString(), "alex");
+        QVERIFY(!heart.setLiked(false, before));
+        auto stale = reply;
+        const auto oldCancel = cancelled;
+        heart.select("roon:a", "first", track, "ready", "sam");
+        QVERIFY(oldCancel->load());
+        QCOMPARE(request.value("action").toString(), "status");
+        QCOMPARE(request.value("profile").toString(), "sam");
+        reply(QJsonObject{{"favorite", true}, {"profile", "sam"}}, {});
+        stale(QJsonObject{{"favorite", false}, {"profile", "alex"}}, {});
+        QVERIFY(heart.liked());
+        QVERIFY(!heart.setLiked(false, before));
+        QVERIFY(confirmed.isEmpty());
+        QVERIFY(heart.setLiked(false, heart.revision()));
+        reply(QJsonObject{{"favorite", false}, {"profile", "sam"}}, {});
+        QVERIFY(!heart.liked());
+        QCOMPARE(confirmed.size(), 1);
+        QVERIFY(!confirmed.takeFirst().first().toBool());
+        QVERIFY(heart.setLiked(true, heart.revision()));
+        QCOMPARE(request.value("action").toString(), "add");
+        stale = reply;
+        heart.select("roon:a", "next", track, "ready", "sam");
+        stale(QJsonObject{{"favorite", true}, {"profile", "sam"}}, {});
+        QVERIFY(heart.pending());
+        QVERIFY(confirmed.isEmpty());
+        reply(QJsonObject{{"favorite", false}, {"profile", "sam"}, {"banned", true}}, {});
+        QVERIFY(!heart.setLiked(true, heart.revision()));
+        QVERIFY(!heart.error().isEmpty());
+    }
+
+    void serviceStatusIsNotADjVoteAndLocalFeedbackCannotEraseIt() {
+        QTemporaryDir dir;
+        Backend dj(dir.path());
+        pin(dj);
+        dj.setProperty("track", song);
+        const auto trackRevision = dj.property("trackRevision").toString();
+        QVERIFY(dj.setLiked(true, trackRevision));
+
+        Embedded::Reply reply;
+        int calls = 0;
+        dj.favorite.m_call = [&](auto, auto done, auto) {
+            reply = std::move(done);
+            ++calls;
+        };
+        dj.favorite.select("roon:a", trackRevision, QJsonObject::fromVariantMap(song), "ready", "alex");
+        QVERIFY(!dj.canLike());
+        reply(QJsonObject{{"favorite", false}, {"profile", "alex"}}, {});
+        QVERIFY(!dj.property("liked").toBool());
+        QCOMPARE(stored(dir)["likes"].toArray().size(), 1);
+        QVERIFY(!dj.setLiked(true, trackRevision));
+        QVERIFY(dj.setLiked(true, dj.likeRevision()));
+        QVERIFY(!dj.property("liked").toBool());
+        reply(QJsonObject{{"favorite", true}, {"profile", "alex"}}, {});
+        for (const auto *vote : {"dislike", "skip", "clear"}) {
+            QVERIFY(dj.rate(vote, trackRevision));
+            QVERIFY(dj.property("liked").toBool());
+        }
+        QCOMPARE(calls, 2);
+        QVERIFY(stored(dir)["likes"].toArray().isEmpty());
+        QVERIFY(dj.setLiked(false, dj.likeRevision()));
+        reply(QJsonObject{{"favorite", false}, {"profile", "alex"}}, {});
+        QVERIFY(!dj.property("liked").toBool());
+        QVERIFY(dj.setLiked(true, dj.likeRevision()));
+        QVERIFY(stored(dir)["likes"].toArray().isEmpty());
+        reply({}, "Unconfirmed");
+        QVERIFY(stored(dir)["likes"].toArray().isEmpty());
+        QVERIFY(!dj.canLike());
+        dj.favorite.refresh();
+        reply(QJsonObject{{"favorite", false}, {"profile", "alex"}}, {});
+        QVERIFY(dj.setLiked(true, dj.likeRevision()));
+        reply(QJsonObject{{"favorite", true}, {"profile", "alex"}}, {});
+        QCOMPARE(stored(dir)["likes"].toArray().size(), 1);
+        QVERIFY(dj.setLiked(false, dj.likeRevision()));
+        reply(QJsonObject{{"favorite", false}, {"profile", "alex"}}, {});
+        QVERIFY(stored(dir)["likes"].toArray().isEmpty());
+    }
+
+    void onlyUnsupportedTracksFallBackToDj() {
+        QJsonObject request;
+        Embedded::Reply reply;
+        Favorite heart([&](auto command, auto done, auto) {
+            request = std::move(command);
+            reply = std::move(done);
+        });
+        QSignalSpy confirmed(&heart, &Favorite::confirmed);
+        const auto track = QJsonObject::fromVariantMap(song);
+        for (const auto *status : {"disabled", "readOnly", "unavailable"}) {
+            heart.select("roon:a", "song", track, status, "alex");
+            QVERIFY(heart.provider().isEmpty());
+        }
+        QVERIFY(!reply);
+        const auto local = heart.revision();
+        heart.select("roon:a", "song", track, "ready", {});
+        reply({}, "Choose a Roon profile in Library.");
+        QCOMPARE(heart.provider(), "Roon");
+        QVERIFY(!heart.error().isEmpty());
+        QVERIFY(!heart.setLiked(true, local));
+
+        heart.select("lms:a", "song", track, "disabled", "alex");
+        QCOMPARE(heart.provider(), "LMS");
+        QVERIFY(!request.contains("profile"));
+        reply(QJsonObject{{"favorite", false}}, {});
+        QVERIFY(heart.setLiked(true, heart.revision()));
+        QVERIFY(!request.contains("profile"));
+        reply({}, "Couldn’t confirm the change.");
+        QVERIFY(!heart.error().isEmpty());
+        QVERIFY(!heart.liked());
+        QCOMPARE(heart.provider(), "LMS");
+        QVERIFY(confirmed.isEmpty());
+        heart.refresh();
+        QCOMPARE(request.value("action").toString(), "status");
+        reply(QJsonObject{{"favorite", false}}, {});
+        QVERIFY(heart.setLiked(true, heart.revision()));
+        reply(QJsonObject{{"favorite", true}}, {});
+        QVERIFY(heart.liked());
+        QCOMPARE(confirmed.size(), 1);
+        QVERIFY(confirmed.first().first().toBool());
+
+        heart.select("lms:a", "radio", track, "disabled", {});
+        reply({}, "LMS Favorites only supports local tracks.");
+        QVERIFY(heart.provider().isEmpty());
+        QVERIFY(heart.error().isEmpty());
+        QVERIFY(!heart.pending());
+    }
+
     void aRoomChangeKeepsAnotherProcessesTasteEdit() {
         QTemporaryDir dir;
         Backend dj(dir.path());

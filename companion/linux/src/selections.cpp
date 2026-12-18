@@ -218,7 +218,8 @@ void Companion::mark(QString id, QString shelf, QString action) {
         return;
     callRoom({{"op", "mark"}, {"room", m_room}, {"profile", m_profile},
               {"id", id}, {"shelf", shelf}, {"action", action}},
-             [this, request, id](QJsonValue data, QString error) {
+             [this, request, id, favoriteEdit = shelf == "favorites" && action != "status"]
+             (QJsonValue data, QString error) {
         if (request != m_request)
             return;
         if (m_marks.value("id") == id) {
@@ -226,6 +227,8 @@ void Companion::mark(QString id, QString shelf, QString action) {
             m_marks["busy"] = false;
             m_marks["error"] = error;
         }
+        if (favoriteEdit && error.isEmpty())
+            emit refreshFavorite();
         finish(error);
     });
 }

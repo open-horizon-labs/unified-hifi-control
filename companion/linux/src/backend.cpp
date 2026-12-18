@@ -220,7 +220,13 @@ Backend::Backend(QString directory, QObject *parent)
     connect(&agent, &Agent::traced, this, [this](QString stage, QString detail) { trace(stage, detail); });
 
     // The engine owns its own state. These only keep this window honest about it.
-    connect(companion_, &Companion::changed, this, &Backend::changed);
+    connect(companion_, &Companion::changed, this, [this] {
+        syncFavorite();
+        emit changed();
+    });
+    connect(companion_, &Companion::refreshFavorite, &favorite, &Favorite::refresh);
+    connect(&favorite, &Favorite::changed, this, &Backend::changed);
+    connect(&favorite, &Favorite::confirmed, this, &Backend::saveLike);
     connect(companion_, &Companion::message, this, &Backend::show);
     connect(companion_, &Companion::modeChanged, this, &Backend::enterMode);
     connect(companion_, &Companion::steering, this, [this] {
@@ -409,6 +415,7 @@ void Backend::setTrack(QVariantMap item) {
         recordingIdentity = std::move(key);
         trackRevision = recordingIdentity.isEmpty() ? QString() : QUuid::createUuid().toString(QUuid::Id128);
         liked = !recordingIdentity.isEmpty() && likes.contains(recordingIdentity);
+        syncFavorite();
         detailsText.clear();
         if (audio != Audio::None && !audioCurrent()) {
             stopAudio();
@@ -456,6 +463,12 @@ bool Backend::seek(double seconds, const QString &revision) {
     return music.seek(seconds);
 }
 
+void Backend::syncFavorite() {
+    const auto room = modeLocal && music.local() && companion_->running() ? zoneId : QString();
+    favorite.select(room, trackRevision, music.recording(), companion_->libraryStatus(),
+                    room.startsWith("roon:") ? companion_->favoriteProfile() : QString());
+}
+
 bool Backend::applyLike(bool desired) {
     if (desired == liked)
         return persist({});
@@ -473,21 +486,29 @@ void Backend::forwardFeedback(const QString &vote) {
         companion_->feedback(vote, recordingIdentity);
 }
 
-bool Backend::setLiked(bool desired, const QString &revision) {
-    if (!canLike() || revision != trackRevision)
-        return false;
+bool Backend::saveLike(bool desired) {
+    const auto revision = likeRevision();
     if (!applyLike(desired))
         return false;
-    forwardFeedback(desired ? QStringLiteral("like") : QStringLiteral("clear"));
+    if (revision == likeRevision())
+        forwardFeedback(desired ? QStringLiteral("like") : QStringLiteral("clear"));
     return true;
 }
 
+bool Backend::setLiked(bool desired, const QString &revision) {
+    if (!canLike() || revision != likeRevision())
+        return false;
+    return likeProvider().isEmpty() ? saveLike(desired) : favorite.setLiked(desired, revision);
+}
+
 bool Backend::rate(QString vote, const QString &revision) {
-    if (!(vote == "like" || vote == "dislike" || vote == "skip" || vote == "clear") || !canLike() ||
+    if (vote == "like")
+        return setLiked(true, revision);
+    if (!(vote == "dislike" || vote == "skip" || vote == "clear") || !canRate() ||
         revision != trackRevision)
         return false;
-    // A skip says nothing against a saved like; a dislike or clear withdraws it.
-    if (vote != "skip" && !applyLike(vote == "like"))
+    // Only an explicit Unlike withdraws a provider favorite.
+    if (vote != "skip" && !applyLike(false))
         return false;
     forwardFeedback(vote);
     return true;

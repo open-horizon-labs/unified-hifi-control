@@ -40,6 +40,11 @@ public:
     QString confirmation() const { return m_confirmation; }
     QString libraryStatus() const { return m_library; }
     QString profile() const { return m_profile; }
+    // Library loads profiles lazily. Before it opens, the engine can validate
+    // the listener saved for this server without guessing from a display name.
+    QString favoriteProfile() const {
+        return m_profiles.isEmpty() ? m_config.value("listener").toString() : m_profile;
+    }
     QVariantMap settings() const;
     bool hasHqpWebLogin() const;
     QVariantMap connection() const { return m_connection; }
@@ -91,6 +96,7 @@ signals:
     void runningChanged();
     void message(QString text);
     void modeChanged(bool local);
+    void refreshFavorite();
     void steering();
 
 private:

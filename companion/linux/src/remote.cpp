@@ -152,6 +152,7 @@ void handle(SoupServer *, SoupServerMessage *msg, const char *path, GHashTable *
     QJsonObject state{{"revision", remote.revision}};
     for (const auto *key : {"zoneId", "zones", "signedIn", "busy", "active", "profile", "conversation", "status",
                             "track", "trackRevision", "canNext", "canLike", "liked", "queue",
+                            "likeProvider", "likeRevision", "likePending", "likeError",
                             "transportAction", "volume", "canUndo", "detailsText", "detailsLoading",
                             "detailSources", "lyrics", "interviewMode", "interviewed", "tasteStep"})
         state.insert(key, QJsonValue::fromVariant(dj.property(key)));

@@ -3,6 +3,69 @@ import XCTest
 import Network
 import UIKit
 
+/// The first add is acknowledged but ignored. Only an observed favorite may fill the heart.
+private nonisolated final class FavoriteServer: @unchecked Sendable {
+    let listener: NWListener
+    private let queue = DispatchQueue(label: "test.lyrion")
+    private let file = "file:///music/Seasons.flac"
+    private var saved = false
+    private var ignoreFirstAdd = true
+
+    init(ready: XCTestExpectation) throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            connection.start(queue: queue)
+            receive(connection, Data())
+        }
+        listener.start(queue: queue)
+    }
+
+    private func receive(_ connection: NWConnection, _ prior: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] chunk, _, _, error in
+            guard let self, error == nil, let chunk else { connection.cancel(); return }
+            let data = prior + chunk
+            guard let start = data.range(of: Data("\r\n\r\n".utf8))?.upperBound,
+                  let body = try? JSONSerialization.jsonObject(with: data[start...]) as? [String: Any],
+                  let params = body["params"] as? [Any], let cmd = params.last as? [Any] else {
+                self.receive(connection, data)
+                return
+            }
+            let response = self.answer(cmd)
+            let payload = try! JSONSerialization.data(withJSONObject: ["id": body["id"] ?? 1, "result": response])
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(headers.utf8) + payload, completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+
+    private func answer(_ cmd: [Any]) -> [String: Any] {
+        switch cmd.first as? String {
+        case "players":
+            return ["count": 1, "players_loop": [["playerid": "02:00:00:00:00:01", "name": "Studio", "power": 1, "connected": 1]]]
+        case "status":
+            let track: [String: Any] = ["title": "Spring", "artist": "Trio", "album": "Seasons", "id": 17,
+                                        "playlist index": 0, "duration": 96, "url": file]
+            return ["mode": "play", "power": 1, "player_connected": 1, "playlist_tracks": 1,
+                    "playlist_cur_index": 0, "playlist_loop": [track], "mixer volume": 28]
+        case "songinfo":
+            return ["songinfo_loop": [["id": 17], ["title": "Spring"], ["url": file]]]
+        case "favorites":
+            let args = cmd.compactMap { $0 as? String }
+            if args == ["favorites", "exists", file] { return ["exists": saved ? 1 : 0] }
+            if args == ["favorites", "add", "url:\(file)", "title:Spring"] {
+                saved = !ignoreFirstAdd
+                ignoreFirstAdd = false
+            }
+            if args == ["favorites", "delete", "url:\(file)"] { saved = false }
+            return ["exists": 0]
+        default: return [:]
+        }
+    }
+}
+
 /// Loopback only. Hold the first registration open like a Roon Server waiting
 /// for Enable, then approve the new connection when the user requests it again.
 private nonisolated final class ApprovalServer: @unchecked Sendable {
@@ -19,9 +82,12 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
     private let coreID: String
     private let cover: Data?
     private let pause: XCTestExpectation?
+    private let startPlayback: Bool
 
-    init(coreID: String = "studio", cover: Data? = nil, pause: XCTestExpectation? = nil) throws {
+    init(coreID: String = "studio", cover: Data? = nil, pause: XCTestExpectation? = nil,
+         startPlayback: Bool = true) throws {
         self.coreID = coreID
+        self.startPlayback = startPlayback
         self.cover = cover
         self.pause = pause
         let params = NWParameters.tcp
@@ -113,10 +179,13 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
             case "MOO/1 REQUEST com.roonlabs.browse:1/browse":
                 let body = header.last ?? ""
                 if body.contains("play-key"), body.contains("studio-1") {
-                    songs = ["Autumn"]
-                    paused = false
-                    publish(connection)
-                    response = ("COMPLETE Success", #"{"action":"none"}"#)
+                    if startPlayback {
+                        songs = ["Autumn"]
+                        paused = false
+                        publish(connection)
+                    }
+                    // A room update can prove playback even if browse returns another list.
+                    response = ("COMPLETE Success", #"{"action":"list","list":{"level":3,"count":1,"title":"Music"}}"#)
                 } else {
                     browseLevel = body.contains("song-key") ? 3 : body.contains("tracks-key") ? 2 : body.contains("library-key") ? 1 : 0
                     response = ("COMPLETE Success", #"{"action":"list","list":{"level":\#(browseLevel),"count":1,"title":"Music"}}"#)
@@ -271,6 +340,47 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
     }
 
     @MainActor
+    func testLikeChangesTheLMSFavoriteOnlyAfterReadback() throws {
+        let ready = expectation(description: "LMS listening")
+        let server = try FavoriteServer(ready: ready)
+        defer { server.listener.cancel() }
+        wait(for: [ready], timeout: 5)
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["Connect local players"].tap()
+        app.switches["Lyrion Music Server (LMS)"].firstMatch.switches.firstMatch.tap()
+        app.textFields["Port"].doubleTap()
+        app.textFields["Port"].typeText(String(try XCTUnwrap(server.listener.port).rawValue))
+        app.textFields["Server"].tap()
+        app.textFields["Server"].typeText("127.0.0.1")
+        app.navigationBars["Local network"].buttons["Done"].tap()
+        let room = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Studio'")).firstMatch
+        XCTAssertTrue(room.waitForExistence(timeout: 12))
+        room.tap()
+        let like = app.buttons["Add to LMS Favorites"]
+        let unlike = app.buttons["Remove from LMS Favorites"]
+        XCTAssertTrue(like.waitForExistence(timeout: 8))
+        like.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Check LMS Favorites'")).firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(unlike.exists)
+        XCTAssertTrue(like.waitForExistence(timeout: 5))
+        like.tap()
+        XCTAssertTrue(unlike.waitForExistence(timeout: 8))
+        let snap = XCTAttachment(screenshot: app.screenshot())
+        snap.name = "Confirmed LMS favorite"
+        snap.lifetime = .keepAlways
+        add(snap)
+        app.buttons["Controls"].firstMatch.tap()
+        XCTAssertTrue(unlike.waitForExistence(timeout: 5))
+        unlike.tap()
+        XCTAssertTrue(like.waitForExistence(timeout: 8))
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+    }
+
+    @MainActor
     func testDJListeningControlsAndDetails() throws {
         let art = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 180)).pngData { canvas in
             UIColor(red: 0.06, green: 0.23, blue: 0.27, alpha: 1).setFill()
@@ -313,6 +423,12 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         }
         capture("DJ now playing")
         XCTAssertTrue(app.buttons["Queue"].exists)
+        app.buttons["DJ feedback"].tap()
+        XCTAssertTrue(app.buttons["Like in DJ"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["Add to Roon Favorites"].exists)
+        capture("Local feedback without Roon library")
+        app.buttons["Like in DJ"].tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Liked in DJ'")).firstMatch.waitForExistence(timeout: 4))
         app.buttons["Volume up"].tap()
         XCTAssertTrue(app.buttons["Volume up"].isEnabled)
         XCTAssertTrue(app.buttons["Volume down"].isEnabled)
@@ -357,11 +473,17 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 12))
         XCTAssertFalse(app.buttons["Continue"].exists)
         XCTAssertFalse(app.buttons["Add to end"].exists)
+        XCTAssertTrue(app.staticTexts["Autumn"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'another menu'")).firstMatch.exists)
         capture("DJ surprise playback")
         app.buttons["Settings"].firstMatch.tap()
         app.buttons["DJ diagnostics"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["DJ diagnostics"].waitForExistence(timeout: 5))
+        // The reply and its readback can fall below the first screen of the trace.
+        app.swipeUp()
         XCTAssertTrue(app.staticTexts["Playback confirmed"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn'")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'another menu'")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn is playing in Study'")).firstMatch.exists)
         capture("DJ diagnostics")
         app.buttons["Clear diagnostics"].tap()
         XCTAssertTrue(app.staticTexts["No DJ request yet"].waitForExistence(timeout: 5))
@@ -371,6 +493,42 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.navigationBars.buttons["Local network settings"].firstMatch.tap()
         XCTAssertTrue(app.textFields["Server"].waitForExistence(timeout: 5))
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+    }
+
+    @MainActor
+    func testDJWhenRoonReturnsAMenuAndPlaybackDoesNotChange() throws {
+        let cover = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20)).pngData { _ in }
+        let core = try ApprovalServer(cover: cover, startPlayback: false)
+        defer { core.listener.cancel() }
+        let ready = expectation(description: "Study is playing")
+        core.start(ready: ready)
+        wait(for: [ready], timeout: 5)
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["Connect local players"].waitForExistence(timeout: 10))
+        connectToLoopback(app, port: try XCTUnwrap(core.listener.port).rawValue)
+        let study = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Study'")).firstMatch
+        XCTAssertTrue(study.waitForExistence(timeout: 12))
+        study.tap()
+        let surprise = app.buttons["Surprise me"].firstMatch
+        XCTAssertTrue(surprise.waitForExistence(timeout: 5))
+        surprise.tap()
+        let notice = app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn' AND label CONTAINS 'Now Playing'")).firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 18))
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'another menu'")).firstMatch.exists)
+        let diagnostics = app.buttons["DJ diagnostics"].firstMatch
+        XCTAssertTrue(diagnostics.isHittable)
+        XCTAssertLessThanOrEqual(diagnostics.frame.maxY, surprise.frame.minY)
+        let snap = XCTAttachment(screenshot: app.screenshot())
+        snap.name = "Unconfirmed playback"
+        snap.lifetime = .keepAlways
+        add(snap)
+        app.buttons["Dismiss"].firstMatch.tap()
+        XCTAssertFalse(notice.exists)
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
         app.swipeUp()
         app.buttons["Disconnect local players"].tap()
         app.alerts.buttons["Disconnect"].tap()

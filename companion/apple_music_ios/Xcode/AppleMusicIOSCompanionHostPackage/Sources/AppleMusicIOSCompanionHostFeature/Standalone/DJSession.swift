@@ -5,6 +5,32 @@ import UIKit
 
 enum SelectionMode: Hashable { case mix, search, library, preview }
 
+struct FavoriteTarget: Equatable {
+    let roomID: String
+    let track: DJTrack
+    let profile: String
+    let revision: Int
+
+    var player: String { roomID.hasPrefix("roon:") ? "Roon" : "LMS" }
+
+    init?(_ room: DJRoom?, library: LibraryStatus, listener: String, revision: Int) {
+        guard let room, let track = room.current else { return nil }
+        if room.id.hasPrefix("roon:") && library == .ready { profile = listener }
+        else if room.id.hasPrefix("lms:") { profile = "server" }
+        else { return nil }
+        roomID = room.id
+        self.track = track
+        self.revision = revision
+    }
+}
+
+enum FavoriteStatus {
+    case loading, local
+    case choose([RoonListener])
+    case ready(TrackFavorite)
+    case unavailable(String)
+}
+
 @MainActor
 final class DJSession: ObservableObject {
     @Published private(set) var rooms: [DJRoom] = []
@@ -38,6 +64,18 @@ final class DJSession: ObservableObject {
     @Published private(set) var modelRevision = 0
     @Published private(set) var libraryStatus: LibraryStatus = .disabled
     @Published private(set) var transportPending = false
+    @Published private(set) var favoritePending = false
+    @Published private var favoriteRevision = 0
+    private var favoriteRequest = 0
+    @Published private var favoriteRead: (FavoriteTarget, FavoriteStatus)?
+    var favoriteTarget: FavoriteTarget? {
+        FavoriteTarget(room, library: libraryStatus, listener: roonListenerID, revision: favoriteRevision)
+    }
+    var favoriteStatus: FavoriteStatus {
+        guard let target = favoriteTarget else { return .local }
+        guard let (loaded, status) = favoriteRead, loaded == target else { return .loading }
+        return status
+    }
     @Published private(set) var activity = "Connecting…"
     private(set) var positionDate = Date()
     let volumeBatch = VolumeBatch()
@@ -139,7 +177,7 @@ final class DJSession: ObservableObject {
         guard !busy else { return }
         refreshingRooms = true
         roomNotice = nil
-        defer { refreshingRooms = false }
+        defer { refreshingRooms = false; refreshFavorite() }
         var receivedSnapshot = false
         await perform {
             if !loaded { try await load() }
@@ -222,6 +260,7 @@ final class DJSession: ObservableObject {
                 if pin?.current != room?.current || pin?.seekPosition != room?.seekPosition || pin?.playing != room?.playing {
                     positionDate = Date()
                 }
+                if pin?.id != room?.id || pin?.current != room?.current { favoriteRead = nil }
                 if pin?.id != room?.id || pin?.outputID != room?.outputID { volumeBatch.cancel() }
                 rooms = fresh
             }
@@ -302,6 +341,7 @@ final class DJSession: ObservableObject {
     }
 
     func suspend() {
+        refreshFavorite()
         performance.interrupt()
         models.releaseMemory()
         reconcileOnReturn = true
@@ -449,6 +489,7 @@ final class DJSession: ObservableObject {
     }
 
     private func resetProviderHistory() {
+        refreshFavorite()
         hydration?.cancel()
         hydratedRoom = nil
         memory = ListeningMemory(events: memory.events)
@@ -536,7 +577,7 @@ final class DJSession: ObservableObject {
                 message = "Sent \(sent) \(sent == 1 ? "track" : "tracks") to \(room.name)."
             } catch {
                 if sent == 0 { throw error }
-                message = "Sent \(sent) of \(tracks.count). Check the queue before retrying. \(error.localizedDescription)"
+                message = "Sent \(sent) of \(tracks.count) to \(room.name). \(error.localizedDescription)"
             }
             let sentIDs = Set(tracks.prefix(sent).map(\.id))
             proposals.removeAll { sentIDs.contains($0.id) }
@@ -594,11 +635,69 @@ final class DJSession: ObservableObject {
         }
     }
 
-    func rate(_ feedback: DJFeedback) {
-        guard let room, let current = room.current else { return }
+    func refreshFavorite() {
+        favoriteRevision += 1
+        favoriteRead = nil
+    }
+
+    func loadFavorite() async {
+        guard let target = favoriteTarget, let room, !favoritePending else { return }
+        favoriteRequest += 1
+        let request = favoriteRequest
+        let state: FavoriteStatus
+        do {
+            let result = try await lan.favorite(in: room, profile: target.profile, action: .status)
+            state = .ready(result)
+        } catch where error.localizedDescription == "Choose a Roon profile in Library." {
+            guard !Task.isCancelled, target == favoriteTarget else { return }
+            let profiles = (try? await lan.listeners(in: room)) ?? []
+            state = profiles.isEmpty ? .unavailable("Couldn’t load Roon profiles.") : .choose(profiles)
+        } catch where error.localizedDescription == "LMS Favorites only supports local tracks." {
+            state = .local
+        } catch {
+            state = .unavailable(error.localizedDescription)
+        }
+        guard !Task.isCancelled, target == favoriteTarget, request == favoriteRequest else { return }
+        favoriteRead = (target, state)
+    }
+
+    func toggleFavorite(_ item: TrackFavorite, for target: FavoriteTarget) async {
+        guard target == favoriteTarget, let room, !favoritePending, item.banned != true,
+              case .ready(let displayed) = favoriteStatus, displayed == item else { return }
+        // A concurrent status read must not overwrite the write's readback.
+        favoriteRequest += 1
+        favoritePending = true
+        message = nil
+        defer {
+            favoritePending = false
+            if target != favoriteTarget && target.revision == favoriteRevision { refreshFavorite() }
+        }
+        do {
+            let result = try await lan.favorite(in: room, profile: item.profile, action: item.favorite ? .remove : .add)
+            guard target == favoriteTarget else { return }
+            favoriteRead = (target, .ready(result))
+            if result.favorite {
+                memory.rate(.like, track: target.track, roomID: room.id)
+            } else {
+                memory.removeLike(track: target.track, roomID: room.id)
+            }
+            saveMemory()
+        } catch {
+            guard target == favoriteTarget else { return }
+            message = error.localizedDescription
+            // A missing receipt isn't permission to send the change again.
+            refreshFavorite()
+        }
+    }
+
+    func rate(_ feedback: DJFeedback, in displayed: DJRoom) {
+        guard let room, let current = room.current, room.id == displayed.id, current == displayed.current else { return }
+        if feedback == .like {
+            guard case .local = favoriteStatus else { return }
+        }
         memory.rate(feedback, track: current, roomID: room.id)
         switch feedback {
-        case .like: message = "Liked “\(current.title)”."
+        case .like: message = "Liked in DJ: \(current.title)"
         case .dislike: message = "Disliked “\(current.title)”."
         case .skip: message = "Marked “\(current.title)” as skipped."
         }

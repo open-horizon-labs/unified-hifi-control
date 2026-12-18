@@ -1235,20 +1235,30 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QTcpServer player;
         QVERIFY(player.listen(QHostAddress::LocalHost));
         QStringList writes;
+        const QString file = "file:///music/So%20What.flac";
+        bool saved = false;
         serveLoopback(player, [&](QByteArray, QJsonObject rpc, BridgeReply reply) {
-            const auto command = rpc["params"].toArray().at(1).toArray().at(0).toString();
+            const auto args = rpc["params"].toArray().at(1).toArray();
+            const auto command = args.at(0).toString();
             QJsonObject result;
             if (command == "players") {
                 result = {{"count", 1}, {"players_loop", QJsonArray{QJsonObject{
                     {"playerid", "aa:bb:cc:dd:ee:ff"}, {"name", "Office"},
                     {"model", "squeezeplay"}, {"power", 1}, {"connected", 1}}}}};
             } else if (command == "status") {
-                result = {{"mode", "pause"}, {"power", 1}, {"mixer volume", 35},
+                result = {{"mode", "pause"}, {"power", 1}, {"player_connected", 1}, {"mixer volume", 35},
                           {"time", 61}, {"duration", 562}, {"playlist_tracks", 1},
                           {"playlist_cur_index", 0}, {"playlist_timestamp", 123},
                           {"playlist_loop", QJsonArray{QJsonObject{
                               {"playlist index", 0}, {"title", "So What"}, {"artist", "Miles Davis"},
-                              {"album", "Kind of Blue"}, {"duration", 562}}}}};
+                              {"album", "Kind of Blue"}, {"duration", 562}, {"id", 17}, {"url", file}}}}};
+            } else if (command == "songinfo") {
+                result = {{"songinfo_loop", QJsonArray{QJsonObject{{"id", 17}, {"title", "So What"}, {"url", file}}}}};
+            } else if (command == "favorites") {
+                if (args.at(1) == "exists")
+                    result = {{"exists", saved && args.at(2) == file ? 1 : 0}};
+                else if (args.at(2) == "url:" + file)
+                    saved = args.at(1) == "add";
             } else if (command == "search") {
                 result = {{"albums_count", 1}, {"albums_loop", QJsonArray{QJsonObject{
                     {"album_id", 101}, {"album", "Kind of Blue"}, {"artist", "Miles Davis"}}}}};
@@ -1292,6 +1302,11 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         auto *seek = item(win->contentItem(), "seekSlider");
         QVERIFY(seek && seek->isVisible() && seek->isEnabled());
         QCOMPARE(seek->property("value").toDouble(), 61.0);
+        auto *heart = item(win->contentItem(), "likeTrack");
+        QVERIFY(heart && heart->isVisible());
+        QTRY_VERIFY2(heart->isEnabled(), qPrintable(backend.likeError()));
+        QCOMPARE(backend.likeProvider(), "LMS");
+        QVERIFY(!backend.displayedLike());
         if (const auto path = qEnvironmentVariable("DJ_TEST_SCREENSHOT"); !path.isEmpty()) {
             QTest::qWait(200);
             QVERIFY(win->grabWindow().save(path + ".local.png"));
@@ -1316,6 +1331,14 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QTest::keyClick(win, Qt::Key_Escape);
         QTRY_COMPARE(win->property("panel").toString(), QString());
         QVERIFY(win->isVisible());
+
+        for (const bool desired : {true, false}) {
+            QTRY_VERIFY(heart->isEnabled());
+            QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                              heart->mapToScene(heart->boundingRect().center()).toPoint());
+            QTRY_COMPARE(saved, desired);
+            QTRY_COMPARE(backend.displayedLike(), desired);
+        }
 
         auto *loader = item(win->contentItem(), "panelLoader");
         QVERIFY(loader);
@@ -1481,6 +1504,26 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         auto *prompt = item(window->contentItem(), "prompt");
         QVERIFY(prompt);
         QTRY_VERIFY(prompt->hasActiveFocus());
+        auto *heart = item(window->contentItem(), "likeTrack");
+        QTRY_VERIFY(heart && heart->isVisible() && heart->width() > 0);
+        QVERIFY(backend.property("likeProvider").toString().isEmpty());
+        QVERIFY(heart->property("text").toString().contains("DJ"));
+        const auto point = heart->mapToScene(heart->boundingRect().center()).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, point);
+        QVERIFY(heart->property("pressed").toBool());
+        const auto first = backend.property("track").toMap();
+        auto next = first;
+        next["title"] = "Part II";
+        backend.setProperty("track", next);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, point);
+        QVERIFY(!backend.property("liked").toBool());
+        backend.setProperty("track", first);
+        QVERIFY(!backend.property("liked").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {}, point);
+        QVERIFY(backend.property("liked").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {}, point);
+        QVERIFY(!backend.property("liked").toBool());
+        prompt->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_M);
         QCOMPARE(prompt->property("text").toString(), QString("m"));
         auto *reply = item(window->contentItem(), "latestReply");

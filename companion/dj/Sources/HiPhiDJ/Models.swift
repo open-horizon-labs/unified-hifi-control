@@ -135,7 +135,17 @@ public struct DJEvent: Identifiable, Equatable, Codable, Sendable {
 
 public struct DJError: LocalizedError, Sendable {
     public let errorDescription: String?
+    private(set) var unconfirmedWrite = false
+
     public init(_ message: String) { errorDescription = message }
+
+    /// The player may have acted even though its reply didn't confirm the write.
+    /// Keep that distinct from a refusal before dispatch.
+    @MainActor public init(_ message: String, playerReply: String, unconfirmedWrite: Bool = false) {
+        errorDescription = message
+        self.unconfirmedWrite = unconfirmedWrite
+        DJTrace.record("Player reply", playerReply)
+    }
 }
 
 @MainActor public protocol DJPlayer: AnyObject {

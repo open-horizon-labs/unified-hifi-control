@@ -174,6 +174,47 @@ pub(super) fn queue_row(g: &Graph, oid: u64) -> Result<Value> {
     Ok(out)
 }
 
+// Native playback joins distinct names with " / ". A shared collaborator
+// isn't enough: both lists must contain the same complete names.
+#[cfg(feature = "standalone")]
+fn same_artists(a: &str, b: &str) -> bool {
+    let contains_all = |list: &str, names: &str| {
+        names.split(" / ").all(|name| {
+            list.split(" / ")
+                .any(|other| name.trim().eq_ignore_ascii_case(other.trim()))
+        })
+    };
+    contains_all(a, b) && contains_all(b, a)
+}
+
+#[cfg(feature = "standalone")]
+pub(crate) fn matches_native(song: &crate::bus::NowPlaying, native: &Value) -> bool {
+    // The extension reports display lines and integer seconds. Its cover keys
+    // aren't broker image keys, so compare recording metadata, not artwork.
+    let matches = |field: &str, line: &str, expected: &str| {
+        [native.get(field), native["three_line"].get(line)]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|s| s.trim().eq_ignore_ascii_case(expected.trim()))
+    };
+    let duration = song.duration.zip(native["duration_seconds"].as_f64());
+    let enough_detail = match (song.artist.trim(), song.album.trim()) {
+        ("", "") => false,
+        ("", _) | (_, "") => duration.is_some_and(|(seconds, _)| seconds > 0.0),
+        _ => true,
+    };
+    enough_detail
+        && !song.title.trim().is_empty()
+        && matches("title", "line1", &song.title)
+        && matches("album", "line3", &song.album)
+        && duration.is_none_or(|(expected, actual)| (expected - actual).abs() < 1.0)
+        && (matches("artist", "line2", &song.artist)
+            || native["artist"]
+                .as_str()
+                .is_some_and(|names| same_artists(&song.artist, names)))
+}
+
 pub(super) fn now_playing(g: &Graph, z: &Object) -> Result<Value> {
     ensure!(
         number(z, "Mode") == 0 && z.field("AudioInput").is_null(),

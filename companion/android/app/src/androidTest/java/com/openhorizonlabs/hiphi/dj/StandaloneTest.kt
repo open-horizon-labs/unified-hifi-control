@@ -167,6 +167,21 @@ class StandaloneTest {
                 if (ui.runOnIdle { dj.page != Page.Deck }) ui.onNodeWithContentDescription("Back").performClick()
                 ui.onAllNodesWithText(studio.opening.first).onFirst().assertExists()
                 capture("listening")
+                // This extension-only Core has no writable library. Never imply a Roon save.
+                ui.onAllNodesWithContentDescription("DJ feedback").onFirst().performScrollTo().performClick()
+                ui.onNodeWithText("Like in DJ").assertIsDisplayed()
+                ui.onNodeWithText("Like in Roon").assertDoesNotExist()
+                ui.onNodeWithText("Like in DJ").performClick()
+                await { !it.busy && it.notice.contains("Liked") && it.notice.contains("DJ") }
+                ui.runOnIdle { dj.open(Page.History) }
+                ui.waitUntil(5_000) {
+                    ui.onAllNodesWithText("Liked on this device.").fetchSemanticsNodes().isNotEmpty()
+                }
+                ui.onNodeWithText("Like in DJ").assertIsSelected()
+                capture("private-feedback")
+                ui.onNodeWithText("Clear DJ feedback").performScrollTo().performClick()
+                await { !it.busy && it.notice.contains("Cleared") }
+                ui.runOnIdle { dj.back() }
                 ui.activityRule.scenario.recreate()
                 await { !it.busy && it.roomId == "roon:studio-1" && it.room?.optBoolean("playing") == true }
                 ui.onNodeWithContentDescription("Pause").performScrollTo().performClick()
