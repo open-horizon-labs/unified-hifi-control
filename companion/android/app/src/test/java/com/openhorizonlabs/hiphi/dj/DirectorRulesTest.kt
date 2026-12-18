@@ -8,6 +8,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -39,7 +40,7 @@ class DirectorRulesTest {
     }
 
     @Test fun previewAndQuestionsNeverInheritAModelPlaybackIntent() {
-        assertEquals(Intent.Preview, DirectorRules.resolveIntent("Surprise me", Intent.Play, previewOnly = true))
+        assertEquals(Intent.Preview, DirectorRules.resolveIntent("Surprise me", Intent.Question, previewOnly = true))
         assertEquals(Intent.Preview, DirectorRules.resolveIntent("Skip", Intent.Append, previewOnly = true))
         assertEquals(Intent.Preview, DirectorRules.resolveIntent(
             "Find some jazz and then play it, but don't play anything", Intent.Play, previewOnly = false))
@@ -51,6 +52,10 @@ class DirectorRulesTest {
             "Play some jazz but do not queue", Intent.Play, previewOnly = false))
         assertEquals(Intent.Preview, DirectorRules.resolveIntent(
             "Play some jazz, but just show me a preview", Intent.Play, previewOnly = false))
+        assertEquals(Intent.Preview, DirectorRules.resolveIntent(
+            "Play jazz, but show a preview first", Intent.Play, previewOnly = false))
+        assertEquals(Intent.Preview, DirectorRules.resolveIntent(
+            "Play jazz after I review the tracks", Intent.Append, previewOnly = false))
         assertEquals(Intent.Play, DirectorRules.resolveIntent("Can you play jazz?", Intent.Play, previewOnly = false))
     }
 
@@ -69,6 +74,8 @@ class DirectorRulesTest {
     @Test fun placementWordsOutrankTheModel() {
         assertEquals(Intent.AfterCurrent, DirectorRules.placement("Play this after the current song", Intent.Play))
         assertEquals(Intent.Append, DirectorRules.placement("Queue some Miles Davis", Intent.AfterCurrent))
+        assertEquals(Intent.Append, DirectorRules.placement("Play Miles Davis at the end of the queue", Intent.Play))
+        assertEquals(Intent.Play, DirectorRules.placement("Play Miles Davis now", Intent.Append))
         assertEquals(Intent.Preview, DirectorRules.placement("Play next: Kind of Blue", Intent.Preview))
     }
 
@@ -89,6 +96,7 @@ class DirectorRulesTest {
         assertNull(plan.named)
         assertEquals(listOf(Recording("Rocks", "Primal Scream")), plan.songs)
         assertNull(DirectorRules.interpret("""{"intent":"clearQueue","change":"replace"}"""))
+        assertNull(DirectorRules.interpret("""{"intent":"play","change":"replace","count":1.5}""")!!.count)
         assertNull(DirectorRules.interpret("""{"intent":"play"}"""))
         assertNull(DirectorRules.interpret("I'd play some jazz."))
     }
@@ -100,11 +108,22 @@ class DirectorRulesTest {
         )
     }
 
-    @Test fun explicitCountsNeedAMusicalModifier() {
-        assertEquals(3, DirectorRules.trackCount("Play 3 rock songs", "rock", null))
-        assertEquals(2, DirectorRules.trackCount("Play 2 songs", "", null))
-        assertEquals(7, DirectorRules.trackCount("Play 3 blues songs", "rock", 7))
+    @Test fun listenerCountsOutrankMissingOrIncorrectModelCounts() {
+        assertEquals(3, DirectorRules.trackCount("Play 3 blues songs", "rock", 7))
+        assertEquals(3, DirectorRules.trackCount("Play three blues songs", "", null))
+        assertEquals(2, DirectorRules.trackCount("Play a couple of jazz tracks", "jazz", 1))
+        assertEquals(1000, DirectorRules.trackCount("Preview 1,000 tracks", "", null))
+        assertEquals(-1, DirectorRules.trackCount("Play -1 track", "", null))
+        assertThrows(IllegalArgumentException::class.java) {
+            DirectorRules.trackCount("Play 2147483648 tracks", "", 1)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DirectorRules.trackCount("Play 2.5 tracks", "", 2)
+        }
         assertEquals(15, DirectorRules.trackCount("An hour of jazz", "jazz", 15))
+        assertEquals(6, DirectorRules.trackCount("Play a few rock tracks", "rock", 6))
+        assertEquals(30, DirectorRules.trackCount("Play two hours of jazz tracks", "jazz", 30))
+        assertNull(DirectorRules.trackCount("Play 3 Doors Down songs", "3 Doors Down", 3))
         assertNull(DirectorRules.trackCount("Play lively rock instead of EDM", "rock", 15))
     }
 
@@ -126,6 +145,55 @@ class DirectorRulesTest {
             Change.Adjust, "", "", emptyList())
         assertTrue(similar.anchored)
         assertEquals("More like Dreams by Fleetwood Mac", similar.direction)
+    }
+
+    @Test fun aNegativeMentionCannotBecomeANamedTrackOrRestoreAnExclusion() {
+        assertEquals(dreams, DirectorRules.requestedRecording("Play Dreams by Fleetwood Mac", dreams))
+        assertEquals(dreams, DirectorRules.requestedRecording("Queue ‘Dreams’ after this song", dreams))
+        assertEquals(dreams, DirectorRules.requestedRecording("Play Dreams by Fleetwood Mac, but not The Corrs", dreams))
+        assertEquals(Recording("Right Now", "Van Halen"),
+            DirectorRules.requestedRecording("Play Right Now", Recording("Right Now", "Van Halen")))
+        assertThrows(IllegalArgumentException::class.java) {
+            DirectorRules.requestedRecording("Play Dreams by Fleetwood Mac Tribute Band", dreams)
+        }
+        assertNull(DirectorRules.requestedRecording("Play something like Dreams by Fleetwood Mac", dreams))
+        val request = "Play rock, but don’t play Dreams By Fleetwood Mac"
+        assertNull(DirectorRules.requestedRecording(request, dreams))
+        val fresh = DirectorRules.steer(request, null, null, Change.Replace, "rock", "", emptyList(),
+            listOf("Primal Scream"))
+        assertTrue(DirectorRules.excludedRecording(dreams, fresh.exclusions))
+        assertThrows(IllegalArgumentException::class.java) {
+            DirectorRules.requestedRecording("Play Dreams, but don’t play Dreams", dreams)
+        }
+        val first = DirectorRules.steer("Play rock", null, null, Change.Replace, "rock", "", listOf("EDM", "R.E.M."),
+            listOf("Primal Scream"))
+        val corrected = DirectorRules.steer("More rock, but not EDM", first, null, Change.Adjust, "rock", "",
+            emptyList(), listOf("EDM", "Primal Scream"))
+        assertEquals(listOf("EDM", "R.E.M."), corrected.exclusions)
+        assertEquals("Primal Scream", DirectorRules.seedQuery(corrected))
+        val noRem = DirectorRules.steer("Play rock instead of R.E.M.", null, null, Change.Replace, "rock", "",
+            emptyList(), listOf("R.E.M.", "Primal Scream"))
+        assertEquals(listOf("r e m"), noRem.exclusions.map(DirectorRules::key))
+        assertEquals("Primal Scream", DirectorRules.seedQuery(noRem))
+    }
+
+    @Test fun anExplicitArtistConstrainsSeedsAndTracksAcrossAFollowUp() {
+        val first = DirectorRules.steer("Play three songs by Björk, but no remixes", null, null, Change.Replace,
+            "electronica", "", emptyList(), listOf("Four Tet", "Aphex Twin"))
+        assertEquals("Björk", DirectorRules.seedQuery(first))
+        val second = DirectorRules.steer("Make that two tracks", first, null, Change.Replace, "", "", emptyList(),
+            listOf("Four Tet"))
+        assertEquals(2, DirectorRules.trackCount("Make that two tracks", second.direction, 4))
+        assertEquals("Björk", DirectorRules.seedQuery(second))
+        val wrong = Recording("Two Thousand and Seventeen", "Four Tet")
+        assertEquals("Different artist", DirectorRules.rejection(
+            row("lms:room|1", wrong.title, wrong.artist), wrong, second.exclusions, false, null, second.artist))
+        val right = Recording("Jóga", "Björk")
+        assertNull(DirectorRules.rejection(
+            row("lms:room|2", right.title, right.artist), right, second.exclusions, false, null, second.artist))
+        val both = DirectorRules.steer("Play music by Björk or Four Tet", second, null, Change.Replace,
+            "electronica", "", emptyList(), listOf("Björk", "Four Tet"))
+        assertEquals("Björk;Four Tet", DirectorRules.seedQuery(both))
     }
 
     @Test fun onlyTheExactRecordingIsChosen() {
@@ -159,7 +227,7 @@ class DirectorRulesTest {
 
     @Test fun rockComparisonSurvivesAnIncorrectModelChangeAndSpeechWithoutPunctuation() {
         for (request in listOf("something more lively than this edm stuff. Rock maybe",
-            "something more lively than this edm stuff rock maybe?")) {
+            "something more lively than this edm stuff rock maybe?", "something more lively than this EDM stuff. Rock?")) {
             val previous = DirectorRules.Brief(direction = "EDM", seeds = listOf("Daft Punk"))
             val fresh = DirectorRules.steer(request, previous, null, Change.Similar, "EDM", "", emptyList(),
                 listOf("Daft Punk"))
@@ -167,7 +235,11 @@ class DirectorRulesTest {
             assertEquals(Change.Replace, fresh.change)
             assertEquals("lively rock", DirectorRules.key(fresh.summary))
             assertEquals("rock", DirectorRules.key(DirectorRules.seedQuery(fresh)))
-            assertEquals(listOf("edm"), fresh.exclusions)
+            assertEquals(listOf("edm"), fresh.exclusions.map(DirectorRules::key))
+            assertTrue(DirectorRules.excluded(
+                row("roon:z|1", "One More Time", "Daft Punk", genre = "Electronic Dance Music"), fresh.exclusions))
+            assertFalse(DirectorRules.excluded(
+                row("roon:z|2", "Everlong", "Foo Fighters", genre = "Rock"), fresh.exclusions))
             assertFalse(DirectorRules.suggestionsMatchDirection("EDM", fresh))
             assertFalse(DirectorRules.suggestionsMatchDirection("Jazz", fresh))
             assertTrue(DirectorRules.suggestionsMatchDirection("lively rock", fresh))

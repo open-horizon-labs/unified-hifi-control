@@ -135,13 +135,16 @@ public final class LocalDJ {
                        excluding: [DJTrack], first: Bool) async throws -> [DJRecording] {
         try Task.checkCancellation()
         let selection = DJSelection(brief: brief, room: room, history: history)
+        let prompt = try selection.prompt(preferences: preferences, excluding: excluding)
         let proposals: [DJRecording]
         do {
-            proposals = try await suggestions(selection.prompt(preferences: preferences, excluding: excluding), first: first)
-        } catch is DJContextOverflow {
+            proposals = try await suggestions(prompt, first: first)
+        } catch let overflow as DJContextOverflow {
             // Drop optional material only on actual model overflow. Still enforce all
             // exclusions, votes and repeats locally against the complete snapshot.
-            proposals = try await suggestions(selection.prompt(preferences: "", excluding: [], includeMemory: false), first: first)
+            let reduced = try selection.prompt(preferences: "", excluding: [], includeMemory: false)
+            guard reduced != prompt else { throw overflow }
+            proposals = try await suggestions(reduced, first: first)
         }
         try Task.checkCancellation()
         var used = Set(excluding.map { DJRecording($0).key })

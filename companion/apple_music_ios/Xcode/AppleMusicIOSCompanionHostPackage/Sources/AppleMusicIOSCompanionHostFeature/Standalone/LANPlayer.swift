@@ -2,6 +2,7 @@ import Foundation
 import HiPhiDJ
 import PhoneBridge
 import Security
+import os
 
 struct RoonConnection: Decodable, Equatable {
     enum State: String, Decodable { case connecting, authorizing, connected, offline }
@@ -142,18 +143,35 @@ final class LANPlayer: DJDiscoveryPlayer {
             queue = Self.reads
         default: queue = Self.worker
         }
-        let result: Data = await withCheckedContinuation { continuation in
-            queue.async {
-                String(decoding: input, as: UTF8.self).withCString { pointer in
-                    let output = uhc_phone_call(pointer)
-                    defer { uhc_phone_free(output) }
-                    continuation.resume(returning: Data(bytes: output, count: strlen(output)))
-                }
+        let result = try await Self.dispatch(enqueue: { queue.async(execute: $0) }) {
+            String(decoding: input, as: UTF8.self).withCString { pointer in
+                let output = uhc_phone_call(pointer)
+                defer { uhc_phone_free(output) }
+                return Data(bytes: output, count: strlen(output))
             }
         }
         let response = try JSONDecoder().decode(Response<T>.self, from: result)
         if let error = response.error { throw DJError(error) }
         return response.data
+    }
+
+    nonisolated static func dispatch<Value: Sendable>(
+        enqueue: @Sendable (@escaping @Sendable () -> Void) -> Void,
+        _ operation: @escaping @Sendable () -> Value
+    ) async throws -> Value {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                enqueue {
+                    // Check on the worker, not just when queuing. Once Rust owns
+                    // the request, unwind normally; a write already sent cannot be retried.
+                    if cancelled.withLock({ $0 }) { continuation.resume(throwing: CancellationError()) }
+                    else { continuation.resume(returning: operation()) }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
     }
 
     func discoverRoon() async throws -> [RoonServer] {
@@ -254,13 +272,12 @@ final class LANPlayer: DJDiscoveryPlayer {
         return try await call(["op": "search", "room": room.id, "query": query], as: [DJTrack].self) ?? []
     }
 
-    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws {
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
         try Task.checkCancellation()
-        if track.id.hasPrefix("catalog:") {
-            return try await playCatalog(in: room, profile: catalogListener,
-                                         item: String(track.id.dropFirst("catalog:".count)), enqueue: enqueue)
-        }
-        _ = try await call(["op": "play", "room": room.id, "id": track.id, "enqueue": enqueue], as: Empty.self)
+        let catalog = track.id.hasPrefix("catalog:")
+        try await sendSelection(in: room, profile: catalog ? catalogListener : nil,
+                                item: catalog ? String(track.id.dropFirst("catalog:".count)) : track.id,
+                                enqueue: enqueue, matching: matching)
     }
 
     func control(_ action: DJAction, in room: DJRoom) async throws {
@@ -326,9 +343,14 @@ final class LANPlayer: DJDiscoveryPlayer {
         return page
     }
 
-    func playCatalog(in room: DJRoom, profile: String, item: String, enqueue: Bool) async throws {
-        _ = try await call(["op": "playCatalog", "room": room.id, "profile": profile,
-                            "id": item, "enqueue": enqueue], as: Empty.self)
+    func sendSelection(in room: DJRoom, profile: String?, item: String, enqueue: Bool, matching: DJLineup?) async throws {
+        var request: [String: Any] = ["op": profile == nil ? "play" : "playCatalog",
+                                      "room": room.id, "id": item, "enqueue": enqueue]
+        request["profile"] = profile
+        if let matching {
+            request["expected"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(matching))
+        }
+        _ = try await call(request, as: Empty.self)
     }
 
     func mark(in room: DJRoom, profile: String, item: String, shelf: RoonShelf, action: RoonMark) async throws -> RoonMarks {

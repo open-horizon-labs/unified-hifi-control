@@ -360,6 +360,7 @@ private extension DJModelSource {
         do {
             let session = LanguageModelSession(instructions: instructions)
             let response = try await session.respond(to: prompt, generating: type)
+            try Task.checkCancellation()
             DJTrace.record("Apple output · \(type)", response.rawContent.jsonString)
             return response.content
         } catch LanguageModelSession.GenerationError.exceededContextWindowSize {

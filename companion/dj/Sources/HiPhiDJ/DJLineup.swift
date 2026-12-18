@@ -28,7 +28,7 @@ extension DJTrack {
 
 /// A lease on a player is only as good as its last observed recording and queue.
 /// Search references expire and never identify tracks in the observed queue.
-public struct DJLineup: Sendable {
+public struct DJLineup: Sendable, Encodable {
     public let room: DJRoom
     public let upcoming: [DJTrack]?
 
@@ -85,7 +85,7 @@ public struct DJLineup: Sendable {
         }
         try Task.checkCancellation()
         DJTrace.record(enqueue ? "Queue request" : "Play request", "\(track.title) — \(track.artist) in \(room.name)")
-        try await player.play(track, in: before.room, enqueue: enqueue)
+        try await player.play(track, in: before.room, enqueue: enqueue, matching: before)
         let deadline = ContinuousClock.now.advanced(by: timeout)
         repeat {
             let now = try await Self.read(room, player: player)

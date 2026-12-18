@@ -409,7 +409,7 @@ private struct LibraryItem: View {
         notice = nil
         do {
             session.endSet()
-            try await session.lan.playCatalog(in: room, profile: listener.id, item: record.id, enqueue: enqueue)
+            try await session.lan.sendSelection(in: room, profile: listener.id, item: record.id, enqueue: enqueue, matching: nil)
             notice = enqueue ? "Queued in \(room.name)." : "Playing in \(room.name)."
             await session.sampleRooms()
         } catch { alert = error.localizedDescription }

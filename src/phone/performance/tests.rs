@@ -374,6 +374,35 @@ async fn clearing_taste_while_idle_changes_the_next_mix_refill() {
 }
 
 #[tokio::test]
+async fn requested_artist_constrains_the_opener_and_each_refill() {
+    let fake = Fake::new(room("lms:p"));
+    fake.with(|w| {
+        w.mix = vec![
+            track("lms:p", "1", "Queen", "Unrelated"),
+            track("lms:p", "2", "Somebody to Love", "Queen"),
+            track("lms:p", "3", "Killer Queen", "Covers"),
+            track("lms:p", "4", "Under Pressure", "Queen & David Bowie"),
+            track("lms:p", "5", "Queen of Hearts", "Juice Newton"),
+            track("lms:p", "6", "Bicycle Race", "Queen"),
+        ];
+    });
+    let perf = perf();
+    let first = cue(
+        &perf,
+        &fake,
+        json!({
+            "room":"lms:p", "action":"surprise", "query":"Queen", "requiredArtist":"Queen"
+        }),
+    )
+    .await;
+    assert_eq!(first["tracks"][0]["title"], "Somebody to Love", "{first}");
+    assert_eq!(fake.titles(), ["Under Pressure"]);
+    fake.advance();
+    cue(&perf, &fake, json!({"room":"lms:p","action":"observe"})).await;
+    assert_eq!(fake.titles(), ["Bicycle Race"]);
+}
+
+#[tokio::test]
 async fn observe_refills_after_a_natural_advance_and_lets_go_after_a_foreign_change() {
     let fake = library_room();
     fake.with(|w| w.library.push(track("roon:z", "6", "Third", "E")));
@@ -505,6 +534,42 @@ async fn after_current_asks_first_and_accept_refuses_a_changed_queue() {
         "Added “Wanted” by W to the end of the queue."
     );
     assert_eq!(accepted["active"], false);
+}
+
+#[tokio::test]
+async fn model_cues_cannot_adopt_a_queue_edited_while_thinking() {
+    for action in ["play", "surprise"] {
+        let fake = library_room();
+        let perf = perf();
+        let snapshot = json!({"room":"roon:z","action":"snapshot"});
+        let guard = cue(&perf, &fake, snapshot.clone()).await["guard"].clone();
+        let mut request = json!({
+            "room":"roon:z", "action":action, "guard":guard,
+            "tracks":[track("roon:z","4","Fresh","C")]
+        });
+        fake.with(|w| w.upcoming.push(row("My choice", "Me")));
+        let refused = cue(&perf, &fake, request.clone()).await;
+        assert!(
+            refused["notice"].as_str().unwrap().contains("changed"),
+            "{refused}"
+        );
+        assert_eq!(fake.titles(), ["Displaced", "My choice"]);
+        assert!(fake.writes().is_empty());
+
+        request["guard"] = cue(&perf, &fake, snapshot.clone()).await["guard"].clone();
+        cue(&perf, &fake, json!({"action":"end"})).await;
+        let cancelled = cue(&perf, &fake, request.clone()).await;
+        assert_eq!(cancelled["stale"], true);
+        assert!(fake.writes().is_empty());
+
+        request["guard"] = cue(&perf, &fake, snapshot).await["guard"].clone();
+        cue(&perf, &fake, request.clone()).await;
+        assert!(!fake.writes()[0].1);
+        let sent = fake.writes();
+        let replay = cue(&perf, &fake, request).await;
+        assert_eq!(replay["stale"], true);
+        assert_eq!(fake.writes(), sent);
+    }
 }
 
 #[tokio::test]

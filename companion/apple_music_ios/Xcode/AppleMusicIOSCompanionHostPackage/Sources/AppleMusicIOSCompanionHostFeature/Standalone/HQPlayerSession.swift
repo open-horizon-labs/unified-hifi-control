@@ -65,8 +65,10 @@ final class HQPlayerSession {
 
     func open(question: String) async {
         visible = true
+        let choice = session.modelRevision
         await refresh()
-        if !question.isEmpty, snapshot?.status.connected == true, session.modelAvailable {
+        if !question.isEmpty, snapshot?.status.connected == true,
+           session.modelAvailable, session.modelRevision == choice {
             await ask(question)
         }
     }
@@ -149,13 +151,19 @@ final class HQPlayerSession {
 
     func clearAnswer() { answer = nil }
 
+    func modelChanged() {
+        inference?.cancel()
+        answer = nil
+    }
+
     func ask(_ query: String) async {
-        await perform("Asking \(session.modelName)…") { ticket in
+        let choice = session.modelRevision
+        let model = session.dj.source
+        await perform("Asking \(model.name)…") { ticket in
             answer = nil
             let latest = try await read(ticket)
+            guard session.modelRevision == choice else { throw CancellationError() }
             let scoped = try tools(latest)
-            let model = session.dj.source
-            let choice = session.modelRevision
             // Runs as its own task so leaving the pane stops the model, not just ignores it.
             let work = Task { try await HQPlayerAssistant.ask(query, tools: scoped, model: model) }
             inference = work

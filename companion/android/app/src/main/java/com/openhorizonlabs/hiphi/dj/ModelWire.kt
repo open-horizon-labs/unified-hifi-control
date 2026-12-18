@@ -1,6 +1,7 @@
 package com.openhorizonlabs.hiphi.dj
 
 import com.google.mlkit.genai.common.GenAiException
+import com.google.mlkit.genai.prompt.Candidate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -9,8 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
@@ -53,13 +54,13 @@ sealed interface GemmaState {
     data class Downloading(val bytes: Long) : GemmaState
     data object Verifying : GemmaState
     data object Removing : GemmaState
-    data object Ready : GemmaState
+    data object Installed : GemmaState
     data class Problem(val text: String, val bytes: Long) : GemmaState
 }
 
 data class Readiness(val available: Boolean, val status: String)
 
-/** Whether the selected option can answer now. Nothing here falls back to another option. */
+/** Whether a request can start with the selected option. Nothing here falls back to another option. */
 fun readiness(
     choice: ModelChoice,
     nano: NanoState,
@@ -79,7 +80,7 @@ fun readiness(
         is NanoState.Problem -> Readiness(false, nano.text)
     }
     ModelChoice.Gemma -> when (gemma) {
-        GemmaState.Ready -> Readiness(true, if (gemmaLoading) "Loading Gemma 4…" else "Gemma 4 runs on this phone.")
+        GemmaState.Installed -> Readiness(true, if (gemmaLoading) "Loading Gemma 4…" else "Gemma 4 is downloaded for on-device use.")
         GemmaState.Missing -> Readiness(false, "Download Gemma 4 (${gigabytes(GemmaAsset.SIZE)}) to use it on this phone.")
         is GemmaState.Paused -> Readiness(false, "Gemma 4 download paused at ${gigabytes(gemma.bytes)} of ${gigabytes(GemmaAsset.SIZE)}.")
         is GemmaState.Downloading -> Readiness(false, "Downloading Gemma 4… ${gigabytes(gemma.bytes)} of ${gigabytes(GemmaAsset.SIZE)}")
@@ -219,6 +220,15 @@ internal fun gemmaContextOverflow(message: String?): Boolean {
         ("token" in text && ("capacity" in text || "too long" in text || "exceed" in text))
 }
 
+internal fun nanoAnswer(text: String?, finishReason: Int?): String {
+    when (finishReason) {
+        null, Candidate.FinishReason.STOP -> Unit
+        Candidate.FinishReason.MAX_TOKENS -> throw ModelFailure("Gemini Nano ran out of room for the answer. Try a shorter request.")
+        else -> throw ModelFailure("Gemini Nano stopped before finishing. Try again.")
+    }
+    return text?.trim().orEmpty().ifEmpty { throw ModelFailure("Gemini Nano returned no answer.") }
+}
+
 /** Plain messages for ML Kit GenAI error codes. */
 fun nanoProblem(code: Int): String = when (code) {
     GenAiException.ErrorCode.REQUEST_TOO_LARGE -> "This request is too long for Gemini Nano. Try a shorter one."
@@ -243,18 +253,22 @@ internal class ModelRequests {
     private val pending = mutableMapOf<Deferred<String>, Request>()
     private var closed = false
 
-    suspend fun run(choice: ModelChoice, block: suspend CoroutineScope.() -> String): String = coroutineScope {
+    suspend fun run(choice: ModelChoice, block: suspend CoroutineScope.() -> String): String = supervisorScope {
         if (closed) throw ModelFailure("HiPhi closed.")
         val request = Request(choice)
         val work = async(Dispatchers.IO, start = CoroutineStart.LAZY, block = block)
         pending[work] = request
         try {
-            val reply = work.await()
+            val reply = try {
+                work.await()
+            } catch (e: Exception) {
+                ensureActive()
+                request.reason?.let { throw ModelFailure(it) }
+                if (e is CancellationException) throw ModelFailure("${choice.label} stopped. Try again.")
+                throw e
+            }
             request.reason?.let { throw ModelFailure(it) } // It may have finished just before stop().
             reply
-        } catch (e: CancellationException) {
-            ensureActive()
-            throw ModelFailure(request.reason ?: "${choice.label} stopped. Try again.")
         } finally {
             // Keep a cancelled worker visible to close() until it has finished releasing native resources.
             if (!work.isCompleted) withContext(NonCancellable) { work.join() }
@@ -281,7 +295,7 @@ internal class ModelRequests {
  * Runs a blocking call on IO and calls [cancel] from the waiting coroutine if the caller is cancelled,
  * so a native generation or socket read is interrupted instead of finishing unseen.
  */
-internal suspend fun <T> blocking(cancel: () -> Unit, block: suspend CoroutineScope.() -> T): T = coroutineScope {
+internal suspend fun <T> blocking(cancel: () -> Unit, block: suspend CoroutineScope.() -> T): T = supervisorScope {
     val work = async(Dispatchers.IO) {
         ensureActive()
         block()

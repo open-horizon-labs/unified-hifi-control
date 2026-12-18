@@ -171,7 +171,8 @@ private fun Pane(dj: DJSession, page: Page, modifier: Modifier, primary: Boolean
         Header(dj, page, primary)
         if (primary) {
             if (dj.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            Status(dj, page)
+            val playersVisible = dj.page == Page.Players || (side && dj.page == Page.Deck && dj.room == null)
+            Status(dj, playersVisible)
         }
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (page) {
@@ -249,9 +250,9 @@ private fun Header(dj: DJSession, page: Page, primary: Boolean) {
 private fun roomLabel(room: JSONObject) = "${room.str("name")} · ${room.str("provider")}"
 
 @Composable
-private fun ColumnScope.Status(dj: DJSession, page: Page) {
+private fun ColumnScope.Status(dj: DJSession, playersVisible: Boolean) {
     val connection = dj.connection
-    val approval = page != Page.Players && connection.str("state") == "authorizing"
+    val approval = !playersVisible && connection.str("state") == "authorizing"
     if (!approval && dj.notice.isBlank()) return
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth().weight(0.45f, fill = false)) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)

@@ -17,7 +17,7 @@ pub(crate) trait Player: Sync {
     async fn play(&self, room: &str, id: &str, enqueue: bool) -> Result<()>;
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(crate) struct Lineup {
     pub room: Room,
     /// The rows after the current recording. None means the queue can't be established;

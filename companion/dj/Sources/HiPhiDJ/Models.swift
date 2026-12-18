@@ -141,6 +141,6 @@ public struct DJError: LocalizedError, Sendable {
 @MainActor public protocol DJPlayer: AnyObject {
     func rooms() async throws -> [DJRoom]
     func search(_ query: String, in room: DJRoom) async throws -> [DJTrack]
-    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws
     func control(_ action: DJAction, in room: DJRoom) async throws
 }

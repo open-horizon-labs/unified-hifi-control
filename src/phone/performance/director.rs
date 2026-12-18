@@ -4,7 +4,7 @@ use super::model::{rows_match, Event, Kind, Room, Track};
 use super::selection::Selection;
 use super::taste::Taste;
 use super::text::key;
-use super::{interrupted, Action, Outcome, Pending, Set, Source, Turn};
+use super::{interrupted, Action, Cue, Outcome, Pending, Set, Source, Turn};
 use anyhow::{bail, ensure, Result};
 use std::collections::HashSet;
 
@@ -59,6 +59,16 @@ fn validate(room: &Room, tracks: &[Track]) -> Result<()> {
 }
 
 impl Turn<'_> {
+    pub(super) async fn initial<P: Player>(&self, player: &P, room: &str) -> Result<Lineup> {
+        let expected = self.expected.as_ref();
+        let actual = read(self, player, room, expected.map(|s| &s.room)).await?;
+        ensure!(
+            expected.is_none_or(|before| before.unchanged(&actual)),
+            "Playback or the queue changed. I left the room alone."
+        );
+        Ok(actual)
+    }
+
     /// Listening memory is optional context. Its absence never blocks playback.
     async fn history<P: Player>(&self, player: &P, room: &str) -> Result<Vec<Event>> {
         match self.guard(player.events(room)).await {
@@ -131,7 +141,7 @@ impl Turn<'_> {
                 .deliver(player, pending.snapshot, &pending.tracks, true)
                 .await;
         }
-        let snapshot = read(self, player, room_id, None).await?;
+        let snapshot = self.initial(player, room_id).await?;
         let room = &snapshot.room;
         let name = room.label().to_owned();
         validate(room, &tracks)?;
@@ -293,18 +303,23 @@ impl Turn<'_> {
         &self,
         player: &P,
         room_id: &str,
-        action: Action,
-        query: Option<String>,
-        profile: Option<String>,
+        cue: Cue,
         previous: Option<Set>,
     ) -> Result<Outcome> {
+        let Cue {
+            action,
+            query,
+            profile,
+            required_artist,
+            ..
+        } = cue;
         let previous = previous.filter(|set| set.room == room_id);
         let taste = match (profile.as_deref(), &previous) {
             (Some(profile), _) => Taste::parse(profile),
             (None, Some(set)) => set.taste.clone(),
             (None, None) => Taste::default(),
         };
-        let snapshot = read(self, player, room_id, None).await?;
+        let snapshot = self.initial(player, room_id).await?;
         let room = snapshot.room.clone();
         let name = room.label().to_owned();
         ensure!(room.can_search, "Choose a room that supports music search.");
@@ -318,6 +333,11 @@ impl Turn<'_> {
             .as_ref()
             .map(|s| s.brief.clone())
             .unwrap_or_default();
+        brief.required_artist = required_artist.filter(|artist| !artist.trim().is_empty());
+        if let Some(artist) = &brief.required_artist {
+            let requested = key(artist);
+            brief.artists.retain(|name| key(name) != requested);
+        }
         let (source, after) = match action {
             Action::Surprise => {
                 brief.anchor = None;

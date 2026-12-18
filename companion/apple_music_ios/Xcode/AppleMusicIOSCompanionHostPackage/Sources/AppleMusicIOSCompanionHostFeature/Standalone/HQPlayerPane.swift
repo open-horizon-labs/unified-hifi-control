@@ -100,6 +100,9 @@ struct HQPlayerPane: View {
         .onChange(of: session.rooms) { _, _ in
             Task { await player.followPlayback() }
         }
+        .onChange(of: session.modelRevision) { _, _ in
+            player.modelChanged()
+        }
         .onChange(of: player.snapshot?.room.current) { _, _ in
             scrub = nil
             player.clearAnswer()

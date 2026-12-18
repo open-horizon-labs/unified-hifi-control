@@ -1,5 +1,6 @@
 package com.openhorizonlabs.hiphi.dj
 
+import com.google.mlkit.genai.prompt.Candidate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -83,7 +84,7 @@ class ModelHostTest {
     @Test
     fun remoteNeedsBothKeyAndConsent() {
         fun remote(key: Boolean, consent: Boolean) = readiness(
-            ModelChoice.Luna, NanoState.Ready, GemmaState.Ready, false, key, consent, "https://llm.example.net/v1",
+            ModelChoice.Luna, NanoState.Ready, GemmaState.Installed, false, key, consent, "https://llm.example.net/v1",
         )
         assertFalse(remote(key = true, consent = false).available)
         assertTrue(remote(key = true, consent = false).status.contains("llm.example.net"))
@@ -94,12 +95,20 @@ class ModelHostTest {
     @Test
     fun unavailableChoiceNeverBorrowsAnotherOption() {
         // Gemma is installed and a remote tier is fully set up, but Nano is chosen and unsupported.
-        val nano = readiness(ModelChoice.Nano, NanoState.Unsupported, GemmaState.Ready, false, true, true, Endpoint.OPENAI)
+        val nano = readiness(ModelChoice.Nano, NanoState.Unsupported, GemmaState.Installed, false, true, true, Endpoint.OPENAI)
         assertFalse(nano.available)
         val gemma = readiness(ModelChoice.Gemma, NanoState.Ready, GemmaState.Paused(10), false, true, true, Endpoint.OPENAI)
         assertFalse(gemma.available)
         assertFalse(readiness(ModelChoice.Gemma, NanoState.Ready, GemmaState.Verifying, false, true, true, Endpoint.OPENAI).available)
-        assertTrue(readiness(ModelChoice.Gemma, NanoState.Unsupported, GemmaState.Ready, true, false, false, Endpoint.OPENAI).available)
+        assertTrue(readiness(ModelChoice.Gemma, NanoState.Unsupported, GemmaState.Installed, true, false, false, Endpoint.OPENAI).available)
+    }
+
+    @Test
+    fun nanoDoesNotDeliverIncompleteSuggestionsEvenWhenTheyParse() {
+        val proposal = """{"intent":"play","query":"Teardrop"}"""
+        assertEquals(proposal, nanoAnswer(proposal, Candidate.FinishReason.STOP))
+        assertTrue(failure { nanoAnswer(proposal, Candidate.FinishReason.MAX_TOKENS) }.contains("shorter request"))
+        assertFalse(failure { nanoAnswer(proposal, Candidate.FinishReason.OTHER) }.contains(proposal))
     }
 
     @Test
@@ -110,7 +119,8 @@ class ModelHostTest {
         assertFalse(luna.getBoolean("store"))
         val sol = Responses.request(ModelChoice.Sol, "x", Endpoint.OPENAI)
         assertEquals("gpt-6.2-sol", sol.getString("model"))
-        assertNotEquals(luna.getJSONObject("reasoning").getString("effort"), sol.getJSONObject("reasoning").getString("effort"))
+        assertEquals("low", luna.getJSONObject("reasoning").getString("effort"))
+        assertEquals("medium", sol.getJSONObject("reasoning").getString("effort"))
     }
 
     @Test
@@ -239,6 +249,23 @@ class ModelHostTest {
         assertTrue(completed.await(5, TimeUnit.SECONDS))
         requests.stop("The model changed.")
         assertEquals("The model changed.", withTimeout(5_000) { reply.await() })
+    }
+
+    @Test
+    fun withdrawingPermissionDiscardsAProviderFailureQueuedForDelivery() = runBlocking {
+        val requests = ModelRequests()
+        val completed = CountDownLatch(1)
+        val error = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching {
+                requests.run(ModelChoice.Sol) {
+                    coroutineContext[Job]!!.invokeOnCompletion { completed.countDown() }
+                    throw ModelFailure("Original service error.")
+                }
+            }.exceptionOrNull()?.message
+        }
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
+        requests.stop("Permission withdrawn.") { it.remote }
+        assertEquals("Permission withdrawn.", withTimeout(5_000) { error.await() })
     }
 
     @Test

@@ -90,7 +90,9 @@ private final class RoomPlayer: DJSetPlayer {
     func upcoming(in room: DJRoom) async throws -> [DJTrack]? { tail }
     func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] { XCTFail(); return [] }
     func control(_ action: DJAction, in room: DJRoom) async throws { XCTFail() }
-    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws {
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
+        XCTAssertEqual(matching?.room, self.room)
+        XCTAssertEqual(matching?.upcoming, tail)
         writes.append((enqueue ? "queue " : "play ") + track.id)
         guard !acceptWithoutChange else { return }
         let observed = DJTrack(id: "", title: track.title, artist: track.artist)

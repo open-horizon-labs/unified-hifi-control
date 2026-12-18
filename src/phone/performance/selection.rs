@@ -19,6 +19,8 @@ pub(crate) struct Brief {
     pub rejected: Vec<Track>,
     /// "More like this" seed. Cleared by a rejection or a surprise.
     pub anchor: Option<Track>,
+    /// An explicit "by artist" request, not just a search hint.
+    pub required_artist: Option<String>,
     /// Prefer recordings this room hasn't played.
     pub discovery: bool,
 }
@@ -165,6 +167,11 @@ impl Selection<'_> {
     fn eligible(&self, track: &Track, excluding: &[Track]) -> bool {
         track.playable()
             && !track.artist.trim().is_empty()
+            && self
+                .brief
+                .required_artist
+                .as_deref()
+                .is_none_or(|artist| track.credits(artist) || credited(&track.artist, artist))
             && !self.excluded(track)
             && !self
                 .room

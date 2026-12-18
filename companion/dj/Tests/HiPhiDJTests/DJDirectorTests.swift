@@ -206,6 +206,6 @@ private final class SearchPlayer: DJPlayer {
     var results = [DJTrack]()
     func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] { results }
     func rooms() async throws -> [DJRoom] { XCTFail("Unexpected room lookup"); return [] }
-    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws { XCTFail("Selection must not play") }
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws { XCTFail("Selection must not play") }
     func control(_ action: DJAction, in room: DJRoom) async throws { XCTFail("Selection must not operate a player") }
 }

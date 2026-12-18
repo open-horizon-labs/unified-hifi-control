@@ -25,10 +25,7 @@ final class DJSession: ObservableObject {
             if room?.id.hasPrefix("roon:") == true { performance.end(); clearProposals() }
         }
     }
-    // A MusicKit grant (including one for remote pairing) is not a choice to
-    // observe this device. Preserve an existing local pin across the upgrade.
-    private var useDeviceMusic = UserDefaults.standard.object(forKey: "dj.deviceMusic") as? Bool
-        ?? (UserDefaults.standard.string(forKey: "dj.pinnedRoom") == "applemusic:iphone")
+    private var enablingDeviceMusic = false
     @Published private(set) var lanEnabled = false
     @Published private(set) var settings = LANSettings()
     @Published private(set) var memory = ListeningMemory()
@@ -50,7 +47,10 @@ final class DJSession: ObservableObject {
     }
 
     let lan = LANPlayer()
-    private let music = PhoneMusic()
+    // A MusicKit grant (including one for remote pairing) is not a choice to
+    // observe this device. Preserve an existing local pin across the upgrade.
+    private let music = PhoneMusic(enabled: UserDefaults.standard.object(forKey: "dj.deviceMusic") as? Bool
+        ?? (UserDefaults.standard.string(forKey: "dj.pinnedRoom") == "applemusic:iphone"))
     let dj: LocalDJ
     let models: DJModels
     let performance: DJPerformance
@@ -196,7 +196,7 @@ final class DJSession: ObservableObject {
             let local = try await lan.rooms()
             let connection = settings.roon && !local.contains(where: { $0.id.hasPrefix("roon:") })
                 ? try await lan.roonConnection() : nil
-            let phone = useDeviceMusic ? try await music.rooms() : []
+            let phone = try await music.rooms()
             let status = settings.roon ? (try? await lan.libraryStatus()) ?? .unavailable : .disabled
             guard generation == revision, !Task.isCancelled else { return }
             if status != libraryStatus {
@@ -319,11 +319,12 @@ final class DJSession: ObservableObject {
     }
 
     func connectApple() async {
-        guard !busy else { return }
+        guard !busy, !enablingDeviceMusic else { return }
+        enablingDeviceMusic = true
+        defer { enablingDeviceMusic = false }
         musicIssue = nil
         do {
-            try await music.authorize()
-            useDeviceMusic = true
+            try await music.enable()
             UserDefaults.standard.set(true, forKey: "dj.deviceMusic")
             generation += 1
             await sample()
@@ -332,10 +333,11 @@ final class DJSession: ObservableObject {
     }
 
     func disableApple() async {
-        useDeviceMusic = false
+        music.disable()
         UserDefaults.standard.set(false, forKey: "dj.deviceMusic")
         musicIssue = nil
-        music.clearPreview()
+        appleAuthorized = false
+        rooms.removeAll { $0.id == "applemusic:iphone" }
         if selectedID == "applemusic:iphone" { unpin() }
         else { generation += 1 }
         await sample()
@@ -462,7 +464,7 @@ final class DJSession: ObservableObject {
             do {
                 for track in tracks {
                     guard revision == generation, self.room?.id == room.id else { throw CancellationError() }
-                    try await engine.play(track, in: room, enqueue: enqueue || sent > 0)
+                    try await engine.play(track, in: room, enqueue: enqueue || sent > 0, matching: nil)
                     sent += 1
                 }
                 message = "Sent \(sent) \(sent == 1 ? "track" : "tracks") to \(room.name)."

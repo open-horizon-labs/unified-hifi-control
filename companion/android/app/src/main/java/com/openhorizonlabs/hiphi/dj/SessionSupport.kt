@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /** A refusal or failure reported by the Rust engine. Its text is already written for the listener. */
@@ -208,6 +209,15 @@ internal fun sampleAnchor(before: JSONObject?, beforeAt: Long, after: JSONObject
     return if (drift in 0.0..1.5) now - (drift * 1000).toLong() else now
 }
 
+/** Reanchor a seek when a later sample moves, including a seek back to the exact cached second. */
+internal class SeekReadback(val track: JSONObject, private val seconds: Int, private val firstRequest: Long) {
+    fun arrived(requested: Long, before: JSONObject?, after: JSONObject): Boolean {
+        if (requested < firstRequest) return false
+        val seek = after.num("seekPosition") ?: return false
+        return seek == seconds.toDouble() || seek != before?.num("seekPosition")
+    }
+}
+
 /** Keep unchanged rows as the same instances, and the same list when nothing changed at all. */
 internal fun reuseRows(old: List<JSONObject>, fresh: List<JSONObject>): List<JSONObject> {
     if (old.isEmpty() && fresh.isEmpty()) return old
@@ -237,6 +247,32 @@ internal fun sameRoon(a: JSONObject, b: JSONObject): Boolean = roonIdentity.all 
         else -> value
     }
     plain(a.opt(it)) == plain(b.opt(it))
+}
+
+// Music Assistant's zone ID contains its raw player ID, not the configured server.
+// Do not carry the pin to a replacement server reporting the same raw ID.
+private fun pinSource(id: String, config: JSONObject): List<Any> {
+    if (!id.startsWith("musicassistant:")) return emptyList()
+    val settings = LanSettings.draft(config)
+    return listOf(settings.maHost.trim().lowercase(), LanSettings.port(settings.maPort) ?: 0, settings.maTLS)
+}
+
+internal fun samePinSource(id: String, before: JSONObject, after: JSONObject): Boolean =
+    pinSource(id, before) == pinSource(id, after)
+
+internal fun savedPin(id: String, config: JSONObject): String =
+    obj("id" to id, "source" to JSONArray(pinSource(id, config))).toString()
+
+internal fun restoredPin(value: String, config: JSONObject): String {
+    // Earlier Android installs kept the bare ID alongside these same player settings.
+    if (!value.startsWith('{')) return value
+    val pin = try {
+        JSONObject(value)
+    } catch (_: JSONException) {
+        return ""
+    }
+    val id = pin.str("id")
+    return id.takeIf { sameJson(pin.optJSONArray("source"), JSONArray(pinSource(id, config))) }.orEmpty()
 }
 
 /**

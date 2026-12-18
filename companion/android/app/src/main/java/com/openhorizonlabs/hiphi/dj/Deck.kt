@@ -72,6 +72,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -98,8 +99,13 @@ fun Deck(dj: DJSession) {
     val room = dj.room
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val wide = maxWidth >= wideDeck
+        val shallow = maxHeight < 400.dp
         val compact = maxHeight < 680.dp && maxWidth >= 300.dp
         val scroll = rememberScrollState()
+        // Reveal the player on a new cue, not on refills, questions or previews.
+        LaunchedEffect(dj.sendingMusic) {
+            if (dj.sendingMusic && dj.director.draft.isEmpty()) scroll.scrollTo(0)
+        }
         Column(
             Modifier.fillMaxWidth().verticalScroll(scroll).padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -108,12 +114,18 @@ fun Deck(dj: DJSession) {
                 Idle(dj)
             } else if (wide) {
                 Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                    Column(Modifier.width(280.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Cover(dj, room, 280.dp)
+                    Column(if (shallow) Modifier.weight(1f) else Modifier.width(280.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (shallow) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (room.optJSONObject("current") != null) Cover(dj, room, 72.dp)
+                                Titles(room, center = false)
+                            }
+                        } else Cover(dj, room, 280.dp)
                         Places(dj, room)
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Titles(room, center = false)
+                        if (!shallow) Titles(room, center = false)
                         Transport(dj)
                         Request(dj, room)
                     }
@@ -144,6 +156,11 @@ private fun Idle(dj: DJSession) {
     Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val rooms = dj.rooms
+        if (rooms.isEmpty() && dj.connection.str("state") == "authorizing") {
+            Text("Waiting for Roon", style = MaterialTheme.typography.titleLarge)
+            Hint("Your rooms will appear here after approval.")
+            return@Column
+        }
         Text(
             if (rooms.isNotEmpty()) "Choose a player" else "No player yet",
             style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center,
@@ -504,10 +521,13 @@ private fun Request(dj: DJSession, room: JSONObject) {
     val searchable = room.optBoolean("canSearch")
     val toHqp = hqp && model && DirectorRules.addressesHqp(term)
     val canRequest = searchable || (hqp && model)
+    val focus = LocalFocusManager.current
 
     fun send(preview: Boolean) {
         if (term.isNotEmpty()) {
-            director.submit(if (!searchable && hqp && !toHqp) "HQPlayer: $term" else term, preview)
+            director.submit(if (!searchable && hqp && !toHqp) "HQPlayer: $term" else term,
+                preview, searchOnly = !model)
+            if (director.draft.isEmpty()) focus.clearFocus()
         }
     }
 

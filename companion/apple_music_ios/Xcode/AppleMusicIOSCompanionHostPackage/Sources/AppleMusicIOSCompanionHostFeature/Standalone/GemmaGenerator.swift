@@ -15,6 +15,7 @@ actor GemmaGenerator: DJGenerator {
     private let cacheDirectory: URL
     private var engine: Engine?
     private var conversation: Conversation?
+    private var replyID = 0
     /// Changes whenever the engine is released, so a reply started before that is discarded.
     private var epoch = 0
     private var running = false
@@ -64,9 +65,13 @@ actor GemmaGenerator: DJGenerator {
             samplerConfig: sampler,
             enableResponseFormat: format != nil)
         let active = try await engine.createConversation(with: config)
+        replyID += 1
+        let id = replyID
         conversation = active
         defer {
-            if conversation === active { conversation = nil }
+            // Stream iteration can stop before the cancellation handler's actor hop.
+            if Task.isCancelled { try? active.cancel() }
+            conversation = nil
             active.close()
         }
         try current(started)
@@ -75,10 +80,15 @@ actor GemmaGenerator: DJGenerator {
         try await withTaskCancellationHandler {
             for try await chunk in stream { text += chunk.toString }
         } onCancel: {
-            try? active.cancel()
+            Task { await self.cancelReply(id) }
         }
         try current(started)
         return text
+    }
+
+    private func cancelReply(_ id: Int) {
+        guard id == replyID, let conversation else { return }
+        try? conversation.cancel()
     }
 
     /// Only a runtime failure of the constrained turn itself is retried, never a cancellation,

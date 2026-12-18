@@ -22,6 +22,7 @@ mod history;
 mod hqp;
 pub(crate) mod memory;
 pub(crate) mod performance;
+pub use performance::ExpectedLineup;
 mod playing;
 mod volume;
 
@@ -65,6 +66,7 @@ pub enum Request {
         profile: String,
         id: String,
         enqueue: bool,
+        expected: Option<ExpectedLineup>,
     },
     Mark {
         room: String,
@@ -94,6 +96,7 @@ pub enum Request {
         room: String,
         id: String,
         enqueue: bool,
+        expected: Option<ExpectedLineup>,
     },
     Control {
         room: String,
@@ -332,7 +335,8 @@ async fn roon_selections(
         if hit["playable"] != true || (tracks_only && hit["navigable"] != false) {
             continue;
         }
-        let (Some(key), Some(title)) = (hit["item_key"].as_str(), hit["title"].as_str()) else {
+        let key = hit["item_key"].as_str().filter(|key| !key.is_empty());
+        let (Some(key), Some(title)) = (key, hit["title"].as_str()) else {
             continue;
         };
         // A title-only re-walk could play a different version. On expiration
@@ -368,7 +372,7 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
     let mut rows = Vec::new();
     match ZoneTarget::classify(room) {
         ZoneTarget::Roon => {
-            let page = state
+            let pages = state
                 .adapter_registry
                 .library_content(
                     "roon",
@@ -376,10 +380,15 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
                     &json!({"zone_id":room,"query":query}),
                 )
                 .await?;
-            rows = roon_selections(state, room, &page, false).await?;
+            for page in pages
+                .as_array()
+                .ok_or_else(|| anyhow!("Missing Roon search results."))?
+            {
+                rows.extend(roon_selections(state, room, page, false).await?);
+            }
         }
         ZoneTarget::Lms => {
-            for hit in state.lms.search(&query, Some(room), None).await? {
+            for hit in state.lms.search_for_player(&query, room).await? {
                 let Some(target) = LmsPlayTarget::mintable(&hit) else {
                     continue;
                 };
@@ -561,7 +570,13 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             profile,
             id,
             enqueue,
-        } => collection::play(state, &room, &profile, &id, enqueue).await,
+            expected,
+        } => {
+            if let Some(expected) = expected {
+                Box::pin(expected.check(engine, &room)).await?;
+            }
+            collection::play(state, &room, &profile, &id, enqueue).await
+        }
         Request::Mark {
             room,
             profile,
@@ -571,7 +586,15 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
         } => collection::mark(state, &room, &profile, &id, shelf, action).await,
         Request::Search { room, query } => search(state, &room, query).await,
         Request::Discovery { room, offset } => discovery(state, &room, offset).await,
-        Request::Play { room, id, enqueue } => {
+        Request::Play {
+            room,
+            id,
+            enqueue,
+            expected,
+        } => {
+            if let Some(expected) = expected {
+                Box::pin(expected.check(engine, &room)).await?;
+            }
             let token = id
                 .strip_prefix(&room)
                 .and_then(|id| id.strip_prefix('|'))

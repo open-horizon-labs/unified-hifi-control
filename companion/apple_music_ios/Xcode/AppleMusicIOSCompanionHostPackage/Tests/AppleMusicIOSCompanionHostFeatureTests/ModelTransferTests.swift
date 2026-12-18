@@ -44,10 +44,11 @@ struct ModelTransferTests {
         }
     }
 
-    @Test func cancellingWhileWaitingForTheBodyLeavesThePrefixForTheOwner() async throws {
+    @Test(arguments: ["hold", "full-hold"])
+    func cancellingWhileWaitingForTheBodyLeavesThePrefixForTheOwner(reply: String) async throws {
         try await withPartial { file in
             let (events, report) = AsyncStream<ModelTransfer.Event>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            let job = transfer("hold", file) { _ = report.yield($0) }
+            let job = transfer(reply, file) { _ = report.yield($0) }
             let running = Task { try await job.run() }
             defer {
                 running.cancel()
@@ -56,7 +57,7 @@ struct ModelTransferTests {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     for await event in events {
-                        if case .received(let count) = event, count == Int64(ModelServer.prefix.count) { return }
+                        if case .received = event { return }
                     }
                     throw URLError(.cannotDecodeContentData)
                 }
@@ -133,7 +134,7 @@ private final class ModelServer: URLProtocol, @unchecked Sendable {
         headers["Content-Length"] = String(body.count)
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if url.lastPathComponent != "hold" {
+        if !url.lastPathComponent.hasSuffix("hold") {
             client.urlProtocol(self, didLoad: body)
             client.urlProtocolDidFinishLoading(self)
         }

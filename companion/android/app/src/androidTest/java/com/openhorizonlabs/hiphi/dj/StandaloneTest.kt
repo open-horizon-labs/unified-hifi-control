@@ -14,8 +14,11 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.SocketException
+import java.util.Timer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.schedule
 import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
 import okhttp3.Response
@@ -56,7 +59,8 @@ class StandaloneTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
         ui.waitForIdle()
         ui.runOnIdle { check(!dj.running && dj.config.length() == 0) { "Requires a fresh DJ installation" } }
-        Studio().use { studio ->
+        val music = InstrumentationRegistry.getArguments().getString("musicModel") == "true"
+        Studio(music).use { studio ->
             try {
                 capture("start")
                 ui.onNodeWithText("Connect local players").performScrollTo().performClick()
@@ -65,8 +69,9 @@ class StandaloneTest {
                 ui.onNodeWithText("Connect").performScrollTo().performClick()
                 await { it.connection.str("state") == "authorizing" && !it.busy }
                 ui.runOnIdle { assertEquals(studio.id, dj.config.str("roonServerID")) }
+                ui.onNodeWithText("Settings → Extensions", substring = true).assertIsDisplayed()
                 capture("approval")
-                ui.onAllNodesWithText("Request approval again").onFirst().performScrollTo().performClick()
+                ui.onNodeWithText("Request approval again").performScrollTo().performClick()
                 await { it.rooms.any { row -> row.str("id") == "roon:studio-1" } && !it.busy }
                 assertEquals("HiPhi DJ (Android)", studio.extension)
                 // A one-room household can already have a pin. Exercise the actual picker either way.
@@ -74,7 +79,7 @@ class StandaloneTest {
                 ui.onNodeWithText("Study · ", substring = true).performClick()
                 await { it.roomId == "roon:studio-1" }
                 if (ui.runOnIdle { dj.page != Page.Deck }) ui.onNodeWithContentDescription("Back").performClick()
-                ui.onAllNodesWithText("Spring").onFirst().assertExists()
+                ui.onAllNodesWithText(studio.opening.first).onFirst().assertExists()
                 capture("listening")
                 ui.activityRule.scenario.recreate()
                 await { !it.busy && it.roomId == "roon:studio-1" && it.room?.optBoolean("playing") == true }
@@ -89,6 +94,7 @@ class StandaloneTest {
                 ui.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
                 await { it.roomId == "roon:studio-1" && !it.busy && it.room?.str("state") == "paused" }
                 assertEquals(listOf("studio-1:pause"), studio.controls.toList())
+                if (music) steerWithGemma(studio)
             } finally {
                 await { !it.busy }
                 ui.runOnIdle { dj.disconnect() }
@@ -96,10 +102,60 @@ class StandaloneTest {
             }
         }
     }
+
+    /** Opt-in, isolated device with verified weights. A plausible JSON plan alone isn't a pass. */
+    private fun steerWithGemma(studio: Studio) {
+        val prior = ui.runOnIdle { dj.models.choice }
+        try {
+            ui.runOnIdle { dj.models.select(ModelChoice.Gemma) }
+            await { it.models.choice == ModelChoice.Gemma && it.models.available }
+            ui.onNodeWithContentDescription("Play").performScrollTo().performClick()
+            await { it.room?.optBoolean("playing") == true && !it.busy }
+            ui.onNode(hasSetTextAction()).performScrollTo()
+                .performTextInput("Something more lively than this EDM stuff. Rock maybe")
+            ui.onNodeWithContentDescription("Play request").performScrollTo().performClick()
+            ui.waitUntil(180_000) {
+                ui.runOnUiThread { dj.director.draft.isEmpty() && !dj.director.working && !dj.busy }
+            }
+            val played = studio.selected.toList()
+            val outcome = ui.runOnIdle {
+                "${dj.page}, ${dj.notice}, ${dj.preview.size} in preview, ${studio.searches} searches; ${dj.logs.joinToString()}"
+            }
+            assertEquals(outcome, listOf("play", "queue"), played.map { it.first })
+            assertTrue(played.all { it.second in studio.rock })
+            assertNotEquals(played.first().second, played.last().second)
+            await { it.room?.optJSONObject("current")?.str("title") == played.first().second.first && it.active }
+            ui.onNode(hasSetTextAction()).assertIsNotFocused()
+            // The second pane also shows the title in the room list. Check the deck's title and credit.
+            val (title, artist) = played.first().second
+            ui.onNode(hasText(title) and hasText(artist)).assertIsDisplayed()
+            ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
+            capture("rock")
+        } finally {
+            ui.runOnIdle { dj.models.select(prior) }
+            await { it.models.choice == prior && !it.models.savingSettings }
+        }
+    }
 }
 
 /** An actual SOOD reply and WebSocket exchange. No substitute implementation of the player or JNI. */
-private class Studio : Closeable {
+private class Studio(music: Boolean) : Closeable {
+    val opening = if (music) "One More Time" to "Daft Punk" else "Spring" to "The Studio Trio"
+    val rock = listOf(
+        "Everlong" to "Foo Fighters", "The Pretender" to "Foo Fighters",
+        "Black Dog" to "Led Zeppelin", "Immigrant Song" to "Led Zeppelin",
+        "Thunderstruck" to "AC/DC", "Back in Black" to "AC/DC",
+        "Don't Stop Me Now" to "Queen", "We Will Rock You" to "Queen",
+        "Paint It Black" to "The Rolling Stones", "Start Me Up" to "The Rolling Stones",
+        "Seven Nation Army" to "The White Stripes", "Fell in Love with a Girl" to "The White Stripes",
+        "Smells Like Teen Spirit" to "Nirvana", "Lithium" to "Nirvana",
+        "Sweet Child O' Mine" to "Guns N' Roses", "Paradise City" to "Guns N' Roses",
+        "Are You Gonna Be My Girl" to "Jet", "Last Nite" to "The Strokes",
+        "Mr. Brightside" to "The Killers", "Somebody Told Me" to "The Killers",
+        "Basket Case" to "Green Day", "American Idiot" to "Green Day",
+    )
+    val selected = LinkedBlockingQueue<Pair<String, Pair<String, String>>>()
+    val searches = AtomicInteger()
     val id = "c15245cb-7696-49de-be0a-af0a8f6c4f98"
     val controls = LinkedBlockingQueue<String>()
     val levels = LinkedBlockingQueue<String>()
@@ -109,6 +165,7 @@ private class Studio : Closeable {
         .first { it is Inet4Address && it.isSiteLocalAddress }
     private val socket = DatagramSocket(9003, address)
     private val server = MockWebServer()
+    private val heartbeat = Timer("Studio ping", true)
     private val responder: Thread
 
     init {
@@ -134,6 +191,7 @@ private class Studio : Closeable {
     }
 
     override fun close() {
+        heartbeat.cancel()
         socket.close()
         responder.join()
         server.shutdown()
@@ -143,17 +201,33 @@ private class Studio : Closeable {
         private var subscription: String? = null
         private var paused = false
         private var level = 32
+        private val songs = mutableListOf(opening)
+        private val pages = mutableMapOf<String, List<JSONObject>>()
+        private val current get() = songs.first()
+        private fun recording(song: Pair<String, String>) = obj(
+            "length" to 231, "one_line" to obj("line1" to song.first),
+            "two_line" to obj("line1" to song.first, "line2" to song.second),
+            "three_line" to obj("line1" to song.first, "line2" to song.second, "line3" to "Seasons"),
+        )
         private fun zones() = """{"zones":[{"zone_id":"studio-1","display_name":"Study","state":"${if (paused) "paused" else "playing"}",
             "is_next_allowed":true,"is_previous_allowed":true,"is_pause_allowed":${!paused},"is_play_allowed":$paused,"is_seek_allowed":true,
-            "queue_items_remaining":1,"queue_time_remaining":160,"now_playing":{"length":231,"seek_position":71,
-            "one_line":{"line1":"Spring"},"two_line":{"line1":"Spring","line2":"The Studio Trio"},
-            "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
+            "queue_items_remaining":${songs.size},"queue_time_remaining":160,"now_playing":${recording(current).put("seek_position", 71)},
             "settings":{"loop":"disabled","shuffle":false,"auto_radio":false},"outputs":[{"output_id":"a","zone_id":"studio-1",
             "can_group_with_output_ids":[],"display_name":"Study","source_controls":null,
             "volume":{"type":"number","min":0.0,"max":100.0,"value":$level,"step":1.0,"is_muted":false}}]}]}"""
 
+        // The real Core pings during idle periods. Without it the extension disconnects
+        // after ten seconds of silence, e.g. while the phone loads a local model.
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            var id = 1_000_000
+            heartbeat.schedule(3_000, 3_000) {
+                if (!webSocket.send("MOO/1 REQUEST com.roonlabs.ping:1/ping\nRequest-Id: ${++id}\n\n".encodeUtf8())) cancel()
+            }
+        }
+
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             val frame = bytes.utf8()
+            if (!frame.startsWith("MOO/1 REQUEST ")) return
             val request = frame.lineSequence().firstOrNull { it.startsWith("Request-Id:") } ?: return
             fun respond(status: String, body: String, key: String = request) {
                 webSocket.send("MOO/1 $status\n$key\nContent-Length: ${body.encodeToByteArray().size}\nContent-Type: application/json\n\n$body".encodeUtf8())
@@ -168,6 +242,51 @@ private class Studio : Closeable {
                 "subscribe_zones" -> {
                     subscription = request
                     respond("CONTINUE Subscribed", zones())
+                }
+                "subscribe_queue" -> {
+                    val rows = songs.mapIndexed { i, song -> recording(song).put("queue_item_id", i + 1) }
+                    respond("CONTINUE Subscribed", obj("items" to org.json.JSONArray(rows)).toString())
+                }
+                "unsubscribe_queue" -> respond("COMPLETE Unsubscribed", "{}")
+                "browse", "load" -> {
+                    val body = JSONObject(frame.substringAfter("\n\n"))
+                    val session = body.str("multi_session_key")
+                    val key = body.str("item_key")
+                    val action = key.substringBefore(':')
+                    fun row(title: String, key: String, hint: String = "list") =
+                        obj("title" to title, "item_key" to key, "hint" to hint)
+                    val loading = frame.startsWith("MOO/1 REQUEST com.roonlabs.browse:1/load")
+                    if (!loading) pages[session] = when (action) {
+                        "" -> listOf(row("Library", "library"))
+                        "library" -> listOf(row("Search", "search"))
+                        "search" -> {
+                            val term = DirectorRules.key(body.getString("input"))
+                            searches.incrementAndGet()
+                            rock.mapIndexedNotNull { i, (title, artist) ->
+                                if (term != "rock" && term != DirectorRules.key(artist) &&
+                                    !DirectorRules.key("$artist $title").contains(term)) null
+                                else row(title, "track:$i", "action_list").put("subtitle", "Track by $artist")
+                            }
+                        }
+                        "track" -> listOf(row("Play Now", key.replace("track:", "play:"), "action"),
+                            row("Queue", key.replace("track:", "queue:"), "action"))
+                        "play", "queue" -> {
+                            check(body.str("zone_or_output_id") == "studio-1")
+                            val song = rock[key.substringAfter(':').toInt()]
+                            if (action == "play") { songs.clear(); paused = false }
+                            songs.add(song)
+                            selected.add(action to song)
+                            subscription?.let { respond("CONTINUE Changed", zones().replace("\"zones\":", "\"zones_changed\":"), it) }
+                            respond("COMPLETE Success", """{"action":"none"}""")
+                            return
+                        }
+                        else -> error("Unexpected selection")
+                    }
+                    val rows = pages.getValue(session)
+                    val list = obj("title" to "Music", "level" to 2, "count" to rows.size)
+                    val result = if (loading) obj("offset" to 0, "list" to list, "items" to org.json.JSONArray(rows))
+                        else obj("action" to "list", "list" to list)
+                    respond("COMPLETE Success", result.toString())
                 }
                 "change_volume" -> {
                     val body = JSONObject(frame.substringAfter("\n\n"))

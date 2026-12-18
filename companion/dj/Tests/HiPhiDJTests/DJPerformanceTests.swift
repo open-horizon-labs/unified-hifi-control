@@ -340,7 +340,7 @@ final class DJPerformanceTests: XCTestCase {
     }
     func rooms() async throws -> [DJRoom] { [room] }
     func upcoming(in room: DJRoom) async throws -> [DJTrack]? { readable ? queue : nil }
-    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws {
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
         log.append((enqueue ? "queue " : "play ") + track.title)
         if enqueue { queue.append(track) } else { current = track; queue = []; playing = true }
     }

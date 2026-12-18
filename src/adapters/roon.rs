@@ -56,6 +56,18 @@ const BROWSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default search result limit
 const DEFAULT_SEARCH_LIMIT: usize = 50;
 
+#[cfg(feature = "standalone")]
+struct PhoneSearchGroup {
+    position: usize,
+    title: String,
+    subtitle: Option<String>,
+}
+
+#[cfg(feature = "standalone")]
+fn is_phone_search_group(item: &BrowseItem) -> bool {
+    matches!(item.hint, Some(ItemHint::List)) && looks_like_a_result_count_grouping(item)
+}
+
 /// Page size used when re-walking a browse trail (#616). Larger than a UI
 /// page because nothing is rendered from it -- it is scanned for one title.
 const TRAIL_PAGE_SIZE: usize = 100;
@@ -2580,6 +2592,114 @@ impl RoonAdapter {
         }
     }
 
+    #[cfg(feature = "standalone")]
+    async fn phone_search_matches(&self, zone: &str, query: &str) -> Result<Value> {
+        let (session, total) = self
+            .open_search(query, Some(zone), SearchSource::Library)
+            .await?;
+        let mut groups = Vec::new();
+        let items = self
+            .phone_search_rows(zone, &session, total, Some(&mut groups))
+            .await?;
+        let mut pages = vec![json!({"session_key":session, "items":items})];
+
+        for group in groups {
+            // A sibling browse can discard the level that minted another
+            // bucket's keys. Open each bucket in its own session and leave it
+            // there, including the original session for ungrouped hits.
+            let (session, count) = self
+                .open_search(query, Some(zone), SearchSource::Library)
+                .await?;
+            anyhow::ensure!(count == total, "Roon's results changed. Search again.");
+            let page = self
+                .load(LoadOpts {
+                    multi_session_key: Some(session.clone()),
+                    offset: group.position,
+                    count: Some(1),
+                    ..Default::default()
+                })
+                .await?;
+            let level = page.list.level;
+            let key = page
+                .items
+                .into_iter()
+                .next()
+                .filter(|item| {
+                    is_phone_search_group(item)
+                        && item.title == group.title
+                        && item.subtitle == group.subtitle
+                })
+                .and_then(|item| item.item_key)
+                .context("Roon's results changed. Search again.")?;
+            let list = self
+                .browse(BrowseOpts {
+                    multi_session_key: Some(session.clone()),
+                    item_key: Some(key),
+                    zone_or_output_id: Some(zone.into()),
+                    ..Default::default()
+                })
+                .await?
+                .list
+                .filter(|list| list.level > level)
+                .context("Roon's results changed. Search again.")?;
+            let items = self
+                .phone_search_rows(zone, &session, list.count, None)
+                .await?;
+            pages.push(json!({"session_key":session, "items":items}));
+        }
+        Ok(Value::Array(pages))
+    }
+
+    #[cfg(feature = "standalone")]
+    async fn phone_search_rows(
+        &self,
+        zone: &str,
+        session: &str,
+        total: usize,
+        mut groups: Option<&mut Vec<PhoneSearchGroup>>,
+    ) -> Result<Vec<Value>> {
+        let mut offset = 0;
+        let mut items = Vec::new();
+        while offset < total {
+            let mut page = self
+                .load(LoadOpts {
+                    multi_session_key: Some(session.into()),
+                    offset,
+                    count: Some(TRAIL_PAGE_SIZE.min(total - offset)),
+                    ..Default::default()
+                })
+                .await?;
+            let fetched = page.items.len();
+            anyhow::ensure!(
+                fetched > 0 && fetched <= total - offset && page.list.count == total,
+                "Roon's results changed. Search again."
+            );
+
+            if let Some(groups) = groups.as_deref_mut() {
+                let mut position = offset;
+                page.items.retain_mut(|item| {
+                    let current = position;
+                    position += 1;
+                    if !is_phone_search_group(item) {
+                        return true;
+                    }
+                    if item.item_key.is_some() {
+                        groups.push(PhoneSearchGroup {
+                            position: current,
+                            title: std::mem::take(&mut item.title),
+                            subtitle: item.subtitle.take(),
+                        });
+                    }
+                    false
+                });
+            }
+            self.map_collection_page(zone, session, page.items, offset, false, &mut items)
+                .await?;
+            offset += fetched;
+        }
+        Ok(items)
+    }
+
     async fn open_search(
         &self,
         query: &str,
@@ -3928,6 +4048,12 @@ impl RoonAdapter {
         if !matches!(browse_result.action, BrowseAction::List) {
             return Ok(None);
         }
+        // A forgotten key can succeed with a reset to level zero (#593).
+        // Never follow the first child of that unrelated list as a substitute.
+        anyhow::ensure!(
+            browse_result.list.is_some_and(|list| list.level > 0),
+            "Roon lost this selection. Search or browse again."
+        );
         let items = self
             .load(LoadOpts {
                 multi_session_key: Some(session_key.to_string()),
@@ -3936,6 +4062,15 @@ impl RoonAdapter {
             })
             .await?;
         Ok(Some(items.items))
+    }
+
+    async fn invoke_leaf(&self, session: &str, zone: &str, item: &BrowseItem) -> Result<()> {
+        let key = item.item_key.as_deref().context("Action has no item_key")?;
+        anyhow::ensure!(
+            self.enter_item(session, zone, key).await?.is_none(),
+            "Roon returned another menu instead of invoking the action."
+        );
+        Ok(())
     }
 
     /// Shared body of [`Self::play_item`] and [`Self::play_ref`]: browse into
@@ -3991,8 +4126,7 @@ impl RoonAdapter {
                     // descent (the "double-nested action_list" case: e.g.
                     // "Play Album" opens a menu of "Play Now"/"Queue"/"Start
                     // Radio"). Search that menu for the same intent and
-                    // invoke it; do not check its own response further --
-                    // this is as deep as any known Roon shape nests.
+                    // invoke it, requiring a terminal response.
                     Some(inner_items) => {
                         let Some(inner_matched) = find_action_item(&inner_items, action) else {
                             let available: Vec<_> = inner_items.iter().map(|i| &i.title).collect();
@@ -4002,19 +4136,9 @@ impl RoonAdapter {
                                 available
                             ));
                         };
-                        let inner_verb = inner_matched.title.clone();
-                        let inner_key = inner_matched
-                            .item_key
-                            .clone()
-                            .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-                        self.browse(BrowseOpts {
-                            multi_session_key: Some(session_key.to_string()),
-                            item_key: Some(inner_key),
-                            zone_or_output_id: Some(bare_zone_id.to_string()),
-                            ..Default::default()
-                        })
-                        .await?;
-                        return Ok(format!("{inner_verb}: {verb}"));
+                        self.invoke_leaf(session_key, bare_zone_id, inner_matched)
+                            .await?;
+                        return Ok(format!("{}: {verb}", inner_matched.title));
                     }
                 }
             }
@@ -4041,19 +4165,9 @@ impl RoonAdapter {
                     continue;
                 };
                 if let Some(inner_matched) = find_action_item(&inner_items, action) {
-                    let inner_verb = inner_matched.title.clone();
-                    let inner_key = inner_matched
-                        .item_key
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-                    self.browse(BrowseOpts {
-                        multi_session_key: Some(session_key.to_string()),
-                        item_key: Some(inner_key),
-                        zone_or_output_id: Some(bare_zone_id.to_string()),
-                        ..Default::default()
-                    })
-                    .await?;
-                    return Ok(format!("{inner_verb}: {}", wrapper.title));
+                    self.invoke_leaf(session_key, bare_zone_id, inner_matched)
+                        .await?;
+                    return Ok(format!("{}: {}", inner_matched.title, wrapper.title));
                 }
             }
 
@@ -4147,19 +4261,9 @@ impl RoonAdapter {
                         available
                     ));
                 };
-                let inner_verb = inner_matched.title.clone();
-                let inner_key = inner_matched
-                    .item_key
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-                self.browse(BrowseOpts {
-                    multi_session_key: Some(session_key.to_string()),
-                    item_key: Some(inner_key),
-                    zone_or_output_id: Some(zone_id.to_string()),
-                    ..Default::default()
-                })
-                .await?;
-                Ok(format!("{inner_verb}: {verb}"))
+                self.invoke_leaf(session_key, zone_id, inner_matched)
+                    .await?;
+                Ok(format!("{}: {verb}", inner_matched.title))
             }
         }
     }
@@ -4339,34 +4443,10 @@ impl LibraryAdapter for RoonAdapter {
             }
             #[cfg(feature = "standalone")]
             "library_matches" => {
-                // A native search is a selectable list, not the MCP tool's short answer.
                 let zone = params["zone_id"].as_str().context("zone_id is required")?;
                 let query = params["query"].as_str().context("query is required")?;
-                let (session, total) = self
-                    .open_search(query, Some(strip_roon_prefix(zone)), SearchSource::Library)
-                    .await?;
-                let mut offset = 0;
-                let mut items = Vec::new();
-                while offset < total {
-                    let mut page = self
-                        .load(LoadOpts {
-                            multi_session_key: Some(session.clone()),
-                            offset,
-                            count: Some(TRAIL_PAGE_SIZE.min(total - offset)),
-                            ..Default::default()
-                        })
-                        .await?;
-                    let fetched = page.items.len();
-                    anyhow::ensure!(
-                        fetched > 0 && page.list.count == total,
-                        "Roon's results changed. Search again."
-                    );
-                    page.items.retain(|item| !is_ungrounded_grouping(item));
-                    self.map_collection_page(zone, &session, page.items, offset, false, &mut items)
-                        .await?;
-                    offset += fetched;
-                }
-                Ok(json!({"session_key":session, "items":items}))
+                self.phone_search_matches(strip_roon_prefix(zone), query)
+                    .await
             }
             "discovery_tracks" => {
                 // Use the extension's active library. A profile-specific native

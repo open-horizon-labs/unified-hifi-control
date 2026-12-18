@@ -28,6 +28,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.MessageDigest
@@ -48,8 +49,8 @@ internal class NanoRunner {
         } catch (e: GenAiException) {
             throw ModelFailure(nanoProblem(e.errorCode))
         }
-        return reply.candidates.firstOrNull()?.text?.trim().orEmpty()
-            .ifEmpty { throw ModelFailure("Gemini Nano returned no answer.") }
+        val candidate = reply.candidates.firstOrNull()
+        return nanoAnswer(candidate?.text, candidate?.finishReason)
     }
 
     fun close() {
@@ -72,9 +73,10 @@ internal class GemmaRunner(context: Context) {
     fun partial(): Long = part.length()
 
     suspend fun generate(prompt: String, loading: suspend (Boolean) -> Unit): String = lock.withLock {
-        val ready = engine ?: load(loading)
-        val config = ConversationConfig(samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.3))
         val reply = try {
+            val ready = engine ?: load(loading)
+            currentCoroutineContext().ensureActive()
+            val config = ConversationConfig(samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.3))
             ready.createConversation(config).use { conversation ->
                 blocking(cancel = { conversation.cancelProcess() }) { conversation.sendMessage(prompt) }
             }
@@ -82,6 +84,8 @@ internal class GemmaRunner(context: Context) {
             throw e
         } catch (e: CancellationException) {
             throw e
+        } catch (_: LinkageError) {
+            throw ModelFailure("Gemma 4’s runtime isn’t available on this phone. Choose another model.")
         } catch (e: Exception) {
             // LiteRT reports context exhaustion as text, which may also quote the prompt.
             if (gemmaContextOverflow(e.message)) throw ModelFailure("This request is too long for Gemma 4. Try a shorter one.")
@@ -258,6 +262,8 @@ internal object RemoteRunner {
             throw ModelFailure("Couldn’t find $host. Check your connection or the service address.")
         } catch (_: SSLException) {
             throw ModelFailure("Couldn’t make a secure connection to $host.")
+        } catch (_: SocketTimeoutException) {
+            throw ModelFailure("${choice.label} took too long to reply. Try again.")
         } catch (_: IOException) {
             throw ModelFailure("Couldn’t reach $host. Check your connection.")
         } finally {

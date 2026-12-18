@@ -31,6 +31,7 @@ final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private var hasher = SHA256()
     private var received: Int64 = 0
     private var offset: Int64 = 0
+    private var replacingPartial = false
     private var reported: Int64 = 0
     /// The only field read off `queue`: a check of a partial file stops without waiting for its end.
     private let lock = NSLock()
@@ -233,15 +234,7 @@ final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
                 }
                 handle = try FileHandle(forUpdating: file)
             }
-            if http.statusCode == 200, offset > 0 {
-                // Don’t discard resume data until the replacement response has been validated.
-                try handle?.truncate(atOffset: 0)
-                try handle?.seek(toOffset: 0)
-                hasher = SHA256()
-                offset = 0
-                received = 0
-                reported = 0
-            }
+            replacingPartial = http.statusCode == 200 && offset > 0
         } catch {
             completionHandler(.cancel)
             return fail("Couldn’t save the model on this device. Check available storage and try again.")
@@ -251,16 +244,28 @@ final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard continuation != nil, !cancelled, let handle else { return }
-        guard Int64(data.count) <= expected - received else {
+        guard continuation != nil, !cancelled, let handle, !data.isEmpty else { return }
+        let replacing = replacingPartial
+        guard Int64(data.count) <= expected - (replacing ? 0 : received) else {
             return fail("The model server sent more than the published file. Try again later.")
         }
-        do { try handle.write(contentsOf: data) } catch {
+        do {
+            // A server can ignore Range and then disconnect before sending any bytes.
+            // Keep the resumable prefix until there are actual replacement bytes.
+            if replacing {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                hasher = SHA256()
+                received = 0
+                replacingPartial = false
+            }
+            try handle.write(contentsOf: data)
+        } catch {
             return fail("Couldn’t save the model. Check available storage and try again.")
         }
         hasher.update(data: data)
         received += Int64(data.count)
-        if received - reported >= Self.reportStep || received == expected {
+        if replacing || received - reported >= Self.reportStep || received == expected {
             reported = received
             report(.received(received))
         }

@@ -202,7 +202,7 @@ class Models(context: Context, private val vault: Vault) {
 
     /** Downloads Gemma 4 only when the listener asks, continuing a paused download. */
     fun downloadGemma() {
-        if (gemmaJob?.isCompleted == false || gemmaState == GemmaState.Ready) return
+        if (gemmaJob?.isCompleted == false || gemmaState == GemmaState.Installed) return
         gemmaState = GemmaState.Downloading((gemmaState as? GemmaState.Paused)?.bytes ?: 0)
         gemmaJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -211,7 +211,7 @@ class Models(context: Context, private val vault: Vault) {
                         gemmaState = if (verifying) GemmaState.Verifying else GemmaState.Downloading(bytes)
                     }
                 }
-                gemmaState = GemmaState.Ready
+                gemmaState = GemmaState.Installed
             } catch (e: CancellationException) {
                 val disk = withContext(Dispatchers.IO + NonCancellable) { onDisk() }
                 if (gemmaState != GemmaState.Removing) gemmaState = disk
@@ -338,7 +338,7 @@ class Models(context: Context, private val vault: Vault) {
     }
 
     private fun onDisk(): GemmaState {
-        if (gemma.installed()) return GemmaState.Ready
+        if (gemma.installed()) return GemmaState.Installed
         val bytes = gemma.partial()
         return if (bytes > 0) GemmaState.Paused(bytes) else GemmaState.Missing
     }

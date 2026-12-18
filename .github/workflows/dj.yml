@@ -40,6 +40,7 @@ jobs:
             rustup show active-toolchain
             make css
             cargo test --locked --features standalone --test phone_engine --test phone_hqp --test api_contract --test mcp_contract
+            cargo test --locked --features standalone --test lms_dj_catalog --test musicassistant_provider_auth -- native_search_
             cargo test --locked --features standalone --lib -- phone:: standalone::
             cargo test --locked -p uhc-phone --lib
             dbus-run-session -- companion/linux/bin/test
@@ -78,5 +79,17 @@ jobs:
         working-directory: companion/apple_music_ios/Xcode
         run: |
           CARGO_PROFILE_DEV_DEBUG=0 xcodebuild -quiet -project AppleMusicIOSCompanionHost.xcodeproj \
-            -scheme AppleMusicIOSCompanionHost -configuration Debug \
-            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+             -scheme AppleMusicIOSCompanionHost -configuration Debug -derivedDataPath "$RUNNER_TEMP/host" \
+             -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      - name: Test iPhone pairing, cancellation and resumable model downloads
+        working-directory: companion/apple_music_ios/Xcode/AppleMusicIOSCompanionHostPackage
+        run: |
+          simulator=$(xcrun simctl list devices available -j | jq -er \
+            '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          # Package tests need the native library built by the host's Xcode build phase.
+          products="$RUNNER_TEMP/host/Build/Products/Debug-iphonesimulator"
+          xcodebuild -quiet -scheme AppleMusicIOSCompanionHostFeature \
+            -derivedDataPath "$RUNNER_TEMP/host-tests" -clonedSourcePackagesDirPath "$RUNNER_TEMP/host/SourcePackages" \
+            -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO ARCHS=arm64 \
+            "OTHER_LDFLAGS=\$(inherited) -L$products -luhc_phone -framework Security -framework SystemConfiguration -liconv -lz -lc++ -lresolv" \
+            -only-testing:AppleMusicIOSCompanionHostFeatureTests test

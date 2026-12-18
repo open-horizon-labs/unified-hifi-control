@@ -83,7 +83,7 @@ fun ModelSettings(dj: DJSession) {
             }
         }
         // A paused or running Gemma download stays reachable while another model is chosen.
-        if (models.choice != ModelChoice.Gemma && models.gemmaState !is GemmaState.Missing && models.gemmaState != GemmaState.Ready) {
+        if (models.choice != ModelChoice.Gemma && models.gemmaState !is GemmaState.Missing && models.gemmaState != GemmaState.Installed) {
             Indented { GemmaDetails(models) }
         }
         Section("Remote models")
@@ -227,7 +227,7 @@ private fun GemmaDetails(models: Models) {
                 TextButton(onClick = { confirming = true }) { Text("Remove") }
             }
         }
-        GemmaState.Ready -> {
+        GemmaState.Installed -> {
             if (models.gemmaLoading) Progress(0, 0, "Loading Gemma 4")
             Hint("Uses $total of storage. The first request after opening HiPhi takes a moment while Gemma 4 loads.")
             MemoryHint(models)

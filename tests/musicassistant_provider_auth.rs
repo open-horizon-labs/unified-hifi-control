@@ -179,3 +179,121 @@ async fn rejected_configure_preserves_existing_runtime_and_redacts_secrets_from_
     old_server.abort();
     bad_server.abort();
 }
+
+#[cfg(feature = "standalone")]
+#[tokio::test]
+async fn native_search_expands_full_groups_without_changing_catalog_search() {
+    use std::{sync::Mutex, time::Duration};
+    use unified_hifi_control::{
+        adapters::traits::LibraryAdapter,
+        phone::companion_request,
+        standalone::{StandaloneConfig, StandaloneEngine},
+    };
+
+    let searches = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/api",
+        post({
+            let searches = searches.clone();
+            move |Json(request): Json<Value>| {
+                let searches = searches.clone();
+                async move {
+                    match request["command"].as_str() {
+                        Some("players/all") => (
+                            StatusCode::OK,
+                            Json(json!([{"player_id":"study","name":"Study","available":true}])),
+                        ),
+                        Some("music/search") => {
+                            let args = &request["args"];
+                            searches.lock().unwrap().push(args.clone());
+                            let limit = args["limit"].as_u64().unwrap_or_default();
+                            let query = args["search_query"].as_str().unwrap_or_default();
+                            if query == "rejected" && limit > 50 {
+                                return (StatusCode::BAD_REQUEST, Json(Value::Null));
+                            }
+                            let count = match query {
+                                "repeated" => limit.min(100),
+                                _ => limit.min(108),
+                            };
+                            let tracks: Vec<_> = (1..=count)
+                                .map(|n| {
+                                    let n = if query == "repeated" { (n - 1) % 50 + 1 } else { n };
+                                    json!({"uri":format!("library://track/{n}"), "name":format!("Track {n}")})
+                                })
+                                .collect();
+                            let albums = if limit == 50 {
+                                json!([{"uri":"library://album/1", "name":"First Prefix Album"}])
+                            } else {
+                                json!([])
+                            };
+                            (StatusCode::OK, Json(json!({"tracks": tracks, "albums": albums})))
+                        }
+                        _ => (StatusCode::NOT_FOUND, Json(Value::Null)),
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine_config = StandaloneConfig {
+        music_assistant: true,
+        ma_host: "127.0.0.1".into(),
+        ma_port: listener.local_addr().unwrap().port(),
+        ma_token: "test-token".into(),
+        ma_tls: false,
+        ..Default::default()
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let engine = StandaloneEngine::start(engine_config).await.unwrap();
+    let room = "musicassistant:study";
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.state().aggregator.get_zone(room).await.is_none() {
+            engine.changes().await.unwrap();
+        }
+    })
+    .await
+    .expect("Music Assistant should publish the test room");
+
+    for (query, expected_tracks, expected_limits) in [
+        ("growing", 108, &[50, 100, 200][..]),
+        ("repeated", 50, &[50, 100][..]),
+        ("rejected", 50, &[50, 100][..]),
+    ] {
+        let rows = companion_request(&engine, json!({"op":"search", "room":room, "query":query}))
+            .await
+            .unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), expected_tracks + 1, "{query}");
+        assert_eq!(
+            rows[expected_tracks - 1]["title"],
+            format!("Track {expected_tracks}"),
+            "{query}"
+        );
+        assert_eq!(
+            rows[expected_tracks]["title"], "First Prefix Album",
+            "{query}"
+        );
+        assert_eq!(
+            std::mem::take(&mut *searches.lock().unwrap()),
+            expected_limits
+                .iter()
+                .map(|limit| json!({"search_query":query, "limit":limit}))
+                .collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+
+    let public = engine
+        .state()
+        .musicassistant
+        .search("growing", 80)
+        .await
+        .unwrap();
+    assert!(!public.iter().any(|hit| hit.title == "Track 51"));
+    assert_eq!(
+        std::mem::take(&mut *searches.lock().unwrap()),
+        vec![json!({"search_query":"growing", "limit":50})],
+    );
+    engine.shutdown().await;
+    server.abort();
+}

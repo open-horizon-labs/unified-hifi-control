@@ -40,8 +40,14 @@ private const val VOLUME_DEBOUNCE_MS = 145L
 private const val VOLUME_READBACK_MS = 8_000L
 
 private val SECRET_KEYS = listOf("lmsPassword", "maToken", "hqpPassword")
-private val RESERVED = setOf("start", "stop", "changes", "discoverRoon", "tools", "tool")
+private val RESERVED = setOf(
+    "start", "stop", "changes", "discoverRoon", "tools", "tool", "rooms",
+    "refreshRoon", "roonConnection", "libraryStatus", "retryRoonRegistration",
+    "play", "control", "volume", "feedback", "clearJournal",
+)
+private val ROOM_WRITES = setOf("playCatalog", "hqpSet", "hqpLoad", "hqpControl", "hqpLink", "link")
 private val sessionEngine = SessionEngine(DJEngine::call)
+private val disk = Dispatchers.IO.limitedParallelism(1)
 private val CUES = setOf("surprise", "similar", "reject", "preview", "play", "append", "afterCurrent", "accept")
 private val TRANSPORT = setOf("play", "pause", "next", "previous")
 private val STAMP = DateTimeFormatter.ofPattern("HH:mm:ss")
@@ -111,13 +117,14 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     var transportPending by mutableStateOf(false)
         private set
 
-    private val disk = Dispatchers.IO.limitedParallelism(1)
     private val trail = PageTrail()
     private val engineOwner = Any()
     @Volatile private var engineLease: SessionEngine.Lease? = null
     @Volatile private var dispatchEpoch = 0L
     @Volatile private var foregrounded = false
-    private var switching = false
+    @Volatile private var foregroundRevision = 0L
+    @Volatile private var switching = false
+    private val acceptsWrites get() = foregrounded && !switching
     private var roonIssue = ""
     private var life = 0L
 
@@ -131,11 +138,14 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     private var cueTurn = 0L
     private var performing = false
     private var previewing = false
+    val sendingMusic: Boolean get() = busy && performing && !previewing
     private var observing = false
     private var observeAgain = false
     private var reconcile = false
     private var ending: Deferred<String?>? = null
+    private var waitingWriter: Job? = null
     private var writer: Job? = null
+    private var transportJob: Job? = null
     private var seenTrack: JSONObject? = null
     private var seenState = ""
 
@@ -148,8 +158,8 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     private var roomsApplied = 0L
     private var roomsError = ""
     private var pinnedRow: JSONObject? = null
-    private var anchorAt = 0L
-    private var declined: Set<String>? = null
+    private var seekReadback: SeekReadback? = null
+    private var autoPin = true
     private var statusPending = false
     private var statusAgain = false
     private var statusRevision = 0L
@@ -212,7 +222,27 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         val expected = currentCoroutineContext()[EpochScope]?.epoch ?: epoch
         if (expected != epoch) throw StaleRoom()
         if (!running) throw EngineFailure("Connect your local players first.")
-        return engine(request, expected)
+        return if (op in ROOM_WRITES || (op == "mark" && request.str("action") != "status")) {
+            writeEngine(request, expected)
+        } else engine(request, expected)
+    }
+
+    /** Take a Rust lineup guard before model work so a later proposal can't reclaim changed playback. */
+    suspend fun lineupGuard(room: String): Long {
+        val expected = currentCoroutineContext()[EpochScope]?.epoch ?: epoch
+        if (expected != epoch || room != roomId || this.room == null) throw StaleRoom()
+        val data = writeEngine(obj("op" to "cue", "action" to "snapshot", "room" to room), expected) as? JSONObject
+        val value = data?.opt("guard")
+        val guard = if (value is Int) value.toLong() else value as? Long
+        return guard?.takeIf { it > 0 }
+            ?: throw EngineFailure(data?.str("notice")?.takeIf(String::isNotBlank)
+                ?: "Couldn’t confirm playback. Check the room and try again.")
+    }
+
+    private suspend fun writeEngine(request: JSONObject, expected: Long, visible: Long = foregroundRevision): Any? {
+        val data = engine(request, expected) { acceptsWrites && visible == foregroundRevision }
+        if (visible != foregroundRevision || !acceptsWrites) throw StaleRoom()
+        return data
     }
 
     private fun wire(value: Any?): Any = when (value) {
@@ -333,8 +363,13 @@ class DJSession(app: Application) : AndroidViewModel(app) {
                 damaged = true
             }
         }
-        if (roomId.isEmpty()) pin.getOrNull()?.let { roomId = it }
-        if (listener.isEmpty()) chosen.getOrNull()?.let { listener = it }
+        if (config.length() > 0) {
+            pin.getOrNull()?.let {
+                autoPin = false
+                roomId = restoredPin(it, config)
+            }
+            if (listener.isEmpty()) chosen.getOrNull()?.let { listener = it }
+        }
         if (profile.isEmpty()) taste.getOrNull()?.let { profile = it }
         when {
             damaged -> tell("Couldn’t read saved players. Connect them again to save new settings.")
@@ -362,14 +397,12 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectListener(id: String) {
-        if (id == listener) return
+        if (id == listener || switching) return
         director.reset()
         listener = id
         searchSeed = ""
-        if (roomId.startsWith("roon:")) {
-            drainNative()
-            preview = emptyList()
-        }
+        stopSteering()
+        preview = emptyList()
         bumpEpoch()
         persist(LISTENER, id.ifEmpty { null }, "Couldn’t save the selected listener.")
     }
@@ -394,15 +427,20 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The app left the screen. The engine and any set keep running; sampling and requests to the model stop. */
+    /** Leave the player's queue alone. An idle set can be checked on return; do not finish a pick offscreen. */
     fun background() {
         if (!foregrounded) return
         foregrounded = false
+        foregroundRevision++
+        if (observing || (performing && !previewing) || confirmation.isNotEmpty()) stopSteering()
+        if (busy && commandScoped) abandon()
         director.cancel()
         models.suspendInference()
         poll?.cancel()
         reload?.cancel()
         statusTimer?.cancel()
+        // A room read already in JNI must not become the foreground reconciliation sample.
+        roomsApplied = ++roomsRequested
         resetVolume()
     }
 
@@ -437,7 +475,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         launchCommand(false, onComplete) {
             restored.await()
             if (engineLease?.let(sessionEngine::owns) == true && running && sameJson(next, config)) {
-                if (!store(PLAYERS, next.toString())) tell(UNSAVED)
+                if (!savePlayers(next)) tell(UNSAVED)
                 return@launchCommand true
             }
             director.reset()
@@ -449,20 +487,20 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     fun disconnect(onComplete: (Boolean) -> Unit = {}) {
         launchCommand(false, onComplete) {
             restored.await()
-            if (!store(PLAYERS, null)) {
-                log("Saved players couldn’t be removed")
-                tell("Couldn’t remove the saved player settings. Try again.")
-                return@launchCommand false
-            }
             switching = true
             try {
+                if (!store(PLAYERS, null)) {
+                    log("Saved players couldn’t be removed")
+                    tell("Couldn’t remove the saved player settings. Try again.")
+                    return@launchCommand false
+                }
                 director.reset()
                 if (stopSteering()) settled()
                 halt()
                 config = JSONObject()
                 listener = ""
                 roomId = ""
-                declined = null
+                autoPin = true
                 val cleared = store(LISTENER, null) and store(PIN, null)
                 val error = sessionEngine.stop(engineOwner)?.takeIf { it.has("error") }?.str("error").orEmpty()
                 log(if (error.isEmpty()) "Players disconnected" else "Players didn’t stop cleanly")
@@ -559,6 +597,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     private suspend fun restart(next: JSONObject, save: Boolean, server: JSONObject? = null): Boolean {
         val previous = config
         switching = true
+        resetVolume()
         try {
             if (stopSteering()) settled()
             halt()
@@ -587,12 +626,13 @@ class DJSession(app: Application) : AndroidViewModel(app) {
                 )
                 return false
             }
-            if (!sameRoon(next, previous)) {
-                listener = ""
-                store(LISTENER, null)
+            if (!sameRoon(next, previous)) listener = ""
+            if (roomId.isNotEmpty() && !samePinSource(roomId, previous, next)) {
+                roomId = ""
+                autoPin = false
             }
             config = next
-            val saved = !save || store(PLAYERS, next.toString())
+            val saved = !save || savePlayers(next)
             log(if (saved) "Players connected" else "Players connected; settings not saved")
             up(status)
             tell(if (saved) roonIssue else UNSAVED)
@@ -601,6 +641,11 @@ class DJSession(app: Application) : AndroidViewModel(app) {
             switching = false
         }
     }
+
+    // Save the matching pin and listener before replacing the credentials on disk.
+    private suspend fun savePlayers(settings: JSONObject): Boolean =
+        (autoPin || store(PIN, savedPin(roomId, settings))) &&
+            store(LISTENER, listener.ifEmpty { null }) && store(PLAYERS, settings.toString())
 
     private suspend fun boot(settings: JSONObject, server: JSONObject?): SessionEngine.Lease =
         sessionEngine.start(engineOwner, startOptions(settings, server))
@@ -623,7 +668,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         roonIssue = ""
         rooms = emptyList()
         pinnedRow = null
-        anchorAt = 0
+        seekReadback = null
         connection = JSONObject()
         libraryStatus = "disabled"
         searchSeed = ""
@@ -661,17 +706,24 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     // ---- Projection ----
 
     fun pin(id: String) {
-        if (id == roomId) return
-        director.reset()
+        if (id == roomId || switching || (id.isNotEmpty() && rooms.none { it.str("id") == id })) return
         choose(id)
         if (!busy) notice = ""
     }
 
     /** Pin [id]. The old room's set ends first; everything observed or chosen for it is dropped. */
     private fun choose(id: String) {
-        drainNative()
+        relinquishRoom()
         roomId = id
-        declined = if (id.isEmpty()) rooms.map { it.str("id") }.toSet() else null
+        autoPin = false
+        persist(PIN, savedPin(id, config), "Couldn’t save the pinned room.")
+        readRooms()
+    }
+
+    /** Drop authority on a lost projection without forgetting which room the listener pinned. */
+    private fun relinquishRoom() {
+        stopSteering()
+        director.reset()
         searchSeed = ""
         resetSteering()
         resetVolume()
@@ -680,11 +732,9 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         seenTrack = null
         seenState = ""
         pinnedRow = null
-        anchorAt = 0
+        seekReadback = null
         positionSampleMillis = SystemClock.elapsedRealtime()
         bumpEpoch()
-        persist(PIN, id.ifEmpty { null }, "Couldn’t save the pinned room.")
-        readRooms()
     }
 
     /** Rust reports zone and device changes; room contents are sampled while the app is on screen. */
@@ -727,16 +777,10 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         val mine = life
         val requested = ++roomsRequested
         viewModelScope.launch {
-            val result = try {
-                Result.success(engine(obj("op" to "rooms")))
-            } catch (stop: CancellationException) {
-                throw stop
-            } catch (error: Exception) {
-                Result.failure(error)
-            }
+            val result = roomList()
             if (mine != life) return@launch
             roomsPending = false
-            result.fold({ deliver(it, requested) }, ::roomsFailed)
+            deliver(result, requested)
             if (mine != life || !running) return@launch
             if (roomsAgain) readRooms()
             else if (foregrounded) poll = viewModelScope.launch {
@@ -751,37 +795,43 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         if (!running) return
         val mine = life
         val requested = ++roomsRequested
-        val data = try {
-            engine(obj("op" to "rooms"))
-        } catch (stop: CancellationException) {
-            throw stop
-        } catch (error: Exception) {
-            if (mine == life) roomsFailed(error)
-            return
-        }
-        if (mine == life) deliver(data, requested)
+        val result = roomList()
+        if (mine == life) deliver(result, requested)
     }
 
-    private fun deliver(data: Any?, requested: Long) {
-        val array = data as? JSONArray ?: return roomsFailed(EngineFailure("The player engine returned an invalid room list."))
+    private suspend fun roomList(): Result<JSONArray> = try {
+        val data = engine(obj("op" to "rooms")) as? JSONArray
+            ?: throw EngineFailure("The player engine returned an invalid room list.")
+        Result.success(data)
+    } catch (stop: CancellationException) {
+        throw stop
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    private fun deliver(result: Result<JSONArray>, requested: Long) {
         if (requested < roomsApplied) return
         roomsApplied = requested
+        val array = result.getOrElse { return roomsFailed(it) }
         roomsError = ""
         val fresh = reuseRows(rooms, array.rows())
-        if (roomId.isEmpty() && fresh.size == 1) {
-            // The only room is pinned for the listener, unless they just unpinned it.
-            val only = fresh[0].str("id")
-            if (only.isNotEmpty() && declined != setOf(only)) choose(only)
+        if (autoPin && !switching && fresh.size == 1) {
+            fresh[0].str("id").takeIf(String::isNotEmpty)?.let(::choose)
         }
         val after = roomId.takeIf(String::isNotEmpty)?.let { id -> fresh.firstOrNull { it.str("id") == id } }
-        if (after != null && after !== pinnedRow) {
-            val now = SystemClock.elapsedRealtime()
-            // The first read after a seek must not keep a pre-seek anchor.
-            val force = anchorAt != 0L && requested >= anchorAt
-            if (force) anchorAt = 0
-            val at = if (force) now else sampleAnchor(pinnedRow, positionSampleMillis, after, now)
-            if (at != positionSampleMillis) positionSampleMillis = at
-            pinnedRow = after
+        if (after == null) {
+            if (pinnedRow != null) relinquishRoom()
+        } else {
+            val pending = seekReadback
+            val sameTrack = pending?.track?.sameRecording(after.optJSONObject("current")) == true
+            val force = pending != null && sameTrack && pending.arrived(requested, pinnedRow, after)
+            if (force || !sameTrack) seekReadback = null
+            if (force || after !== pinnedRow) {
+                val now = SystemClock.elapsedRealtime()
+                val at = if (force) now else sampleAnchor(pinnedRow, positionSampleMillis, after, now)
+                if (at != positionSampleMillis) positionSampleMillis = at
+                pinnedRow = after
+            }
         }
         if (fresh !== rooms) rooms = fresh
         observeVolume(after, volumeSettlesAt != 0L && requested >= volumeSettlesAt)
@@ -790,11 +840,8 @@ class DJSession(app: Application) : AndroidViewModel(app) {
 
     private fun roomsFailed(error: Throwable) {
         val text = describe(error)
-        if (volumeTarget != null || volumeSent != null) resetVolume()
-        if (rooms.isNotEmpty()) {
-            rooms = emptyList()
-            pinnedRow = null
-        }
+        if (pinnedRow != null) relinquishRoom()
+        if (rooms.isNotEmpty()) rooms = emptyList()
         if (text != roomsError) {
             roomsError = text
             log("Room list unavailable")
@@ -858,7 +905,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         if (current == null || !foregrounded) return
         val track = current.optJSONObject("current")
         val state = current.str("state")
-        val signal = steering(seenTrack, seenState, track, state, active, performing)
+        val signal = steering(seenTrack, seenState, track, state, active || confirmation.isNotEmpty(), performing && !previewing)
         seenTrack = track
         seenState = state
         val again = reconcile
@@ -877,7 +924,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     // ---- The DJ set ----
 
     private val nativeSteering get() = active || observing || (performing && !previewing) || confirmation.isNotEmpty()
-    private val steeringPending get() = nativeSteering || ending != null || writer != null
+    private val steeringPending get() = nativeSteering || ending != null || writer != null || waitingWriter != null
 
     fun showPreview(tracks: List<JSONObject>) {
         if (director.working) director.cancel()
@@ -888,7 +935,13 @@ class DJSession(app: Application) : AndroidViewModel(app) {
      * One request to the shared Rust DJ for the pinned room: surprise, similar, reject, preview,
      * play, append, afterCurrent, accept, end. Tracks must be rows Rust returned for this room.
      */
-    fun cue(action: String, tracks: List<JSONObject> = emptyList(), query: String = "") {
+    fun cue(
+        action: String,
+        tracks: List<JSONObject> = emptyList(),
+        query: String = "",
+        guard: Long? = null,
+        requiredArtist: String? = null,
+    ) {
         when (action) {
             "end" -> return end()
             "observe" -> return observe()
@@ -896,14 +949,16 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         if (action !in CUES) return tell("That DJ action isn’t available.")
         val id = roomId
         if (id.isEmpty() || room == null) return tell("Choose a room first.")
-        if (!running || switching) return tell("Connect your local players first.")
+        if (!running || !acceptsWrites) return tell("Connect your local players first.")
         if (busy) return tell("Wait for the current request to finish.")
+        if (action != "preview" && transportPending) return tell("Wait for playback to respond.")
         if (action == "accept" && confirmation.isEmpty()) return
         if (tracks.any { !it.str("id").startsWith("$id|") }) return tell("Search again in the selected room.")
         if (director.working) director.cancel()
         val readOnly = action == "preview"
         val held = if (action == "accept") confirmation else ""
         val owned = scope
+        val expected = epoch
         val turn = ++cueTurn
         val taste = director.effectiveCueProfile()
         val list = if (tracks.isEmpty()) null else JSONArray(tracks)
@@ -927,7 +982,9 @@ class DJSession(app: Application) : AndroidViewModel(app) {
                 val request = obj("op" to "cue", "action" to action, "room" to id, "sequence" to seq, "profile" to taste)
                 list?.let { request.put("tracks", it) }
                 if (query.isNotBlank()) request.put("query", query)
-                val reply = engine(request) as? JSONObject ?: JSONObject()
+                if (guard != null) request.put("guard", guard)
+                if (!requiredArtist.isNullOrBlank()) request.put("requiredArtist", requiredArtist)
+                val reply = writeEngine(request, expected) as? JSONObject ?: JSONObject()
                 if (owned != scope || (!readOnly && seq != sequence)) return@launchCommand false
                 if (turn == cueTurn) {
                     performing = false
@@ -977,13 +1034,14 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         observing = true
         val seq = ++sequence
         val owned = scope
+        val expected = epoch
         val request = obj(
             "op" to "cue", "action" to "observe", "room" to roomId, "sequence" to seq,
             "profile" to director.effectiveCueProfile(),
         )
         viewModelScope.launch {
             val reply = try {
-                engine(request) { foregrounded } as? JSONObject ?: JSONObject()
+                writeEngine(request, expected) as? JSONObject ?: JSONObject()
             } catch (_: StaleRoom) {
                 null
             } catch (stop: CancellationException) {
@@ -1031,7 +1089,8 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     /** Stop steering and release the UI from a cue or write it was waiting on. False when nothing was. */
     private fun stopSteering(announce: Boolean = false): Boolean {
         if (!steeringPending) return false
-        val cancel = (performing && !previewing) || (writer != null && writer === commandJob)
+        val cancel = (performing && !previewing) ||
+            (commandJob != null && (writer === commandJob || waitingWriter === commandJob))
         drainNative(announce)
         if (cancel) abandon()
         return true
@@ -1056,11 +1115,17 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         if (self != null && writer === self) return
         if (director.working) director.cancel()
         stopSteering()
-        settled()?.let { throw EngineFailure(it) }
-        if (expected != epoch) throw StaleRoom()
-        if (self != null && self === commandJob) {
-            writer = self
-            self.invokeOnCompletion { if (writer === self) writer = null }
+        if (self != null && self === commandJob) waitingWriter = self
+        try {
+            settled()?.let { throw EngineFailure(it) }
+            transportJob?.join()
+            if (expected != epoch || !acceptsWrites) throw StaleRoom()
+            if (self != null && self === commandJob) {
+                writer = self
+                self.invokeOnCompletion { if (writer === self) writer = null }
+            }
+        } finally {
+            if (waitingWriter === self) waitingWriter = null
         }
     }
 
@@ -1085,9 +1150,10 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         }
         director.cancel()
         preview = emptyList()
-        return launchCommand(false) {
+        val expected = epoch
+        return launchCommand(true) {
             drain()
-            engine(obj("op" to "clearJournal"))
+            writeEngine(obj("op" to "clearJournal"), expected)
             log("Listening history cleared")
             tell("Listening history cleared.")
             true
@@ -1097,11 +1163,12 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     fun feedback(vote: String, track: JSONObject): Job {
         val id = roomId
         val expected = epoch
+        val visible = foregroundRevision
         return viewModelScope.launch {
             if (id.isEmpty()) return@launch tell("Choose a room first.")
             if (!running) return@launch tell("Connect your local players first.")
             try {
-                engine(obj("op" to "feedback", "room" to id, "feedback" to vote, "track" to track), expected)
+                writeEngine(obj("op" to "feedback", "room" to id, "feedback" to vote, "track" to track), expected, visible)
                 val title = track.str("title").ifBlank { "this track" }
                 tell(
                     when (vote) {
@@ -1115,7 +1182,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
             } catch (stop: CancellationException) {
                 throw stop
             } catch (error: Exception) {
-                if (id == roomId) tell(describe(error))
+                if (expected == epoch) tell(describe(error))
             }
         }
     }
@@ -1142,28 +1209,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         if ((action == "next" || action == "previous") && !current.optBoolean("canSkip")) {
             return tell("${current.str("name").ifBlank { "This room" }} can’t skip tracks.")
         }
-        if (transportPending) return
-        val id = roomId
-        val drained = stopSteering()
-        if (drained) director.reset() else director.cancel()
-        transportPending = true
-        val owned = scope
-        val expected = epoch
-        viewModelScope.launch {
-            try {
-                if (drained) settled()?.let { return@launch tell(it) }
-                if (owned != scope || expected != epoch) return@launch
-                engine(obj("op" to "control", "room" to id, "action" to action), expected)
-                readRooms()
-            } catch (stop: CancellationException) {
-                throw stop
-            } catch (error: Exception) {
-                log("Transport $action refused")
-                if (owned == scope) tell(describe(error))
-            } finally {
-                transportPending = false
-            }
-        }
+        sendTransport(action, "Transport $action")
     }
 
     /** Seek within [track], which must still be the room's recording. */
@@ -1173,38 +1219,46 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         val playing = current.optJSONObject("current")
         if (playing == null || !track.sameRecording(playing)) return tell("The track changed. Check what’s playing and try again.")
         track.num("duration")?.let { if (it > 0 && seconds > it) return }
-        director.cancel()
-        if (transportPending) return
-        transportPending = true
+        val action = obj("seek" to obj("seconds" to seconds, "track" to recordingGuard(track)))
+        sendTransport(action, "Seek", track, seconds)
+    }
+
+    private fun sendTransport(action: Any, label: String, track: JSONObject? = null, seconds: Int = 0) {
+        if (transportPending || !acceptsWrites) return
         val id = roomId
-        val owned = scope
+        val drained = track == null && stopSteering()
+        if (drained) director.reset() else director.cancel()
+        transportPending = true
         val expected = epoch
-        val request = obj(
-            "op" to "control", "room" to id,
-            "action" to obj("seek" to obj("seconds" to seconds, "track" to recordingGuard(track))),
-        )
-        viewModelScope.launch {
+        val visible = foregroundRevision
+        val request = obj("op" to "control", "room" to id, "action" to action)
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                engine(request, expected)
-                if (owned != scope) return@launch
-                anchorAt = roomsRequested + 1
+                val error = if (drained) settled() else null
+                if (expected != epoch) return@launch
+                if (error != null) return@launch tell(error)
+                writeEngine(request, expected, visible)
+                if (track != null) seekReadback = SeekReadback(track, seconds, roomsRequested + 1)
                 readRooms()
             } catch (stop: CancellationException) {
                 throw stop
             } catch (error: Exception) {
-                log("Seek refused")
-                if (owned == scope) tell(describe(error))
+                log("$label refused")
+                if (expected == epoch) tell(describe(error))
             } finally {
                 transportPending = false
+                transportJob = null
             }
         }
+        transportJob = job
+        job.start()
     }
 
     // ---- Volume ----
 
     /** Step the pinned room's volume. Rapid steps are batched into one write at a time. */
     fun volume(steps: Int) {
-        if (steps == 0 || !running) return
+        if (steps == 0 || !running || !acceptsWrites) return
         val current = room ?: return
         val range = VolumeRange.of(current) ?: return
         adopt(current, range)
@@ -1213,7 +1267,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
 
     /** Head for an absolute level (a released slider). */
     fun level(value: Double) {
-        if (!running || !value.isFinite()) return
+        if (!running || !acceptsWrites || !value.isFinite()) return
         val current = room ?: return
         val range = VolumeRange.of(current) ?: return
         adopt(current, range)
@@ -1267,7 +1321,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         range.output?.let { request.put("outputID", it) }
         volumeWrite = viewModelScope.launch {
             val failure = try {
-                engine(request) { token == volumeToken }
+                engine(request) { token == volumeToken && acceptsWrites }
                 null
             } catch (_: StaleRoom) {
                 null

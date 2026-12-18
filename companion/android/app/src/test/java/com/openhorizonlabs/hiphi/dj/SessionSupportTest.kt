@@ -169,6 +169,44 @@ class SessionSupportTest {
     }
 
     @Test
+    fun aServerLocalPinDoesNotFollowAnIdenticalRoomIdToAnotherEndpoint() {
+        val id = "musicassistant:sonos-kitchen"
+        val first = obj("musicAssistant" to true, "maHost" to "studio.local", "maPort" to 8095)
+        val other = obj("musicAssistant" to true, "maHost" to "living-room.local", "maPort" to 8095)
+        val pin = savedPin(id, first)
+
+        assertEquals(id, restoredPin(id, first))
+        assertEquals(id, restoredPin(pin, first))
+        assertEquals("", restoredPin(pin, other))
+        assertEquals("", restoredPin(savedPin("", first), other))
+        assertFalse(samePinSource(id, first, other))
+    }
+
+    @Test
+    fun aPinSurvivesCredentialRotationAndUnrelatedProviderChanges() {
+        val id = "musicassistant:sonos-kitchen"
+        val saved = obj("maHost" to "studio.local", "maToken" to "old")
+        val updated = obj("maHost" to "STUDIO.local", "maPort" to 8095, "maToken" to "new", "roon" to true)
+
+        assertEquals(id, restoredPin(savedPin(id, saved), updated))
+        assertTrue(samePinSource(id, saved, updated))
+    }
+
+    @Test
+    fun seekingBackToTheCachedSecondReanchorsWithoutWaitingForTheRoomRowToChange() {
+        val row = playing(42.0)
+        val track = row.getJSONObject("current")
+        val reset = SeekReadback(track, 42, firstRequest = 7)
+        assertFalse(reset.arrived(6, row, row))
+        assertTrue(reset.arrived(7, row, row))
+
+        val forward = SeekReadback(track, 90, firstRequest = 7)
+        val withVolume = playing(42.0).put("volume", 30)
+        assertFalse(forward.arrived(7, row, withVolume))
+        assertTrue(forward.arrived(8, withVolume, playing(90.0)))
+    }
+
+    @Test
     fun aSeekGuardNamesTheRecordingWithoutNulls() {
         val guard = recordingGuard(obj("title" to "One", "artist" to "A", "album" to null, "duration" to 200.0, "genre" to "Jazz"))
         assertEquals(setOf("title", "artist", "duration"), guard.keys().asSequence().toSet())

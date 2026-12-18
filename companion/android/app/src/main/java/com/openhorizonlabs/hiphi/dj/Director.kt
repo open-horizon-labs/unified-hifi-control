@@ -68,13 +68,19 @@ class Director(private val dj: DJSession) {
         working = false
     }
 
-    fun submit(text: String, preview: Boolean = false) {
+    fun submit(text: String, preview: Boolean = false, searchOnly: Boolean = false) {
         val request = text.trim()
         if (request.isEmpty()) return
         // Even a question, preview, or refused newer request supersedes an older pending write.
         cancel()
-        if (DirectorRules.addressesHqp(request)) return routeHqp(request)
+        if (!searchOnly && DirectorRules.addressesHqp(request)) return routeHqp(request)
         val room = dj.room ?: return dj.tell("Choose a room first.")
+        if (searchOnly) {
+            if (!room.optBoolean("canSearch")) return dj.tell("Choose a room that supports music search.")
+            draft = ""
+            start { turn -> search(turn, request) }
+            return
+        }
         val readOnly = DirectorRules.readOnlyIntent(request)
         if (!preview && readOnly == null) DirectorRules.transport(request)?.let { action ->
             // End and pause can interrupt an already dispatched cue through the session.
@@ -158,7 +164,8 @@ class Director(private val dj: DJSession) {
         dj.log("DJ · ${change.wire}")
         // Rust anchors Similar to the current artist and inherits Reject's previous source.
         // Surprise can still discover inside an established, unanchored direction.
-        dj.cue(cueAction(change), query = if (change == Change.Surprise) DirectorRules.seedQuery(fresh) else "")
+        dj.cue(cueAction(change), query = if (change == Change.Surprise) DirectorRules.seedQuery(fresh) else "",
+            requiredArtist = fresh.artist)
     }
 
     private fun cueAction(change: Change) = when (change) {
@@ -224,9 +231,7 @@ class Director(private val dj: DJSession) {
     private suspend fun search(turn: Turn, request: String) {
         val tracks = searchRows(turn, request)
         if (tracks.isEmpty()) refuse("No matches in ${roomName(turn)}. Try another title or artist.")
-        finish(turn)
-        dj.showPreview(tracks)
-        dj.open(Page.Search)
+        preview(turn, tracks)
     }
 
     private suspend fun respond(turn: Turn, question: String, track: JSONObject): TrackAnswer {
@@ -252,6 +257,8 @@ class Director(private val dj: DJSession) {
     private suspend fun direct(turn: Turn, room: JSONObject, request: String, previewOnly: Boolean, readOnly: Intent?) {
         val current = room.optJSONObject("current")
         val previous = brief.takeIf { briefRoom == turn.room }
+        val guard = if (!previewOnly && readOnly == null) dj.lineupGuard(turn.room) else null
+        check(turn)
         val reply = dj.models.generate(DirectorRules.interpretPrompt(request, previous, current, effectiveCueProfile()))
         check(turn)
         val plan = DirectorRules.interpret(reply) ?: refuse("I couldn’t understand that direction. Try rephrasing it.")
@@ -265,11 +272,11 @@ class Director(private val dj: DJSession) {
         }
         val fresh = DirectorRules.steer(request, previous, current, plan.change, plan.direction, plan.energy, plan.avoid, plan.seeds)
         val profile = DirectorRules.effectiveCueProfile(dj.profile, fresh)
-        val named = plan.named?.takeIf { DirectorRules.contains(request, it.title) }
-        if (named != null && DirectorRules.contains(request, "${named.title} by") &&
-            !DirectorRules.contains(request, "${named.title} by ${named.artist}")
-        ) refuse("I couldn’t match that artist to the song. Check the title and artist or use Search.")
-        val count = DirectorRules.trackCount(request, fresh.direction, plan.count) ?: if (named != null) 1 else null
+        val requestedCount = DirectorRules.trackCount(request, fresh.direction, plan.count)
+        val named = if (requestedCount == null || requestedCount == 1) {
+            DirectorRules.requestedRecording(request, plan.named)
+        } else null
+        val count = requestedCount ?: if (named != null) 1 else null
         if (count != null && count <= 0) refuse("Choose at least one track.")
         dj.log("DJ · ${intent.wire} · ${fresh.change.wire}${count?.let { " · $it" } ?: ""}")
 
@@ -277,9 +284,7 @@ class Director(private val dj: DJSession) {
             intent == Intent.Preview -> {
                 val tracks = selections(turn, plan, fresh, named, count, current, profile)
                 if (tracks.isEmpty()) refuse("No matches in ${roomName(turn)}. Try another title or artist.")
-                finish(turn)
-                dj.showPreview(tracks)
-                dj.open(Page.Search)
+                preview(turn, tracks)
             }
             named != null || count != null || intent != Intent.Play -> {
                 // A finite request, or placement behind what's queued. Nothing here leases refills.
@@ -288,9 +293,15 @@ class Director(private val dj: DJSession) {
                     refuse(named?.let { "I couldn’t find “${it.title}” by ${it.artist} in ${roomName(turn)}. Check the title or artist." }
                         ?: "I couldn’t find a match in ${roomName(turn)}. Try an artist or a song title.")
                 }
+                if (count != null && tracks.size < count) {
+                    preview(turn, tracks)
+                    dj.tell("Found ${tracks.size} of $count tracks. Review the matches in Search; I didn’t change the queue.")
+                    return
+                }
+                val proof = requireNotNull(guard)
                 commit(turn, room, fresh)
                 dj.log("DJ · Chose ${tracks.size} ${if (tracks.size == 1) "track" else "tracks"}")
-                dj.cue(intent.wire, tracks)
+                dj.cue(intent.wire, tracks, guard = proof)
             }
             else -> {
                 // Only these literal terms are searched on every refill; the cue profile carries
@@ -299,11 +310,18 @@ class Director(private val dj: DJSession) {
                 if ((fresh.change == Change.Replace || fresh.change == Change.Adjust) && query.isEmpty() &&
                     (fresh.direction.isNotEmpty() || fresh.exclusions.isEmpty())
                 ) refuse("Name a song, an artist or a mood.")
+                val proof = requireNotNull(guard)
                 commit(turn, room, fresh)
                 dj.log("DJ · Set from ${if (query.isEmpty()) "the room" else "${query.count { it == ';' } + 1} search terms"}")
-                dj.cue(cueAction(fresh.change), query = query)
+                dj.cue(cueAction(fresh.change), query = query, guard = proof, requiredArtist = fresh.artist)
             }
         }
+    }
+
+    private fun preview(turn: Turn, tracks: List<JSONObject>) {
+        finish(turn)
+        dj.showPreview(tracks)
+        dj.open(Page.Search)
     }
 
     private fun commit(turn: Turn, expected: JSONObject, fresh: DirectorRules.Brief) {
@@ -380,7 +398,7 @@ class Director(private val dj: DJSession) {
         if (!named && DirectorRules.excludedRecording(recording, fresh.exclusions)) return null
         for (query in DirectorRules.searchTerms(listOf("${recording.artist} ${recording.title}", recording.title))) {
             for (row in searchRows(turn, query)) {
-                if (DirectorRules.rejection(row, recording, fresh.exclusions, named, current) == null) return row
+                if (DirectorRules.rejection(row, recording, fresh.exclusions, named, current, fresh.artist) == null) return row
             }
         }
         return null

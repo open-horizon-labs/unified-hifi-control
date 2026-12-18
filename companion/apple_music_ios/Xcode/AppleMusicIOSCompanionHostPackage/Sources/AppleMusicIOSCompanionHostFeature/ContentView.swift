@@ -20,7 +20,7 @@ func pairingRecoveryMessage(for error: Error) -> String? {
     return "That code expired or was already used. Tap Find UHC for a new one."
 }
 
-private enum CompanionStage: Equatable {
+fileprivate enum CompanionStage: Equatable {
     case findUHC
     case findingUHC
     case confirmCode
@@ -29,8 +29,8 @@ private enum CompanionStage: Equatable {
 }
 
 @MainActor
-private final class CompanionModel: ObservableObject {
-    @Published private(set) var stage: CompanionStage
+final class CompanionModel: ObservableObject {
+    @Published fileprivate private(set) var stage: CompanionStage
     @Published private(set) var message: String?
     private let bridgeID: String
     @Published private(set) var pairingCode = ""
@@ -44,7 +44,9 @@ private final class CompanionModel: ObservableObject {
     @Published private(set) var isFindingServer = false
     @Published private(set) var discoveryIssue: String?
     private var controlsDiscovery: UHCBonjourDiscovery?
-    private let installationStore: KeychainAppleMusicCompanionInstallationStore
+    private static let controlsAddressKey = "uhc.controlsAddress"
+    private let installationStore: any AppleMusicCompanionInstallationStore
+    private let defaults: UserDefaults
     private let companionID: String
     private var host: AppleMusicCompanionHost
     private let player = SystemMusicPlayerCompanion()
@@ -52,9 +54,10 @@ private final class CompanionModel: ObservableObject {
     private var commandTask: Task<Void, Never>?
     private var discovery: UHCBonjourDiscovery?
 
-    init() {
-        let store = KeychainAppleMusicCompanionInstallationStore()
+    init(store: any AppleMusicCompanionInstallationStore = KeychainAppleMusicCompanionInstallationStore(),
+         defaults: UserDefaults = .standard) {
         installationStore = store
+        self.defaults = defaults
         let installation: AppleMusicCompanionInstallation
         if let saved = store.load() {
             installation = saved
@@ -69,12 +72,12 @@ private final class CompanionModel: ObservableObject {
         companionID = installation.companionID
         host = AppleMusicCompanionHost(installation: installation, store: store)
         bridgeID = installation.bridgeID ?? companionID
-        serverURL = Self.usableServerURL(installation.baseURL)
+        serverURL = defaults.string(forKey: Self.controlsAddressKey).flatMap { URL(string: $0) }
+            .flatMap { Self.usableServerURL($0) } ?? Self.usableServerURL(installation.baseURL)
         let alreadyPaired = installation.accessToken != nil
         isPaired = alreadyPaired
         stage = alreadyPaired ? .connected : .findUHC
         message = alreadyPaired ? "Reconnecting to UHC…" : nil
-        if alreadyPaired { reconnect() }
     }
 
     /// The placeholder a fresh install carries is loopback on a port nothing
@@ -98,14 +101,7 @@ private final class CompanionModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isFindingServer = false
-                self.serverURL = Self.usableServerURL(baseURL)
-                // Persist it, or every launch starts at "No UHC server yet"
-                // even though we already know where the server is. Only the
-                // address is stored; this path never touches credentials.
-                if var installation = self.installationStore.load() {
-                    installation.baseURL = baseURL
-                    try? self.installationStore.save(installation)
-                }
+                self.useControlsServer(at: baseURL)
                 self.controlsDiscovery = nil
             }
         }
@@ -118,6 +114,12 @@ private final class CompanionModel: ObservableObject {
             }
         }
         browser.start()
+    }
+
+    func useControlsServer(at baseURL: URL) {
+        // Finding a web UI does not authorize it to receive the bridge's bearer or player state.
+        serverURL = Self.usableServerURL(baseURL)
+        defaults.set(serverURL?.absoluteString, forKey: Self.controlsAddressKey)
     }
 
     func discover() {
@@ -142,32 +144,6 @@ private final class CompanionModel: ObservableObject {
         browser.start()
     }
 
-    /// Restore the Keychain bearer, then use Bonjour to find UHC's current
-    /// address after a server restart or network/OS change.
-    private func reconnect() {
-        let browser = UHCBonjourDiscovery()
-        discovery = browser
-        browser.onFailure = { [weak self] _ in
-            Task { @MainActor in
-                self?.isLive = false
-                self?.message = "Still paired. Waiting for UHC to rejoin this network."
-            }
-        }
-        browser.onBaseURL = { [weak self] baseURL in
-            Task { @MainActor in self?.useReconnectedUHC(at: baseURL) }
-        }
-        browser.start()
-    }
-
-    private func useReconnectedUHC(at baseURL: URL) {
-        discovery?.stop(); discovery = nil
-        guard var installation = installationStore.load(), installation.accessToken != nil else { return }
-        installation.baseURL = baseURL
-        serverURL = Self.usableServerURL(baseURL)
-        try? installationStore.save(installation)
-        host = AppleMusicCompanionHost(installation: installation, store: installationStore)
-        startPolling()
-    }
     private func requestPairing(at baseURL: URL) {
         discovery?.stop(); discovery = nil
         host = AppleMusicCompanionHost(bridgeBaseURL: baseURL, companionID: companionID, store: installationStore)
@@ -198,7 +174,7 @@ private final class CompanionModel: ObservableObject {
             do {
                 _ = try await claimHost.claim(bridgeID: bridgeID, pairingCode: pairingCode)
                 isPaired = true
-                serverURL = installationStore.load().flatMap { Self.usableServerURL($0.baseURL) }
+                if let paired = installationStore.load() { useControlsServer(at: paired.baseURL) }
                 isLive = false
                 pairingCode = ""
                 stage = .connected
@@ -240,7 +216,7 @@ private final class CompanionModel: ObservableObject {
                             } else {
                                 self?.isLive = false
                                 self?.outputLabel = nil
-                                self?.message = "Still paired. Keep HiPhi DJ open to reconnect."
+                                self?.message = "Still paired. Check that UHC is reachable at its paired address. If it moved, clear the pairing and pair again."
                             }
                         }
                     }

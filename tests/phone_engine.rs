@@ -22,15 +22,35 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     std::env::set_var("CONFIG_DIR", directory.path());
     std::env::set_var("UHC_CONFIG_DIR", directory.path());
     let mut library = roon_core::FakeLibrary::standard();
-    library
-        .search_results
-        .get_mut("Library")
-        .unwrap()
-        .extend((1..=513).map(|n| {
+    let mut movements: Vec<_> = (1..=512)
+        .map(|n| {
             roon_core::FakeItem::action_list(&format!("Movement {n}"))
                 .with_subtitle("Track by Trio")
                 .with_children(roon_core::play_actions())
-        }));
+        })
+        .collect();
+    movements.push(
+        roon_core::FakeItem::action_list("Movement 1")
+            .with_subtitle("Track by Quartet")
+            .with_children(roon_core::play_actions()),
+    );
+    // The fake includes rows whose title or subtitle contains the search term.
+    // "Result" matches both the singular and plural bucket subtitles.
+    library.search_results.get_mut("Library").unwrap().extend([
+        roon_core::FakeItem::action_list("Results (Single)")
+            .with_subtitle("Track by Soloist")
+            .with_children(roon_core::play_actions()),
+        roon_core::FakeItem::list("Tracks")
+            .with_subtitle("513 Results")
+            .with_children(movements),
+        roon_core::FakeItem::list("Albums")
+            .with_subtitle("1 Result")
+            .with_children(vec![roon_core::album_live(
+                "Movement Collection",
+                "Trio",
+                &["Movement 1"],
+            )]),
+    ]);
     let tracks = roon_core::FakeItem::list("Tracks").with_children(vec![
         roon_core::FakeItem::action_list("Play All"),
         roon_core::FakeItem::action_list("Lonely Boy")
@@ -45,6 +65,8 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         .children
         .push(tracks);
     let core = FakeRoonCore::start_with(library).await;
+    core.set_item_key_scope(roon_core::ItemKeyScope::PerSessionSilentRootReset)
+        .await;
     let approval = core.hold_registration().await;
     let mut playing = roon_core::default_zone("zone_fake_1", "Fake Living Room");
     playing["state"] = json!("playing");
@@ -173,6 +195,7 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
 
     check_playback(&engine, &core, &lms, player, &zone).await;
     check_browsing(&engine, &core, &lms, player, &zone).await;
+    Box::pin(check_guarded_play(&engine, &core)).await;
     check_refresh(&engine, &core, &zone).await;
     engine.shutdown().await;
     core.assert_no_unhandled_requests().await;
@@ -392,26 +415,54 @@ async fn check_browsing(
     );
     // Discovery works on the extension alone, not just when a native listener was selected.
     let room = "roon:zone_fake_1";
-    // Search on the phone isn't the short conversational MCP summary. A
-    // selection beyond the first load must still name that exact performance.
+    // Real Roon returns a direct hit alongside category buckets. The first
+    // token must survive minting the full list; the last track has the same
+    // title as the first, but must queue the selected recording.
     let hits = dispatch(
         engine,
-        request(json!({"op":"search","room":room,"query":"Movement"})),
+        request(json!({"op":"search","room":room,"query":"Result"})),
     )
     .await
     .unwrap();
-    assert_eq!(hits[512]["title"], "Movement 513");
-    assert_eq!(hits[512]["artist"], "Trio");
-    dispatch(engine, play(room, hits[0]["id"].as_str().unwrap()))
+    let hits = hits.as_array().unwrap();
+    assert!(!hits
+        .iter()
+        .any(|hit| hit["title"] == "Tracks" || hit["title"] == "Albums"));
+
+    for (title, artist, selected) in [
+        (
+            "Results (Single)",
+            "Soloist",
+            "Results (Single)|Track by Soloist",
+        ),
+        ("Movement 1", "Trio", "Movement 1|Track by Trio"),
+        ("Movement 1", "Quartet", "Movement 1|Track by Quartet"),
+    ] {
+        let hit = hits
+            .iter()
+            .find(|hit| hit["title"] == title && hit["artist"] == artist)
+            .unwrap();
+        dispatch(engine, play(room, hit["id"].as_str().unwrap()))
+            .await
+            .unwrap();
+        assert!(core
+            .browsed_identities()
+            .await
+            .ends_with(&[selected.into(), "Queue|".into()]));
+    }
+
+    let album = hits
+        .iter()
+        .find(|hit| hit["title"] == "Movement Collection")
+        .unwrap();
+    dispatch(engine, play(room, album["id"].as_str().unwrap()))
         .await
         .unwrap();
-    dispatch(engine, play(room, hits[512]["id"].as_str().unwrap()))
-        .await
-        .unwrap();
-    assert!(core
-        .browsed_titles()
-        .await
-        .ends_with(&["Movement 513".into(), "Queue".into()]));
+    assert!(core.browsed_titles().await.ends_with(&[
+        "Movement Collection".into(),
+        "Play Album".into(),
+        "Queue".into()
+    ]));
     let page = dispatch(
         engine,
         request(json!({"op":"discovery","room":room,"offset":0})),
@@ -433,6 +484,73 @@ async fn check_browsing(
         .browsed_titles()
         .await
         .ends_with(&["Lonely Boy".into(), "Queue".into()]));
+
+    // An expired key can get a successful level-zero browse, not an error.
+    // Never descend into the root's first child in search of a substitute.
+    core.forget_minted_keys().await;
+    let before = core.browse_requests().await.len();
+    let expired = hits.iter().find(|hit| hit["artist"] == "Quartet").unwrap();
+    assert!(
+        dispatch(engine, play(room, expired["id"].as_str().unwrap()))
+            .await
+            .is_err()
+    );
+    assert_eq!(core.browse_requests().await.len(), before + 1);
+}
+
+async fn check_guarded_play(engine: &StandaloneEngine, core: &FakeRoonCore) {
+    let room = "roon:zone_fake_1";
+    // iOS has already read a lineup before crossing the serial native worker.
+    // The same track may still be playing after somebody edits only the tail.
+    let observed = dispatch(engine, Request::Rooms).await.unwrap();
+    let den = observed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == room)
+        .unwrap();
+    let current = json!({
+        "queue_item_id":81, "length":231, "one_line":{"line1":"Spring"},
+        "two_line":{"line1":"Spring","line2":"Trio"},
+        "three_line":{"line1":"Spring","line2":"Trio","line3":"Seasons"}
+    });
+    core.set_queue("zone_fake_1", vec![current.clone()]).await;
+    let hits = companion_request(engine, json!({"op":"search","room":room,"query":"Result"}))
+        .await
+        .unwrap();
+    let guarded = json!({"op":"play","room":room,"id":hits[0]["id"],"enqueue":true,
+        "expected":{"room":den,"upcoming":[]}});
+    companion_request(engine, guarded.clone()).await.unwrap();
+    assert!(core
+        .browsed_titles()
+        .await
+        .ends_with(&["Results (Single)".into(), "Queue".into()]));
+    let before = core.browse_requests().await.len();
+    core.set_queue(
+        "zone_fake_1",
+        vec![
+            current,
+            json!({
+                "queue_item_id":82, "length":240, "one_line":{"line1":"Summer"},
+                "two_line":{"line1":"Summer","line2":"Trio"},
+                "three_line":{"line1":"Summer","line2":"Trio","line3":"Seasons"}
+            }),
+        ],
+    )
+    .await;
+    for op in ["play", "playCatalog"] {
+        let mut request = guarded.clone();
+        request["op"] = op.into();
+        if op == "playCatalog" {
+            request["profile"] = "listener".into();
+        }
+        assert!(companion_request(engine, request)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("queue changed"));
+    }
+    assert_eq!(core.browse_requests().await.len(), before);
 }
 
 async fn check_refresh(engine: &StandaloneEngine, core: &FakeRoonCore, zone: &str) {

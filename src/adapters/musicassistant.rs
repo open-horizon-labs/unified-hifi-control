@@ -14,6 +14,8 @@ use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(feature = "standalone")]
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +65,17 @@ const MAX_CONCURRENT_QUEUE_MODE_READS: usize = 4;
 /// `hifi_queue` has no pagination parameters, so keep the adapter response
 /// bounded while still returning a useful window of the active MA queue.
 const QUEUE_READ_ITEM_LIMIT: usize = 100;
-const MAX_SEARCH_LIMIT: usize = 50;
+const MAX_CATALOG_SEARCH_LIMIT: usize = 50;
+const SEARCH_GROUPS: [&str; 8] = [
+    "tracks",
+    "albums",
+    "artists",
+    "playlists",
+    "radio",
+    "podcasts",
+    "audiobooks",
+    "sound_effects",
+];
 
 /// Configuration for a Music Assistant server.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -278,10 +290,7 @@ impl ReconfigurableMusicAssistant {
     /// the public library projection reduces each result to a subtitle.
     #[cfg(feature = "standalone")]
     pub(crate) async fn search_groups(&self, query: &str) -> Result<Value> {
-        self.adapter()
-            .await?
-            .search_groups(query, MAX_SEARCH_LIMIT)
-            .await
+        self.adapter().await?.search_native_groups(query).await
     }
 
     async fn adapter(&self) -> Result<Arc<MusicAssistantAdapter>> {
@@ -634,14 +643,46 @@ impl MusicAssistantAdapter {
             "music/search",
             Some(json!({
                 "search_query": query,
-                "limit": limit.clamp(1, MAX_SEARCH_LIMIT),
+                "limit": limit,
             })),
         )
         .await
     }
 
+    #[cfg(feature = "standalone")]
+    async fn search_native_groups(&self, query: &str) -> Result<Value> {
+        let mut limit = MAX_CATALOG_SEARCH_LIMIT;
+        let mut results = self.search_groups(query, limit).await?;
+
+        // MA's music/search returns up to `limit` items per media type, with no
+        // cursor or offset. Widen only when a playable group may be truncated.
+        let mut saturated = search_groups_saturated(&results, limit);
+        while saturated {
+            // The limit also reaches MA's SQLite-backed library search.
+            let wider = limit.saturating_mul(2).min(i64::MAX as usize);
+            if wider == limit {
+                break;
+            }
+            let expanded = match self.search_groups(query, wider).await {
+                Ok(expanded) => expanded,
+                Err(error) => {
+                    tracing::debug!(%error, "Music Assistant search could not widen");
+                    break;
+                }
+            };
+            saturated = search_groups_saturated(&expanded, wider);
+            if !append_new_search_items(&mut results, expanded) {
+                break;
+            }
+            limit = wider;
+        }
+        Ok(results)
+    }
+
     async fn search_catalog(&self, query: &str, limit: usize) -> Result<Vec<LibrarySearchResult>> {
-        let response = self.search_groups(query, limit).await?;
+        let response = self
+            .search_groups(query, limit.clamp(1, MAX_CATALOG_SEARCH_LIMIT))
+            .await?;
         Ok(parse_search_results(&response, limit))
     }
 
@@ -1125,27 +1166,62 @@ fn parse_search_results(value: &Value, limit: usize) -> Vec<LibrarySearchResult>
         .collect()
 }
 
+fn search_item_uri(item: &Value) -> Option<&str> {
+    item["uri"].as_str().filter(|uri| !uri.is_empty())
+}
+
 pub(crate) fn search_items(value: &Value) -> impl Iterator<Item = (&'static str, &Value, &str)> {
-    const GROUPS: [&str; 8] = [
-        "tracks",
-        "albums",
-        "artists",
-        "playlists",
-        "radio",
-        "podcasts",
-        "audiobooks",
-        "sound_effects",
-    ];
-    GROUPS.into_iter().flat_map(move |group| {
+    SEARCH_GROUPS.into_iter().flat_map(move |group| {
         value[group]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(move |item| {
-                let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
-                Some((group.strip_suffix('s').unwrap_or(group), item, uri))
+                Some((
+                    group.strip_suffix('s').unwrap_or(group),
+                    item,
+                    search_item_uri(item)?,
+                ))
             })
     })
+}
+
+#[cfg(feature = "standalone")]
+fn search_groups_saturated(groups: &Value, limit: usize) -> bool {
+    SEARCH_GROUPS.iter().any(|group| {
+        groups[*group]
+            .as_array()
+            .is_some_and(|items| items.len() >= limit)
+    })
+}
+
+#[cfg(feature = "standalone")]
+fn append_new_search_items(groups: &mut Value, mut expanded: Value) -> bool {
+    let mut grew = false;
+    for group in SEARCH_GROUPS {
+        let Some(incoming) = expanded.get_mut(group).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        // Keep records from earlier prefixes even if a streaming provider
+        // drops out of MA's wider response. Only new URIs count as progress.
+        let seen: HashSet<_> = groups[group]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(search_item_uri)
+            .collect();
+        incoming.retain(|item| search_item_uri(item).is_some_and(|uri| !seen.contains(uri)));
+        if incoming.is_empty() {
+            continue;
+        }
+        if let Some(existing) = groups.get_mut(group).and_then(Value::as_array_mut) {
+            existing.append(incoming);
+        } else {
+            groups[group] = Value::Array(std::mem::take(incoming));
+        }
+        grew = true;
+    }
+    grew
 }
 
 fn search_subtitle(item: &Value) -> Option<String> {

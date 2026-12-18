@@ -105,6 +105,11 @@ private class LanForm(private val dj: DJSession) {
         result = ""
     }
 
+    // The session already presents command errors in the dismissible status bar.
+    private fun failed(fallback: String) {
+        if (!disposed && dj.notice.isBlank()) failure = fallback
+    }
+
     fun edit(change: (LanDraft) -> LanDraft) {
         val before = draft
         val next = LanSettings.editedIdentity(before, change(before))
@@ -164,7 +169,7 @@ private class LanForm(private val dj: DJSession) {
             if (!draft.roon || draft.manual) return@completed
             if (!succeeded) {
                 connectAfterChoice = false
-                failure = dj.notice.ifEmpty { "Couldn't look for Roon Server. Try again or enter its IP address." }
+                failed("Couldn't look for Roon Server. Try again or enter its IP address.")
                 return@completed
             }
             when (val pick = LanSettings.pick(dj.servers, draft.roonServerID)) {
@@ -193,7 +198,7 @@ private class LanForm(private val dj: DJSession) {
                 resetDraft()
                 result = if (dj.config.optBoolean("roon")) "" else "Player settings applied."
             } else {
-                failure = dj.notice.ifEmpty { "Couldn't apply the player settings." }
+                failed("Couldn't apply the player settings.")
             }
         }
     }
@@ -202,7 +207,7 @@ private class LanForm(private val dj: DJSession) {
         if (dj.busy) return
         clearMessages()
         dj.refresh { succeeded ->
-            if (!disposed && !succeeded) failure = dj.notice.ifEmpty { "Couldn't refresh the connection. Try again." }
+            if (!succeeded) failed("Couldn't refresh the connection. Try again.")
         }
     }
 
@@ -210,7 +215,7 @@ private class LanForm(private val dj: DJSession) {
         if (dj.busy) return
         clearMessages()
         dj.retryApproval { succeeded ->
-            if (!disposed && !succeeded) failure = dj.notice.ifEmpty { "Check the current Roon connection before requesting approval again." }
+            if (!succeeded) failed("Check the current Roon connection before requesting approval again.")
         }
     }
 
@@ -225,7 +230,7 @@ private class LanForm(private val dj: DJSession) {
                 pendingAmplifier = null
                 if (dj.notice.isEmpty()) result = "Local player settings forgotten."
             } else {
-                failure = dj.notice.ifEmpty { "Couldn't disconnect the local players." }
+                failed("Couldn't disconnect the local players.")
             }
         }
     }
@@ -361,8 +366,11 @@ fun Players(dj: DJSession) {
 
     DisposableEffect(form) { onDispose { form.close() } }
     LaunchedEffect(saved) { form.syncSaved() }
-    LaunchedEffect(form.failure, form.result) {
-        if (form.failure.isNotEmpty() || form.result.isNotEmpty()) scroll.animateScrollTo(0)
+    // Connect is at the bottom of the form. Reveal the next step without
+    // taking the user back there on every connection poll.
+    val approval = local && running && applied.roon && connection.str("state") == "authorizing"
+    LaunchedEffect(approval, form.failure, form.result) {
+        if (approval || form.failure.isNotEmpty() || form.result.isNotEmpty()) scroll.scrollTo(0)
     }
     val amplifiers = local && running && applied.devices
     LaunchedEffect(amplifiers, dj.epoch, form.inventoryRevision) {

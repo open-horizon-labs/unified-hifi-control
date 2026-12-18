@@ -99,6 +99,22 @@ final class OnDeviceModelTests: XCTestCase {
         XCTAssertEqual(generator.requests.last?.schema, DJSchema.followups)
     }
 
+    func testOverflowWithoutOptionalContextIsNotRetried() async {
+        let generator = ScriptedGenerator([
+            .success(direction()),
+            .failure(DJContextOverflow()),
+            .success(#"{"title":"Fire Escape","artist":"The Fuses"}"#)
+        ])
+        do {
+            _ = try await model(generator).plan("Play some lively rock", previous: nil, room: room,
+                                                history: [], preferences: "")
+            XCTFail("An oversized prompt with no optional context should not be sent again")
+        } catch {
+            XCTAssertTrue(error is DJContextOverflow, "\(error)")
+        }
+        XCTAssertEqual(generator.requests.count, 2)
+    }
+
     func testTrackQuestionIsPlainTextAndAnEmptyAnswerIsAnError() async throws {
         let generator = ScriptedGenerator("  It was recorded in 1971.\n", "   ")
         let dj = model(generator)

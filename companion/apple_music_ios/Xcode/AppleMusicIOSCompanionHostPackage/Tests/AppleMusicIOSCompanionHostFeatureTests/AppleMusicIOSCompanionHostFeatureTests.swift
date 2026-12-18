@@ -1,7 +1,60 @@
 import Testing
 import Foundation
 import AppleMusicIOSCompanion
+import HiPhiDJ
+import MusicKit
 @testable import AppleMusicIOSCompanionHostFeature
+
+@Test @MainActor func discoveringAControlsServerDoesNotMoveTheAppleMusicPairing() throws {
+    let name = "ControlsAddressTests-\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+    let store = InMemoryAppleMusicCompanionInstallationStore()
+    let paired = AppleMusicCompanionInstallation(baseURL: URL(string: "http://paired.local:8088")!,
+                                                  companionID: "test-ios", bridgeID: "test-bridge",
+                                                  accessToken: "test-token")
+    try store.save(paired)
+    let controls = URL(string: "http://another.local:8088")!
+    CompanionModel(store: store, defaults: defaults).useControlsServer(at: controls)
+
+    let reopened = CompanionModel(store: store, defaults: defaults)
+    #expect(reopened.serverURL == controls)
+    #expect(store.load() == paired)
+}
+
+@Test @MainActor func disablingDeviceMusicInvalidatesAnOldPinEvenWithOSAuthorization() async throws {
+    let music = PhoneMusic(enabled: true, authorization: { .authorized })
+    let pin = DJRoom(id: "applemusic:iphone", name: "This device", provider: "Apple Music",
+                     playing: false, current: nil, volume: nil, canSearch: true, canQueue: true)
+    _ = try await music.upcoming(in: pin)
+    music.disable()
+    let rooms = try await music.rooms()
+    #expect(rooms.isEmpty)
+    do {
+        _ = try await music.upcoming(in: pin)
+        Issue.record("A stale Apple Music pin could use the disabled player.")
+    } catch {
+        #expect(error.localizedDescription == "Enable Apple Music in Settings → Music on this device.")
+    }
+}
+
+@Test func cancelledPlayerRequestDoesNotEnterTheRustLaneAfterQueuing() async throws {
+    let (requests, worker) = AsyncStream<@Sendable () -> Void>.makeStream()
+    let turn = Task {
+        try await LANPlayer.dispatch(enqueue: { _ = worker.yield($0) }) {
+            Issue.record("A cancelled request was physically dispatched.")
+        }
+    }
+    defer {
+        turn.cancel()
+        worker.finish()
+    }
+    var waiting = requests.makeAsyncIterator()
+    let dispatched = try #require(await waiting.next())
+    turn.cancel()
+    dispatched()
+    await #expect(throws: CancellationError.self) { try await turn.value }
+}
 
 @Test @available(iOS 17.0, *) func pairingInstallationPersistsOnlyBridgeState() throws {
     let store = InMemoryAppleMusicCompanionInstallationStore()

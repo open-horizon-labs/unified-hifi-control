@@ -72,6 +72,9 @@ fn response(packet: &[u8], host: Ipv4Addr, transaction: &str) -> Option<Server> 
 async fn query(ip: Ipv4Addr, range: Range<u32>) -> Result<BTreeMap<String, Server>> {
     let mut servers = BTreeMap::new();
     let socket = UdpSocket::bind((ip, 0)).await?;
+    // Unresolved neighbours can hold the entire /24's probes in the send queue.
+    // Android's default buffer stalled before the last 30 hosts. The OS may cap it.
+    let _ = socket2::SockRef::from(&socket).set_send_buffer_size(256 * 1024);
     let tid = Uuid::new_v4().to_string();
     let packet = format!("SOOD\x02Q\x04_tid\x00\x24{tid}\x10query_service_id\x00\x24{SERVICE}");
     let send = async {
@@ -92,12 +95,22 @@ async fn query(ip: Ipv4Addr, range: Range<u32>) -> Result<BTreeMap<String, Serve
         tokio::time::sleep(Duration::from_millis(650)).await;
         Ok(())
     };
+    // Bound the sender, not the results. Even if ARP stalls the last send or
+    // cuts short the reply window, keep every validated response so far.
+    let send = timeout(Duration::from_secs(4), send);
     tokio::pin!(send);
     let mut buffer = [0; 2048];
     loop {
         tokio::select! {
             biased;
-            done = &mut send => return done.map(|()| servers),
+            done = &mut send => {
+                match done {
+                    Ok(result) => result?,
+                    Err(_) => ensure!(!servers.is_empty(),
+                        "Roon discovery timed out. Check Wi-Fi and try again, or enter the server address."),
+                }
+                return Ok(servers);
+            }
             result = socket.recv_from(&mut buffer) => {
                 let (len, from) = result?;
                 let std::net::SocketAddr::V4(from) = from else { continue };
@@ -133,7 +146,7 @@ pub async fn discover() -> Result<Vec<Server>> {
         if addr.ip.is_private() {
             let range = hosts(addr.ip, addr.netmask);
             if !range.is_empty() {
-                scans.push(timeout(Duration::from_secs(4), query(addr.ip, range)));
+                scans.push(query(addr.ip, range));
             }
         }
     }
@@ -148,17 +161,14 @@ pub async fn discover() -> Result<Vec<Server>> {
     let mut first_error = None;
     while let Some(scan) = scans.next().await {
         match scan {
-            Ok(Ok(found)) => {
+            Ok(found) => {
                 succeeded = true;
                 for (id, server) in found {
                     servers.entry(id).or_insert(server);
                 }
             }
-            Ok(Err(error)) => {
-                first_error.get_or_insert(error);
-            }
             Err(error) => {
-                first_error.get_or_insert_with(|| error.into());
+                first_error.get_or_insert(error);
             }
         }
     }

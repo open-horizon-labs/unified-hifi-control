@@ -949,6 +949,12 @@ impl FakeRoonCore {
         self.state.write().await.item_key_scope = scope;
     }
 
+    /// Keep the sessions but forget which keys they issued. In silent-reset
+    /// mode the next selection returns a successful root list, not an error.
+    pub async fn forget_minted_keys(&self) {
+        self.state.write().await.minted.clear();
+    }
+
     /// Forget every browse session the Core is currently holding (#616).
     ///
     /// Models the discrete event behind the operator's report: the extension
