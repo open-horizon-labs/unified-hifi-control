@@ -17,8 +17,11 @@ const KEEPALIVE: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_HEADER: usize = 1 + 5 + 5; // flags and up to two flex u32s
 const PING: u8 = 1;
+const SYNC: u8 = 6;
 const RESPONSE: u8 = 0x80;
 const REPLY_OR_FINAL: u8 = 0x40;
+const CONNECT_RESPONSE: &[u8] =
+    b"\x00\x00\x00\x01\x00\x01\x2dSooloos.Msg.DistributedBroker.ConnectResponse";
 
 // DistributedBroker protocol 28. The eight-byte client name is UHC's; the
 // enclosing field lengths, version and protocol hash are those of the capture.
@@ -170,8 +173,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
         };
         this.write_frame(7 | REPLY_OR_FINAL, Some(1), &connect_body(&client))
             .await?;
-        // The ConnectResponse is opaque, not a CALL result. Consume its entire
-        // matching reply, not the next socket read (which can include pushes).
+        // SENDMSG can open a subscription: the Core sends a complete ConnectResponse
+        // in a non-final frame, then keeps ID 1 open for broker notifications. Don't
+        // wait for it to close or consume the next frame coalesced in the same read.
         let mut size = 0;
         loop {
             let (kind, body) = this.read_frame().await?;
@@ -179,7 +183,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
                 anyhow::bail!("unexpected native ConnectResponse");
             };
             size = reply_len(size, body.len())?;
-            if last {
+            let message = &this.input[body];
+            if last || (message.starts_with(CONNECT_RESPONSE) && message.ends_with(&[5, 3, 5, 3])) {
                 break;
             }
         }
@@ -269,8 +274,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
         };
         match kind {
             Kind::Push { cmd, ack } => {
-                if cmd != PING {
-                    graph.ingest(cmd, &self.input[body])?;
+                // A synchronization marker ends a batch of pushes. Its requested
+                // ACK, like a ping's, must follow all preceding graph updates.
+                match cmd {
+                    PING => {}
+                    SYNC => ensure!(body.is_empty(), "unexpected native sync payload"),
+                    _ => graph.ingest(cmd, &self.input[body])?,
                 }
                 if ack.is_some() {
                     self.control = Cursor::new(header(RESPONSE | REPLY_OR_FINAL, ack, 0));
@@ -400,6 +409,28 @@ mod tests {
         ))?);
         expected.extend([0x41, 2, 0, 0xc0, 9, 0]);
         assert_eq!(sent(core).await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_broker_stream_allows_root_service_and_acknowledges_sync() -> Result<()> {
+        let (client, mut core) = duplex(512);
+        core.write_all(ACCEPT).await?;
+        // ConnectResponse and the next broker notification share a request ID.
+        // Neither ends the subscription. The root service has its own final reply.
+        core.write_all(b"\x80\x01\x38\x00\x00\x00\x01\x00\x01\x2d")
+            .await?;
+        core.write_all(b"Sooloos.Msg.DistributedBroker.ConnectResponse\x05\x03\x05\x03")
+            .await?;
+        core.write_all(&[0x80, 1, 2, 5, 3, 0xc0, 2, 0, 0x46, 1, 0, 0xc0, 3, 2, 0, 2])
+            .await?;
+        let mut transport = timeout(TICK, Transport::handshake(client, SERVER, CLIENT)).await??;
+        let mut graph = Graph::default();
+        let reply = timeout(TICK, transport.request(2, &[7; 16], &mut graph)).await??;
+        assert_eq!(reply, [0, 2]);
+        drop(transport);
+        let bytes = sent(core).await?;
+        assert_eq!(&bytes[OPEN_BYTES + 3 + 16..], &[0xc0, 1, 0]);
         Ok(())
     }
 

@@ -7,10 +7,12 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
+const EVENT: u8 = 2;
 const PUSHOBJ: u8 = 3;
 const PUSHSTUB: u8 = 4;
 const UPDATEOBJ: u8 = 5;
 const DEFTYPE: u8 = 7;
+const DEFEVENT: u8 = 8;
 const OBJECT: u8 = 23;
 const MAX_OBJECTS: usize = 200_000;
 const MAX_TYPES: usize = 16_384;
@@ -51,6 +53,7 @@ impl Object {
 #[derive(Default)]
 pub(super) struct Graph {
     pub(super) types: HashMap<u32, TypeDef>,
+    events: HashSet<u32>,
     pub(super) objects: HashMap<u64, Object>,
     /// Only enabled around a page request. Repeated pushes matter; stubs do not.
     pub(super) pushed: Option<Vec<u64>>,
@@ -171,6 +174,32 @@ impl Graph {
         let mut r = Reader::new(body);
         match cmd {
             DEFTYPE => self.define(&mut r),
+            DEFEVENT => {
+                let id = r.flex()?;
+                let name = r.string()?.context("missing native event name")?;
+                ensure!(
+                    !name.is_empty() && name.len() <= MAX_NAME && r.remaining() == 0,
+                    "invalid native event declaration"
+                );
+                ensure!(
+                    self.events.len() < MAX_TYPES || self.events.contains(&id),
+                    "native event limit exceeded"
+                );
+                self.events.insert(id);
+                Ok(())
+            }
+            EVENT => {
+                // VirtualAlbumLiteQuery::Page arrives alongside the object pushes.
+                // The notification's arguments are not object fields or proof of a
+                // completed request. Page membership comes from the pushed rows.
+                let target = r.long()?;
+                let event = r.flex()?;
+                ensure!(
+                    target >= 2 && self.events.contains(&event),
+                    "invalid native event target or undeclared event"
+                );
+                Ok(())
+            }
             PUSHOBJ | PUSHSTUB | UPDATEOBJ => self.push(&mut r, cmd != PUSHSTUB),
             _ => bail!("not a native graph command: {cmd}"),
         }
@@ -473,6 +502,34 @@ impl<'a> Decoder<'a> {
             );
             return self.collection(r, depth, count, Some(element_codec(element)));
         }
+        if let Some(types) = kind
+            .strip_prefix("DataDictionary<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            // Like DataList, the wire body starts with a count, not a sparse
+            // property index. Keep keys typed and separate from graph metadata.
+            let (key, value) = types
+                .split_once(',')
+                .context("invalid DataDictionary type")?;
+            let (key, value) = (element_codec(key.trim()), element_codec(value.trim()));
+            let count = r.flex()? as usize;
+            ensure!(
+                count <= self.values_left / 2 && count <= r.remaining() / 2,
+                "invalid DataDictionary size"
+            );
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(Value::Array(vec![
+                    self.value(r, key, depth)?,
+                    self.value(r, value, depth)?,
+                ]));
+            }
+            ensure!(r.remaining() == 0, "trailing dictionary data");
+            let mut fields = Fields::new();
+            fields.insert("$count".into(), count.into());
+            fields.insert("$items".into(), Value::Array(items));
+            return Ok((fields, true));
+        }
         if kind.starts_with("Query<") || kind.starts_with("VirtualQuery<") || kind == "Query" {
             // The total may be a whole library, far larger than the page. It
             // is metadata, never a capacity or a promise of that many pushes.
@@ -669,6 +726,50 @@ mod tests {
         g.ingest(5, &[41, 20, 0])?;
         assert_eq!(g.objects[&41].field("$items"), &json!([]));
         assert_eq!(g.objects[&41].field("$count"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn query_page_events_are_not_rows_or_replacement_snapshots() -> Result<()> {
+        let mut g = Graph::default();
+        define(&mut g, 1, "VirtualAlbumLiteQuery", &[("Count", 0)])?;
+        g.ingest(PUSHOBJ, &[10, 1, 1, 3, 0])?;
+        g.pushed = Some(Vec::new());
+        let page = [10, 0x81, 0x39, 0, 3, 20, 21, 22];
+        // The declaration and callback can arrive before the RetainPage reply.
+        assert!(g.ingest(2, &page).is_err());
+        g.ingest(
+            8,
+            b"\x81\x39\x2eSooloos.Broker.Api.VirtualAlbumLiteQuery::Page",
+        )?;
+        g.ingest(2, &page)?;
+        assert_eq!(g.objects[&10].field("Count"), 3);
+        assert!(g.pushed.as_ref().unwrap().is_empty());
+        assert!(g.ingest(2, &[10, 0x81]).is_err());
+        assert!(g.ingest(8, b"\x02\x05cut").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_push_is_a_counted_snapshot_not_sparse_members() -> Result<()> {
+        let mut g = Graph::default();
+        define(
+            &mut g,
+            1,
+            "Sooloos.Broker.Api.DataDictionary<string, string>",
+            &[],
+        )?;
+        g.ingest(PUSHOBJ, b"\x0a\x01\x02\x01A\x01B\x01X\x01Y")?;
+        assert_eq!(
+            g.objects[&10].field("$items"),
+            &json!([["A", "B"], ["X", "Y"]])
+        );
+        // A truncated replacement must not erase the last complete snapshot.
+        assert!(g.ingest(UPDATEOBJ, b"\x0a\x01\x01\x01A\x02B").is_err());
+        assert!(g.ingest(UPDATEOBJ, b"\x0a\x01\x00\x00").is_err());
+        assert_eq!(g.objects[&10].field("$count"), 2);
+        g.ingest(UPDATEOBJ, b"\x0a\x01\x00")?;
+        assert_eq!(g.objects[&10].field("$items"), &json!([]));
         Ok(())
     }
 

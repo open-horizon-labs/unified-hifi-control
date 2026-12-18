@@ -71,6 +71,33 @@ pub(super) fn current_length(g: &Graph, z: &Object) -> Result<f64> {
         .context("current track has no known duration")
 }
 
+fn title<'a>(g: &'a Graph, t: &'a Fields, work: bool) -> Result<&'a str> {
+    if work {
+        let perf = fields(g, field(t, "Performance"))?;
+        field(fields(g, field(perf, "Work"))?, "Title")
+    } else {
+        field(t, "Title")
+    }
+    .as_str()
+    .context("missing track or work title")
+}
+
+#[cfg(feature = "standalone")]
+pub(super) fn past_item(g: &Graph, item: &Fields) -> Result<Value> {
+    let tracks = items(g, field(item, "Tracks"), 23)?;
+    let t = track(g, tracks.first().context("item has no tracks")?)?;
+    let album = fields(g, field(t, "Album"))?;
+    let genre = items(g, field(album, "Genres"), 20)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(json!({
+        "title":title(g, t, tracks.len() > 1)?, "artist":artists(g, t, album)?,
+        "album":field(album, "Title").as_str(), "genre":(!genre.is_empty()).then_some(genre),
+    }))
+}
+
 fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
     let tracks = items(g, field(item, "Tracks"), 23)?;
     let first = tracks.first().context("item has no tracks")?;
@@ -83,14 +110,7 @@ fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
     let album_name = field(album, "Title")
         .as_str()
         .context("missing album title")?;
-    let title = if !now && tracks.len() > 1 {
-        let perf = fields(g, field(t, "Performance"))?;
-        field(fields(g, field(perf, "Work"))?, "Title")
-    } else {
-        field(t, "Title")
-    }
-    .as_str()
-    .context("missing track or work title")?;
+    let title = title(g, t, !now && tracks.len() > 1)?;
     let names = artists(g, t, album)?;
     let length = if now {
         field(t, "LengthSeconds").as_f64().unwrap_or_default()
@@ -150,11 +170,49 @@ fn row(g: &Graph, item: &Fields, now: bool) -> Result<Value> {
 pub(super) fn queue_row(g: &Graph, oid: u64) -> Result<Value> {
     let item = object(g, oid, "TransportItem")?;
     let mut out = row(g, &item.fields, false)?;
-    out["queue_item_id"] = json!(item
-        .field("TransportItemId")
-        .as_u64()
-        .context("item missing queue id")?);
+    out["queue_item_id"] = json!(queue::item_id(g, item)?);
     Ok(out)
+}
+
+// Native playback joins distinct names with " / ". A shared collaborator
+// isn't enough: both lists must contain the same complete names.
+#[cfg(feature = "standalone")]
+fn same_artists(a: &str, b: &str) -> bool {
+    let contains_all = |list: &str, names: &str| {
+        names.split(" / ").all(|name| {
+            list.split(" / ")
+                .any(|other| name.trim().eq_ignore_ascii_case(other.trim()))
+        })
+    };
+    contains_all(a, b) && contains_all(b, a)
+}
+
+#[cfg(feature = "standalone")]
+pub(crate) fn matches_native(song: &crate::bus::NowPlaying, native: &Value) -> bool {
+    // The extension reports display lines and integer seconds. Its cover keys
+    // aren't broker image keys, so compare recording metadata, not artwork.
+    let matches = |field: &str, line: &str, expected: &str| {
+        [native.get(field), native["three_line"].get(line)]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|s| s.trim().eq_ignore_ascii_case(expected.trim()))
+    };
+    let duration = song.duration.zip(native["duration_seconds"].as_f64());
+    let enough_detail = match (song.artist.trim(), song.album.trim()) {
+        ("", "") => false,
+        ("", _) | (_, "") => duration.is_some_and(|(seconds, _)| seconds > 0.0),
+        _ => true,
+    };
+    enough_detail
+        && !song.title.trim().is_empty()
+        && matches("title", "line1", &song.title)
+        && matches("album", "line3", &song.album)
+        && duration.is_none_or(|(expected, actual)| (expected - actual).abs() < 1.0)
+        && (matches("artist", "line2", &song.artist)
+            || native["artist"]
+                .as_str()
+                .is_some_and(|names| same_artists(&song.artist, names)))
 }
 
 pub(super) fn now_playing(g: &Graph, z: &Object) -> Result<Value> {
@@ -216,16 +274,128 @@ pub(super) fn output(g: &Graph, ep: &Object) -> Result<Value> {
     Ok(out)
 }
 
-pub(super) fn zone(s: &Session, z: &Object) -> Result<Value> {
-    let g = &s.graph;
-    let endpoints = if z.field("Endpoints").is_null() {
-        listed(s, "Endpoints", "Endpoint")?
+fn endpoints<'a>(s: &'a Session, z: &Object) -> Result<Vec<&'a Object>> {
+    if z.field("Endpoints").is_null() {
+        Ok(listed(s, "Endpoints", "Endpoint")?
             .into_iter()
             .filter(|e| e.reference("Zone") == Some(z.oid))
-            .collect()
+            .collect())
     } else {
-        members(g, z.field("Endpoints"), "Endpoint")?
-    };
+        members(&s.graph, z.field("Endpoints"), "Endpoint")
+    }
+}
+
+#[cfg(feature = "standalone")]
+impl Session {
+    /// Use Transport membership, not objects still loaded after a regroup.
+    /// Read only the fields needed by the ordinary room projection.
+    pub(in crate::adapters::roon) fn direct_rooms(
+        &self,
+    ) -> Result<std::collections::HashMap<String, crate::bus::Zone>> {
+        use crate::bus::{NowPlaying, PlaybackState, VolumeControl, VolumeScale, Zone};
+        let mut rooms = std::collections::HashMap::new();
+        for z in listed(self, "Zones", "Zone")? {
+            let id = z
+                .field("ZoneId")
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .context("missing zone ID")?;
+            let mut outputs = endpoints(self, z)?
+                .into_iter()
+                .filter(|ep| flag(ep, "IsAvailable"));
+            let first = outputs.next();
+            let mut name = z
+                .field("Name")
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| first?.field("Name").as_str())
+                .unwrap_or("Unnamed")
+                .to_owned();
+            let extra = outputs.count();
+            if extra > 0 {
+                name.push_str(&format!(" + {extra}"));
+            }
+            let volume_control = first.and_then(|ep| {
+                let ty = number(ep, "VolumeControlType");
+                if !matches!(ty, 1..=3) || ep.reference("Zone") != Some(z.oid) {
+                    return None;
+                }
+                let read = |key| ep.field(key).as_f64().unwrap_or_default() as f32;
+                let value = read("VolumeDouble");
+                let step = read("VolumeStepDouble");
+                let mut min = read("MinVolumeDouble");
+                let mut max = read("MaxVolumeDouble");
+                if flag(ep, "SupportsVolumeLimits") {
+                    min = min.max(read("VolumeHardLimitMin"));
+                    max = max
+                        .min(read("VolumeHardLimitMax"))
+                        .min(read("VolumeSoftLimit"));
+                }
+                if !(min < max && step > 0.0 && (min..=max).contains(&value)) {
+                    return None;
+                }
+                Some(VolumeControl {
+                    value,
+                    min,
+                    max,
+                    step,
+                    is_muted: flag(ep, "IsMuted"),
+                    scale: if ty == 1 {
+                        VolumeScale::Decibel
+                    } else {
+                        VolumeScale::Percentage
+                    },
+                    output_id: Some(format!("roon:{}", ep.field("EndpointId").as_str()?)),
+                })
+            });
+            let now_playing = now_playing(&self.graph, z).ok().and_then(|song| {
+                Some(NowPlaying {
+                    title: song["title"].as_str()?.into(),
+                    artist: song["artist"].as_str()?.into(),
+                    album: song["album"].as_str()?.into(),
+                    // Broker image keys cannot be fetched by an unapproved extension.
+                    image_key: None,
+                    duration: song["length"].as_f64(),
+                    seek_position: song["seek_position"].as_f64(),
+                    metadata: None,
+                    shuffle: Some(flag(z, "Shuffle")),
+                    repeat_mode: None,
+                })
+            });
+            let zone = Zone {
+                zone_id: format!("roon:{id}"),
+                zone_name: name,
+                source: "roon".into(),
+                volume_control,
+                is_seekable: flag(z, "IsSeekAllowed") && now_playing.is_some(),
+                now_playing,
+                state: PlaybackState::from(state_name(z)),
+                is_controllable: true,
+                is_pause_allowed: can_pause(z),
+                is_play_allowed: flag(z, "IsPlayAllowed"),
+                is_next_allowed: flag(z, "IsNextAllowed"),
+                is_previous_allowed: flag(z, "IsPreviousAllowed"),
+                last_updated: 0,
+            };
+            ensure!(rooms.insert(id.into(), zone).is_none(), "ambiguous zone id");
+        }
+        Ok(rooms)
+    }
+}
+
+fn state_name(z: &Object) -> &'static str {
+    match number(z, "State") {
+        0 => "playing",
+        1 => "loading",
+        2 => "paused",
+        3 => "stopped",
+        _ => "unknown",
+    }
+}
+
+pub(super) fn zone(s: &Session, z: &Object) -> Result<Value> {
+    let g = &s.graph;
+    let endpoints = endpoints(s, z)?;
     let mut outputs = Vec::new();
     let mut name = z.field("Name").as_str().filter(|n| !n.is_empty());
     for ep in endpoints.into_iter().filter(|ep| flag(ep, "IsAvailable")) {
@@ -240,13 +410,7 @@ pub(super) fn zone(s: &Session, z: &Object) -> Result<Value> {
     if outputs.len() > 1 {
         name.push_str(&format!(" + {}", outputs.len() - 1));
     }
-    let state = match number(z, "State") {
-        0 => "playing",
-        1 => "loading",
-        2 => "paused",
-        3 => "stopped",
-        _ => "unknown",
-    };
+    let state = state_name(z);
     let repeat = match number(z, "Loop") {
         0 => "disabled",
         1 => "loop",
@@ -329,6 +493,12 @@ mod tests {
             json!({"line1":"Symphony","line2":"Conductor / Composer","line3":"Symphonies"})
         );
         assert_eq!(work["length"], 720);
+        #[cfg(feature = "standalone")]
+        assert_eq!(
+            past_item(&g, fields).unwrap(),
+            json!({"title":"Symphony","artist":"Conductor / Composer",
+                   "album":"Symphonies","genre":"Classical"})
+        );
         let now = row(&g, fields, true).unwrap();
         assert_eq!(now["three_line"]["line1"], "II");
         assert_eq!(now["length"], 420);

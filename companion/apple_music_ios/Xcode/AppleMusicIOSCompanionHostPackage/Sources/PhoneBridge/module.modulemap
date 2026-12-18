@@ -1,0 +1,4 @@
+module PhoneBridge {
+    header "include/PhoneBridge.h"
+    export *
+}

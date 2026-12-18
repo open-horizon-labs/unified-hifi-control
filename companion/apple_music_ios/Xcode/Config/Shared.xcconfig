@@ -8,7 +8,7 @@
 // Project Identity
 // ==========================================
 PRODUCT_NAME = AppleMusicIOSCompanionHost
-PRODUCT_DISPLAY_NAME = Hi-Fi Control
+PRODUCT_DISPLAY_NAME = HiPhi DJ
 PRODUCT_BUNDLE_IDENTIFIER = com.openhorizonlabs.uhc.companion
 DEVELOPMENT_TEAM = B69HKNTV5Q
 
@@ -19,6 +19,11 @@ IPHONEOS_DEPLOYMENT_TARGET = 17.0
 
 // (1 == iPhone, 2 == iPad)
 TARGETED_DEVICE_FAMILY = 1,2
+
+// The app (not the watch extension) links the matching Rust archive for this SDK.
+ENABLE_USER_SCRIPT_SANDBOXING = NO
+OTHER_LDFLAGS = $(inherited) -luhc_phone -framework Security -framework SystemConfiguration -liconv -lz -lc++ -lresolv
+LIBRARY_SEARCH_PATHS = $(inherited) "$(BUILT_PRODUCTS_DIR)"
 
 // ==========================================
 // Info PLIST

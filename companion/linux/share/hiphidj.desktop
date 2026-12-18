@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HiPhi DJ
+Comment=Ask the DJ for music in your playback zone
+Exec=hiphidj
+Icon=hiphidj
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=hiphidj

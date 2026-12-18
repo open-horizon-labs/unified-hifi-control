@@ -1,0 +1,7 @@
+<resources>
+    <style name="HiPhiTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#071a2e</item>
+        <item name="android:colorAccent">#00c8f0</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

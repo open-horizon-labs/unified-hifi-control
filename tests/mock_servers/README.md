@@ -117,8 +117,8 @@ add a mock, add the assertion that would have caught the bug — not the mock al
 * **Reconnection and Core loss.** Dropping the connection is not exercised.
 * **Roon's real error bodies.** The fake sends error names with no body.
 * **Authorization.** A real extension must be authorized in Roon → Settings →
-  Extensions before `register` succeeds. The fake always registers, so the
-  unauthorized state is untested.
+  Extensions before `register` succeeds. The fake registers immediately unless
+  `hold_registration()` delays the next reply until the test grants approval.
 
 ### Which shapes are inferred rather than recorded
 

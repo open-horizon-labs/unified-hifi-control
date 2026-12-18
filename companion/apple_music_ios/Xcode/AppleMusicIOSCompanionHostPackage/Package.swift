@@ -19,6 +19,10 @@ let package = Package(
         // the iOS companion and the watchOS controller browse for _uhc._tcp
         // through exactly one implementation.
         .package(path: "../../../uhckit"),
+        .package(path: "../../../dj"),
+        // Gemma runs through Google's official LiteRT-LM Swift package. HiPhiDJ stays
+        // dependency-free so its tests also run on Linux.
+        .package(url: "https://github.com/google-ai-edge/LiteRT-LM.git", exact: "0.21.0"),
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
@@ -28,8 +32,12 @@ let package = Package(
             dependencies: [
                 .product(name: "AppleMusicIOSCompanion", package: "apple_music_ios"),
                 .product(name: "UHCKit", package: "uhckit"),
+                .product(name: "HiPhiDJ", package: "dj"),
+                .product(name: "LiteRTLM", package: "LiteRT-LM"),
+                "PhoneBridge",
             ]
         ),
+        .systemLibrary(name: "PhoneBridge"),
         .testTarget(
             name: "AppleMusicIOSCompanionHostFeatureTests",
             dependencies: [

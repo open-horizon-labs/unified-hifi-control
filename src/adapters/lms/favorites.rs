@@ -35,6 +35,63 @@ impl<'a> Album<'a> {
 }
 
 impl LmsAdapter {
+    /// The queue slot, library ID and file come from one player-scoped read.
+    /// Never substitute a title search or the artwork track's ID.
+    #[cfg(feature = "standalone")]
+    pub(super) async fn current_favorite(&self, params: &Value) -> Result<Value> {
+        use super::lms_i64;
+        let player = lms_player_id(params["zone_id"].as_str().unwrap_or_default(), "zone_id")?;
+        let status = self
+            .favorite_rpc(
+                Some(&player),
+                vec![json!("status"), json!("-"), json!(1), json!("tags:aldu")],
+                "read the current track",
+            )
+            .await?;
+        let Some([row]) = status["playlist_loop"].as_array().map(Vec::as_slice) else {
+            bail!("LMS didn’t report a current track.");
+        };
+        let index = lms_i64(status.get("playlist_cur_index")).filter(|n| *n >= 0);
+        let track = &params["track"];
+        ensure!(
+            lms_i64(status.get("player_connected")) == Some(1)
+                && matches!(status["mode"].as_str(), Some("play" | "pause"))
+                && lms_i64(status.get("waitingToPlay")) != Some(1)
+                && index.is_some()
+                && index == lms_i64(row.get("playlist index"))
+                && ["title", "artist", "album"].iter().all(|key| {
+                    track[key].as_str() == Some(row[key].as_str().unwrap_or_default())
+                })
+                && track["duration"]
+                    .as_f64()
+                    .filter(|d| *d > 0.0)
+                    .is_none_or(|duration| {
+                        row["duration"]
+                            .as_f64()
+                            .is_some_and(|seconds| (duration - seconds).abs() < 1.0)
+                    }),
+            "The track changed. Check what’s playing and try again."
+        );
+        let url = row["url"]
+            .as_str()
+            .filter(|url| local_file(url))
+            .context("LMS Favorites only supports local tracks.")?;
+        let id = positive(row.get("id")).context("LMS didn’t identify the current track.")?;
+        let op = if params["enabled"].is_null() {
+            "marks"
+        } else {
+            "set_favorite"
+        };
+        self.favorites_content(
+            op,
+            &json!({
+                "zone_id":params["zone_id"], "profile_id":"server", "kind":"track",
+                "id":id, "title":row["title"], "current_url":url, "enabled":params["enabled"]
+            }),
+        )
+        .await
+    }
+
     pub(super) async fn favorites_content(&self, operation: &str, params: &Value) -> Result<Value> {
         lms_player_id(params["zone_id"].as_str().unwrap_or_default(), "zone_id")?;
         if operation == "favorites_probe" {
@@ -78,6 +135,12 @@ impl LmsAdapter {
                 let url = song_url(&row)
                     .filter(|url| local_file(url))
                     .context("LMS can only verify Favorites for tracks in its local library")?;
+                ensure!(
+                    params["current_url"]
+                        .as_str()
+                        .is_none_or(|current| current == url),
+                    "The LMS library changed. Check what’s playing and try again."
+                );
                 let alias = simple_title_search(title)
                     .then(|| format!("{TRACK_TITLE_SEARCH}{}", title.to_ascii_uppercase()));
                 (url.to_owned(), alias)

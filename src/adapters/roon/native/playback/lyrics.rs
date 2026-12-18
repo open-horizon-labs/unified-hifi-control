@@ -8,13 +8,13 @@ const OBJECT_CODEC: u8 = 23;
 
 // The Library takes a TrackBase slot from this connection, not a TrackId.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Target {
+pub(super) struct Target {
     zone: u64,
     item: Option<u64>,
     item_id: Option<u64>,
     movement: usize,
     transport_track: Option<u64>,
-    track: u64,
+    pub(super) track: u64,
 }
 
 fn typed_fields<'a>(g: &'a Graph, value: &'a Value, kinds: &[&str]) -> Option<&'a Fields> {
@@ -30,6 +30,12 @@ fn typed_fields<'a>(g: &'a Graph, value: &'a Value, kinds: &[&str]) -> Option<&'
 }
 
 fn target(g: &Graph, z: &Object) -> Option<Target> {
+    let target = current(g, z)?;
+    (g.get(target.track)?.field("HasLyrics") == true).then_some(target)
+}
+
+// Both lyrics and Favorites need the playing movement, not the first track of a work.
+pub(super) fn current(g: &Graph, z: &Object) -> Option<Target> {
     if number(z, "Mode") != 0
         || !z.field("AudioInput").is_null()
         || !matches!(number(z, "State"), 0 | 2)
@@ -64,8 +70,8 @@ fn target(g: &Graph, z: &Object) -> Option<Target> {
     }
     let (movement, tt, track) = current?;
     let slot = reference(track).ok()?;
-    let track_fields = typed_fields(g, track, &["Track", "TrackLite"])?;
-    (field(track_fields, "HasLyrics").as_bool() == Some(true)).then_some(Target {
+    typed_fields(g, track, &["Track", "TrackLite"])?;
+    Some(Target {
         zone: z.oid,
         item,
         item_id,
@@ -377,6 +383,49 @@ mod tests {
             json!({"NowPlaying":{"$ref":21},"SeekPosition":44}),
         );
         (g, zone)
+    }
+
+    #[test]
+    fn sparse_first_queue_item_preserves_zero_identity_without_guessing_a_missing_schema() {
+        let (mut g, _) = playback();
+        g.objects
+            .get_mut(&21)
+            .unwrap()
+            .fields
+            .remove("TransportItemId");
+        assert!(status::queue_row(&g, 21).is_err());
+        g.types.insert(
+            1,
+            TypeDef {
+                name: "TransportItem".into(),
+                members: vec![(
+                    "long Sooloos.Broker.Api.TransportItem::TransportItemId".into(),
+                    1,
+                )],
+            },
+        );
+        assert_eq!(status::queue_row(&g, 21).unwrap()["queue_item_id"], 0);
+        g.objects
+            .get_mut(&21)
+            .unwrap()
+            .fields
+            .insert("TransportItemId".into(), json!(-1));
+        assert!(status::queue_row(&g, 21).is_err());
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn favorites_target_the_current_movement_even_without_lyrics_and_never_guess_the_first() {
+        let (mut g, z) = playback();
+        g.objects.get_mut(&102).unwrap().fields.remove("HasLyrics");
+        assert!(target(&g, &z).is_none());
+        assert_eq!(current(&g, &z).unwrap().track, 102);
+        g.objects.get_mut(&21).unwrap().fields["Tracks"][0]["IsCurrent"] = json!(true);
+        assert!(current(&g, &z).is_none());
+        let tracks = &mut g.objects.get_mut(&21).unwrap().fields["Tracks"];
+        tracks[0]["IsCurrent"] = json!(false);
+        tracks[1]["IsCurrent"] = json!(false);
+        assert!(current(&g, &z).is_none());
     }
 
     #[test]

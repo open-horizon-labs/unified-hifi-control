@@ -15,6 +15,8 @@ mod status;
 pub use devices::{Output, OutputCommand};
 pub use play::{Media, PlayMode};
 pub use queue::{Placement, QueueEdit, QueueGuard};
+#[cfg(feature = "standalone")]
+pub(crate) use status::matches_native;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -58,6 +60,19 @@ pub enum Action {
         offset: u32,
         limit: u32,
     },
+    /// Resolve the current movement and apply the mark in one serialized session.
+    #[cfg(feature = "standalone")]
+    CurrentFavorite {
+        zone_id: String,
+        profile_id: String,
+        expected: Box<crate::bus::NowPlaying>,
+        enabled: Option<bool>,
+    },
+    /// Private read for the embedded DJ. Not exposed by music actions.
+    #[cfg(feature = "standalone")]
+    PastQueue {
+        zone_id: String,
+    },
     EditQueue {
         zone_id: String,
         guard: QueueGuard,
@@ -94,6 +109,14 @@ pub enum Command {
 
 impl Action {
     pub(super) fn is_write(&self) -> bool {
+        #[cfg(feature = "standalone")]
+        if matches!(self, Self::PastQueue { .. }) {
+            return false;
+        }
+        #[cfg(feature = "standalone")]
+        if let Self::CurrentFavorite { enabled, .. } = self {
+            return enabled.is_some();
+        }
         !matches!(
             self,
             Self::Zones
@@ -112,6 +135,22 @@ impl Action {
             Self::Zones => status::zones(s),
             Self::Zone { zone_id } => status::zone(s, zone(s, zone_id)?),
             Self::NowPlaying { zone_id } => lyrics::now_playing(s, zone_id).await,
+            #[cfg(feature = "standalone")]
+            Self::CurrentFavorite {
+                zone_id,
+                profile_id,
+                expected,
+                enabled,
+            } => {
+                let z = zone(s, zone_id)?;
+                let current = lyrics::current(&s.graph, z)
+                    .context("Roon didn’t identify the current track.")?;
+                ensure!(
+                    matches_native(expected, &status::now_playing(&s.graph, z)?),
+                    "The track changed. Check what’s playing and try again."
+                );
+                super::personal::current_favorite(s, profile_id, current.track, *enabled).await
+            }
             Self::Outputs => status::outputs(s),
             Self::Output { output } => status::output(&s.graph, output.get(s)?),
             Self::Control { zone_id, command } => control(s, zone_id, *command).await,
@@ -129,6 +168,8 @@ impl Action {
                 offset,
                 limit,
             } => queue::read(s, zone_id, *offset, *limit).await,
+            #[cfg(feature = "standalone")]
+            Self::PastQueue { zone_id } => queue::past(s, zone_id).await,
             Self::EditQueue {
                 zone_id,
                 guard,
