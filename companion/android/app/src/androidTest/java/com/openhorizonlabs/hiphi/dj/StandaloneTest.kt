@@ -55,6 +55,19 @@ class StandaloneTest {
         shot.recycle()
     }
 
+    @Test fun noticesDoNotMoveBottomNavigation() {
+        val tab = ui.onNode(hasText("DJ") and isSelectable())
+        val bottom = tab.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom
+        for (message in listOf("Connected", "A long status message. ".repeat(60))) {
+            ui.runOnIdle { dj.tell(message) }
+            ui.onNodeWithText(message).assertIsDisplayed()
+            assertEquals(bottom, tab.fetchSemanticsNode().boundsInRoot.bottom, 1f)
+            ui.onNodeWithText("Connect local players").performScrollTo().assertIsDisplayed()
+        }
+        ui.runOnIdle { dj.tell("") }
+        assertEquals(bottom, tab.fetchSemanticsNode().boundsInRoot.bottom, 1f)
+    }
+
     @Test fun unsupportedNanoIsNotAChoice() {
         ui.runOnIdle { dj.open(Page.Models) }
         await { !it.models.savingSettings && it.models.nanoState != NanoState.Checking }
