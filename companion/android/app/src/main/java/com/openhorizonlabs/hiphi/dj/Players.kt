@@ -1,5 +1,6 @@
 package com.openhorizonlabs.hiphi.dj
 
+import android.content.Intent
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -448,6 +449,18 @@ fun Players(dj: DJSession) {
             }
             if (local && running && applied.roon) {
                 LanRoonStatus(dj, form, connection, extension, on)
+            }
+
+            val setup = remember(view) {
+                val context = view.context
+                Intent().setClassName(context, "com.openhorizonlabs.hiphi.dj.BridgeSetupActivity")
+                    .takeIf { context.packageManager.resolveActivity(it, 0) != null }
+            }
+            if (setup != null) {
+                HorizontalDivider()
+                Section("Play on this device")
+                Hint("Make this device a Roon zone, even when HiPhi DJ is closed.")
+                OutlinedButton(onClick = { view.context.startActivity(setup) }) { Text("HiPhi Endpoint") }
             }
 
             // ---- HQPlayer pairing ------------------------------------------

@@ -70,6 +70,28 @@ requests to that service. A local model failure never sends a request to the clo
 Dictation uses Android’s speech app, which may use its own network service.
 Review the text before sending.
 
+#### Play on this Android device with HiPhi Endpoint
+
+For a personal build, add `-PpersonalRoonBridge=true` to the Gradle command above.
+This requires `gh` access to the private Android audio projects listed in
+`companion/android/endpoint/prepare.sh`, plus `curl`, `tar`, `unzip` and `sha256sum`.
+The standard build has no installer or permission to install apps. Neither build
+includes Roon software.
+
+Open **Players → HiPhi Endpoint** and choose **Download and prepare**. This device
+downloads Roon Bridge from Roon Labs, checks the files and signs a separate app locally.
+Choose **Install HiPhi Endpoint** and confirm in Android. Keep DJ and its app data:
+the key for updating HiPhi Endpoint lives there. Never share the resulting APK.
+[Roon’s guidance to RoPieee](https://community.roonlabs.com/t/introducing-ropieee-a-roonbridge-to-go-image-for-the-raspberry-pi/24868/26)
+recommends downloading at install time rather than distributing a copy. It does
+not address Android packaging. See [Roon’s terms](https://roon.app/en/termsandconditions).
+
+Open HiPhi Endpoint once for setup, then return to DJ to choose an output. Enable the
+device in **Roon → Settings → Audio**, separately from extension approval.
+Direct output never falls back to the Android mixer. Choose **Android audio**
+explicitly for speakers or Bluetooth. HiPhi Endpoint runs its own playback service;
+you can close DJ. After a reboot, open HiPhi Endpoint again.
+
 ## Apple Music companion
 
 - **iPhone and iPad:** the companion is in alpha. [Request TestFlight access](https://github.com/open-horizon-labs/unified-hifi-control/issues/new?title=Request%20Apple%20Music%20Companion%20TestFlight%20access).

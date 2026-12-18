@@ -1,8 +1,6 @@
 package com.openhorizonlabs.hiphi.dj
 
 import android.app.Application
-import android.content.Context
-import android.graphics.Rect
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -40,9 +38,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.roundToIntRect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
-import androidx.window.layout.WindowMetricsCalculator
 import com.openhorizonlabs.hiphi.DJEngine
 import org.json.JSONObject
 
@@ -68,27 +64,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        val layouts = WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this)
-        setContent {
-            val layout by layouts.collectAsStateWithLifecycle(initialValue = null)
-            val hinge = remember(layout, LocalConfiguration.current) {
-                val fold = layout?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull { it.isSeparating }
-                val reported = fold?.bounds?.let {
-                    if (fold.orientation == FoldingFeature.Orientation.VERTICAL) Hinge(true, it.left, it.right)
-                    else Hinge(false, it.top, it.bottom)
-                }
-                if (reported != null && reported.end > reported.start) reported
-                else displayMask() ?: reported
-            }
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
-                Surface(Modifier.fillMaxSize()) {
-                    val error = engineError
-                    if (error == null) CompositionLocalProvider(LocalHinge provides hinge) {
-                        DJApp(dj)
-                    } else Text(error, Modifier.safeDrawingPadding().padding(24.dp))
-                }
-            }
+        setDJContent {
+            val error = engineError
+            if (error == null) DJApp(dj)
+            else Text(error, Modifier.safeDrawingPadding().padding(24.dp))
         }
     }
 
@@ -100,6 +79,20 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         if (!isChangingConfigurations && engineError == null) dj.background()
         super.onStop()
+    }
+}
+
+internal fun ComponentActivity.setDJContent(content: @Composable () -> Unit) {
+    enableEdgeToEdge()
+    val layouts = WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this)
+    setContent {
+        val layout by layouts.collectAsStateWithLifecycle(initialValue = null)
+        val hinge = remember(layout, LocalConfiguration.current) { hinge(layout) }
+        MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
+            Surface(Modifier.fillMaxSize()) {
+                CompositionLocalProvider(LocalHinge provides hinge, content = content)
+            }
+        }
     }
 }
 
@@ -141,37 +134,6 @@ enum class Page(val label: String) {
 
 @Composable fun Hint(text: String) {
     Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-}
-
-internal data class Hinge(val vertical: Boolean, val start: Int, val end: Int)
-
-/** A mask is display-relative. Both panes must actually be inside this app window. */
-internal fun Hinge.inWindow(origin: Int, extent: Int): Hinge? =
-    if (start > origin && end > start && end < origin + extent) copy(start = start - origin, end = end - origin)
-    else null
-
-/** Some Duo ROMs publish a flat, zero-width fold through WindowManager. Microsoft's
- * optional system library reports the actual occluded pixels, including rotation. */
-private fun MainActivity.displayMask(): Hinge? {
-    if (!packageManager.hasSystemFeature("com.microsoft.device.display.displaymask")) return null
-    val rotation = window.decorView.display?.rotation ?: return null
-    val bounds = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(this).bounds
-    val masks = try {
-        val type = Class.forName("com.microsoft.device.display.DisplayMask")
-        val mask = type.getMethod("fromResourcesRectApproximation", Context::class.java).invoke(null, this) ?: return null
-        type.getMethod("getBoundingRectsForRotation", Integer.TYPE).invoke(mask, rotation) as? List<*>
-    } catch (_: ReflectiveOperationException) {
-        return null
-    }
-    return masks?.filterIsInstance<Rect>()?.firstNotNullOfOrNull { rect ->
-        when {
-            rect.top <= bounds.top && rect.bottom >= bounds.bottom ->
-                Hinge(true, rect.left, rect.right).inWindow(bounds.left, bounds.width())
-            rect.left <= bounds.left && rect.right >= bounds.right ->
-                Hinge(false, rect.top, rect.bottom).inWindow(bounds.top, bounds.height())
-            else -> null
-        }
-    }
 }
 
 @Composable
