@@ -321,16 +321,22 @@ private fun roomLabel(room: JSONObject) = "${room.str("name")} · ${room.str("pr
 @Composable
 private fun Status(dj: DJSession, playersVisible: Boolean, modifier: Modifier) {
     val connection = dj.connection
-    val approval = !playersVisible && connection.str("state") == "authorizing"
+    val direct = connection.directRoon()
+    val approval = !playersVisible && connection.str("state") == "authorizing" && direct != DirectRoon.Ready
     if (!approval && dj.notice.isBlank()) return
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
             .semantics { liveRegion = LiveRegionMode.Polite }) {
             if (approval) {
-                Text("Authorize in Roon", style = MaterialTheme.typography.titleMedium)
-                Text("On ${connection.str("server", "your server")}, open Settings → Extensions. Enable ${connection.str("extension", "HiPhi DJ (Android)")}.",
-                    style = MaterialTheme.typography.bodyMedium)
-                TextButton(dj::retryApproval, enabled = !dj.busy) { Text("Request approval again") }
+                val extension = LanSettings.extensionName(connection)
+                Text(LanSettings.roonHeadline(connection, extension), style = MaterialTheme.typography.bodyMedium)
+                if (direct != null) {
+                    Text("Recommended: Enable $extension in Roon → Settings → Extensions.", style = MaterialTheme.typography.bodyMedium)
+                    DirectRoonButton(dj, connection, !dj.busy)
+                }
+                if (direct?.optedIn != true) {
+                    TextButton(dj::retryApproval, enabled = !dj.busy) { Text("Request approval again") }
+                }
             }
             if (dj.notice.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(dj.notice, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)

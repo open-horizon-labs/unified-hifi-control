@@ -159,9 +159,9 @@ private fun Idle(dj: DJSession) {
     Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val rooms = dj.rooms
-        if (rooms.isEmpty() && dj.connection.str("state") == "authorizing") {
-            Text("Waiting for Roon", style = MaterialTheme.typography.titleLarge)
-            Hint("Your rooms will appear here after approval.")
+        if (rooms.isEmpty() && dj.connection.str("state") == "authorizing" && dj.connection.directRoon() != DirectRoon.Ready) {
+            Text("No rooms yet", style = MaterialTheme.typography.titleLarge)
+            Hint("Keep HiPhi DJ open while you wait for rooms.")
             return@Column
         }
         Text(

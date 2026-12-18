@@ -22,6 +22,7 @@ Item {
     property string favoriteError: ""
     property string browseKey: ""
     readonly property bool readOnly: status === "readOnly"
+    readonly property bool canPlay: !readOnly || c.connection.direct === "ready"
     readonly property var current: backend.track
     readonly property string room: backend.zoneId
     readonly property bool roonRoom: room.startsWith("roon:") && backend.zones.some(zone => zone.id === room)
@@ -357,7 +358,7 @@ Item {
             }
             Muted {
                 visible: root.readOnly
-                text: qsTr("Read-only. Reconnect to play or edit your Roon library.")
+                text: qsTr("Favorites and Listen Later are read-only.")
             }
         }
 
@@ -605,7 +606,7 @@ Item {
                 text: qsTr("The room or profile changed. Reopen this item in Library.")
             }
             Muted {
-                visible: root.readOnly
+                visible: !root.canPlay
                 text: qsTr("Reconnect to play music or edit this library.")
             }
             Muted {
@@ -632,18 +633,18 @@ Item {
 
             Flow {
                 Layout.fillWidth: true
-                visible: root.selectionCurrent && !root.readOnly
+                visible: root.selectionCurrent && root.canPlay
                 spacing: 8
                 Btn {
                     id: playNow
                     text: qsTr("Play now")
                     primary: true
-                    enabled: detail.writable
+                    enabled: !detail.writing
                     onClicked: root.c.playCatalog(root.selected.id, false)
                 }
                 Btn {
                     text: qsTr("Add to queue")
-                    enabled: detail.writable
+                    enabled: !detail.writing
                     onClicked: root.c.playCatalog(root.selected.id, true)
                 }
             }

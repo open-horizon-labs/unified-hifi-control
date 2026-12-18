@@ -1,6 +1,10 @@
 # HiPhi DJ
 
-Pin a room and play music directly from Linux. No bridge or account is required. Use **Players & network** to connect Roon, Lyrion, Music Assistant, HQPlayer, OpenHome, UPnP or an amplifier. For Roon, select your server and enable **HiPhi DJ (Linux)** in **Roon → Settings → Extensions**. This is separate from your iPhone and NAS approvals. Enable **Roon library** and choose a listener to use Favorites and Listen Later, including played albums.
+Pin a room and play music directly from Linux. No bridge or account is required. Use **Players & network** to connect Roon, Lyrion, Music Assistant, HQPlayer, OpenHome, UPnP or an amplifier.
+
+For Roon, select your server. We recommend enabling **HiPhi DJ (Linux)** in **Roon → Settings → Extensions**. This is separate from your iPhone and NAS approvals. Once approved, DJ uses the extension wherever possible and connects directly only for features the extension doesn’t support.
+
+If **Use direct while waiting for approval** appears in **Players & network**, you can choose it for that server. **Stop direct connection** ends that access without disconnecting other players. DJ won’t remember the choice for a new approval request. Enable **Roon library** and choose a listener to use Favorites and Listen Later, including played albums.
 
 Search with **Ctrl+F**, or press **Ctrl+Enter** to preview a request without playing anything. Pick a recording, edit a mix, play now or add to the queue. **Surprise me** and **More like this** use your local players. A set stops steering if you pause or someone else changes the queue. **Ctrl+H** opens listening history. Clearing it removes this app’s listening journal, not your player’s own history.
 

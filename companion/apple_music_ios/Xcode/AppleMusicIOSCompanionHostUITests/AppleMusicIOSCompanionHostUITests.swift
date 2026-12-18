@@ -16,10 +16,12 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
     private var paused = false
     private var songs = ["Spring", "Winter"]
 
+    private let coreID: String
     private let cover: Data?
     private let pause: XCTestExpectation?
 
-    init(cover: Data? = nil, pause: XCTestExpectation? = nil) throws {
+    init(coreID: String = "studio", cover: Data? = nil, pause: XCTestExpectation? = nil) throws {
+        self.coreID = coreID
         self.cover = cover
         self.pause = pause
         let params = NWParameters.tcp
@@ -86,7 +88,7 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
             let response: (String, String)?
             switch header[0] {
             case "MOO/1 REQUEST com.roonlabs.registry:1/info":
-                response = ("COMPLETE Success", #"{"core_id":"studio","display_name":"Studio Server","display_version":"2.0"}"#)
+                response = ("COMPLETE Success", #"{"core_id":"\#(coreID)","display_name":"Studio Server","display_version":"2.0"}"#)
             case "MOO/1 REQUEST com.roonlabs.registry:1/register":
                 registrations += 1
                 response = cover != nil || registrations > 1 ? ("COMPLETE Registered", #"{"token":"test-approval"}"#) : nil
@@ -438,6 +440,70 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
     }
 
     @MainActor
+    func testRoonDirectRequiresConsentAndStopsWithoutRestartingApproval() throws {
+        // This Core can offer direct, but only the extension socket is listening.
+        let core = try ApprovalServer(coreID: UUID().uuidString.lowercased())
+        defer { core.listener.cancel() }
+        let ready = expectation(description: "Loopback Roon Server")
+        core.start(ready: ready)
+        wait(for: [ready], timeout: 5)
+        let app = XCUIApplication()
+        app.launch()
+        let connect = app.buttons["Connect local players"]
+        try XCTSkipUnless(connect.waitForExistence(timeout: 6), "Requires an unconfigured simulator")
+        connectToLoopback(app, port: try XCTUnwrap(core.listener.port).rawValue)
+        let use = app.buttons["Use direct while waiting for approval"]
+        let stop = app.buttons["Stop direct connection"]
+        let retry = app.buttons["Request approval again"]
+        XCTAssertTrue(use.waitForExistence(timeout: 10))
+        XCTAssertTrue(retry.exists)
+        XCTAssertFalse(stop.exists)
+        use.tap()
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(use.exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
+        let form = app.navigationBars["Local network"]
+        XCTAssertTrue(form.waitForExistence(timeout: 5))
+        // The Listening list underneath the modal also has a Stop button.
+        func visibleStop() -> XCUIElement? {
+            app.buttons.matching(identifier: "Stop direct connection")
+                .allElementsBoundByIndex.first(where: \.isHittable)
+        }
+        if visibleStop() == nil { app.swipeUp() }
+        let settingsStop = try XCTUnwrap(visibleStop())
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "We recommend enabling HiPhi DJ (iOS)")).firstMatch.exists)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Direct Roon in Local network"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        settingsStop.tap()
+        XCTAssertTrue(use.waitForExistence(timeout: 8))
+        XCTAssertFalse(stop.exists)
+        XCTAssertTrue(retry.exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        form.buttons["Done"].tap()
+
+        // Only the explicit approval retry makes this Core approve a registration.
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        retry.tap()
+        let approved = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Roon is authorized")).firstMatch
+        XCTAssertTrue(approved.waitForExistence(timeout: 12))
+        XCTAssertFalse(use.exists)
+        XCTAssertFalse(stop.exists)
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
+        XCTAssertTrue(form.waitForExistence(timeout: 5))
+        XCTAssertFalse(use.exists)
+        XCTAssertFalse(stop.exists)
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testRoonApprovalDisappearsWhenAuthorizedWithoutRooms() throws {
         let core = try ApprovalServer()
         defer { core.listener.cancel() }
@@ -452,6 +518,7 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         connectToLoopback(app, port: port.rawValue)
         let retry = app.buttons["Request approval again"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Use direct while waiting for approval"].exists)
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@ AND label CONTAINS %@",
             "Studio Server", "Settings → Extensions", "HiPhi DJ (iOS)")).firstMatch.exists)
         let result = XCTAttachment(screenshot: app.screenshot())

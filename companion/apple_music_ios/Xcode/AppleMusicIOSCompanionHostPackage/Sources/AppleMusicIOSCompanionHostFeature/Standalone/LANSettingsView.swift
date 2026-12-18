@@ -110,11 +110,13 @@ struct LANSettingsView: View {
                     if draft.roon {
                         if let error = validationErrors[.roon] { Text(error) }
                         if !manualRoon { Text("HiPhi DJ finds Roon Server on your Wi-Fi.") }
-                        Text("In Roon, go to Settings → Extensions and enable HiPhi DJ (iOS).")
                         if collections {
                             Text("Roon library adds track details and available lyrics. Choose a profile to edit Favorites and Listen Later.")
                         }
                     }
+                }
+                if session.roonConnection?.activeDirectID != nil || (draft.roon && !pending.contains(.roon)) {
+                    RoonApprovalSection(session: session)
                 }
                 Section {
                     Toggle("Lyrion Music Server (LMS)", isOn: toggle(\.lms, for: .lms))
@@ -416,6 +418,59 @@ struct LANSettingsView: View {
                 .keyboardType(.numberPad)
                 .multilineTextAlignment(.trailing)
                 .focused($field, equals: portField)
+        }
+    }
+}
+
+@MainActor
+struct RoonApprovalSection: View {
+    @ObservedObject var session: DJSession
+
+    var body: some View {
+        if let connection = session.roonConnection, connection.state == .authorizing,
+           let server = connection.server, let name = connection.extension {
+            Section {
+                if let option = connection.directOption {
+                    switch option.status {
+                    case .available:
+                        Label("Waiting for approval on \(server)", systemImage: "person.badge.key.fill")
+                            .font(.headline)
+                    case .connecting:
+                        ProgressView("Connecting directly to \(server)…")
+                    case .ready:
+                        Label("Connected directly to \(server)", systemImage: "checkmark.circle")
+                    case .unavailable:
+                        Label("Couldn’t connect directly to \(server). DJ will try again.", systemImage: "wifi.exclamationmark")
+                    }
+                    Text("We recommend enabling **\(name)** in **Roon → Settings → Extensions**. DJ will use the direct connection only for features the extension doesn’t support.")
+                        .font(.subheadline)
+                    if option.optedIn {
+                        Button("Stop direct connection") {
+                            Task { await session.useDirectRoon(false, directID: option.id) }
+                        }
+                    } else {
+                        Button("Use direct while waiting for approval") {
+                            Task { await session.useDirectRoon(true, directID: option.id) }
+                        }
+                        .id(option.id)
+                    }
+                } else {
+                    Label("Authorize in Roon", systemImage: "person.badge.key.fill")
+                        .font(.headline)
+                    Text("In Roon on **\(server)**, open **Settings → Extensions**. Tap **Enable** next to **\(name)**.")
+                }
+                if connection.activeDirectID == nil {
+                    Button("Request approval again") {
+                        Task { await session.requestRoonApprovalAgain() }
+                    }
+                }
+                if let issue = session.approvalIssue { Text(issue) }
+            } footer: {
+                if connection.activeDirectID == nil {
+                    Text("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
+                }
+            }
+            .disabled(session.busy)
         }
     }
 }

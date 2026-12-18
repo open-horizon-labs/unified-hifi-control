@@ -15,13 +15,13 @@ final class DJSession: ObservableObject {
     @Published private(set) var refreshingRooms = false
     @Published private(set) var roomNotice: String?
     @Published private(set) var roonConnection: RoonConnection?
+    @Published private(set) var approvalIssue: String?
     private var approvalTask: UIBackgroundTaskIdentifier = .invalid
     @Published private(set) var appleAuthorized = false
     @Published private(set) var musicIssue: String?
-    @Published var roonListenerID = "" {
+    @Published private(set) var roonListenerID = "" {
         didSet {
             guard oldValue != roonListenerID else { return }
-            lan.catalogListener = libraryStatus == .ready ? roonListenerID : ""
             if room?.id.hasPrefix("roon:") == true { performance.end(); clearProposals() }
         }
     }
@@ -164,12 +164,17 @@ final class DJSession: ObservableObject {
                     server = nil
                 }
                 guard generation == revision, !Task.isCancelled else { return }
-                endSet()
-                proposals.removeAll()
-                amplifiers = nil
-                memory.interrupt()
-                defer { lanEnabled = lan.running }
-                try await lan.start(settings, server: server)
+                // Approval or a direct session may have arrived during discovery.
+                let live = try await lan.roonConnection()
+                guard generation == revision, !Task.isCancelled else { return }
+                if live?.state != .authorizing && live?.state != .connected {
+                    endSet()
+                    proposals.removeAll()
+                    amplifiers = nil
+                    memory.interrupt()
+                    defer { lanEnabled = lan.running }
+                    try await lan.start(settings, server: server)
+                }
                 status = try await lan.refreshRoon()
             }
             guard generation == revision else { return }
@@ -196,17 +201,17 @@ final class DJSession: ObservableObject {
         defer { sampling = false }
         do {
             let local = try await lan.rooms()
-            let connection = settings.roon && !local.contains(where: { $0.id.hasPrefix("roon:") })
-                ? try await lan.roonConnection() : nil
+            // Direct rooms can be live while the extension still awaits approval.
+            let connection = settings.roon ? try await lan.roonConnection() : nil
             let phone = try await music.rooms()
             let status = settings.roon ? (try? await lan.libraryStatus()) ?? .unavailable : .disabled
             guard generation == revision, !Task.isCancelled else { return }
             if status != libraryStatus {
                 libraryStatus = status
-                lan.catalogListener = status == .ready ? roonListenerID : ""
             }
             if roonConnection != connection {
                 roonConnection = connection
+                approvalIssue = nil
                 if connection?.state == .authorizing { roomNotice = nil }
             }
             if appleAuthorized != !phone.isEmpty { appleAuthorized = !phone.isEmpty }
@@ -235,7 +240,7 @@ final class DJSession: ObservableObject {
             }
             if Date().timeIntervalSince(lastSave) >= 30 && !history.isEmpty { saveMemory() }
         } catch {
-            guard generation == revision else { return }
+            guard generation == revision, !Task.isCancelled else { return }
             roonConnection = nil
             rooms = []
             endSet()
@@ -245,11 +250,39 @@ final class DJSession: ObservableObject {
         }
     }
 
-    func requestRoonApprovalAgain() async {
-        guard roonConnection?.state == .authorizing else { return }
-        await perform {
+    private func changeRoonApproval(_ label: String, action: () async throws -> Void) async {
+        await perform(label) {
             roomNotice = nil
-            try await lan.retryRoonRegistration()
+            approvalIssue = nil
+            do { try await action() }
+            catch { approvalIssue = error.localizedDescription }
+        }
+    }
+
+    func requestRoonApprovalAgain() async {
+        guard roonConnection?.state == .authorizing, roonConnection?.activeDirectID == nil else { return }
+        await changeRoonApproval("Requesting approval…") { try await lan.retryRoonRegistration() }
+    }
+
+    func useDirectRoon(_ enabled: Bool, directID: String) async {
+        guard let option = roonConnection?.directOption, option.id == directID, option.optedIn != enabled else { return }
+        await changeRoonApproval(enabled ? "Connecting directly…" : "Stopping direct connection…") {
+            try await lan.useDirectRoon(directID: directID, enabled: enabled, listener: roonListenerID)
+        }
+    }
+
+    func chooseRoonListener(_ id: String) {
+        guard id != roonListenerID else { return }
+        guard let directID = roonConnection?.activeDirectID else {
+            roonListenerID = id
+            return
+        }
+        Task {
+            guard roonConnection?.activeDirectID == directID else { return }
+            await perform("Choosing Roon profile…") {
+                try await lan.directRoonListener(directID: directID, listener: id)
+                roonListenerID = id
+            }
         }
     }
 

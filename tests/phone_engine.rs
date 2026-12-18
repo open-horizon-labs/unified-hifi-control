@@ -138,6 +138,9 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     assert_eq!(waiting["state"], "authorizing");
     assert_eq!(waiting["server"], core.core_name().await);
     assert_eq!(waiting["extension"], registration["display_name"]);
+    // This manual address advertises a different identity than the library pin.
+    assert!(waiting.get("directID").is_none());
+    assert!(waiting.get("direct").is_none());
     assert_eq!(
         dispatch(&engine, Request::RefreshRoon).await.unwrap(),
         "authorizing"
@@ -665,4 +668,50 @@ async fn check_reconnect(core: &FakeRoonCore) {
     .await
     .expect("a dropped Core connection must retire the room");
     restored.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_choice_only_belongs_to_the_pending_server() {
+    let core = FakeRoonCore::start().await;
+    let _hold = core.hold_registration().await;
+    let config: StandaloneConfig = serde_json::from_value(json!({
+        "roon":true, "roonHost":"127.0.0.1", "roonPort":core.addr().port(),
+        "roonCoreID":core.core_id().await, "roonBrokerID":"11111111111111111111111111111111"
+    }))
+    .unwrap();
+    let engine = StandaloneEngine::start(config).await.unwrap();
+    let waiting = async |previous: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = dispatch(&engine, Request::RoonConnection).await.unwrap();
+                if status["state"] == "authorizing" && status["directID"] != previous {
+                    assert_eq!(status["direct"], "available");
+                    break status["directID"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let first = waiting("").await;
+    let _new_hold = core.hold_registration().await;
+    dispatch(&engine, Request::RetryRoonRegistration)
+        .await
+        .unwrap();
+    let next = waiting(&first).await;
+    assert_ne!(first, next);
+    for stale in [
+        json!({"op":"useDirectRoon","directID":first,"enabled":true}),
+        json!({"op":"directRoonListener","directID":next,"listener":"01"}),
+        json!({"op":"useDirectRoon","directID":next,"enabled":true,"host":"127.0.0.2"}),
+    ] {
+        assert!(companion_request(&engine, stale).await.is_err());
+    }
+    assert_eq!(
+        dispatch(&engine, Request::RoonConnection).await.unwrap()["direct"],
+        "available"
+    );
+    assert_eq!(engine.roon_library_status().await, "pairing");
+    engine.shutdown().await;
 }

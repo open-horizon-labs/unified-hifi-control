@@ -32,6 +32,7 @@ Item {
     }
     readonly property string extensionName: String(link.extensionName ?? link.extension ?? "") || "HiPhi DJ"
     readonly property string serverName: String(link.serverName ?? link.server ?? "")
+    readonly property string direct: link.state === "authorizing" && link.directID ? link.direct ?? "" : ""
     readonly property color onAccent: luminance(host.accent) > 0.45 ? "#06141f" : "#ffffff"
     readonly property color danger: host.color.hslLightness < 0.5 ? "#ff9a8f" : "#b3261e"
 
@@ -521,7 +522,8 @@ Item {
     function libraryText(status) {
         switch (status) {
         case "pairing":
-            return qsTr("In Roon, open Settings → Extensions on this server and enable %1.").arg(extensionName)
+            return link.state === "authorizing" ? ""
+                : qsTr("In Roon, open Settings → Extensions on this server and enable %1.").arg(extensionName)
         case "connecting":
             return qsTr("Connecting to the Roon library…")
         case "unavailable":
@@ -872,15 +874,53 @@ Item {
                         visible: root.link.state === "authorizing"
                         spacing: 6
 
-                        Heading { text: qsTr("Authorize in Roon") }
+                        Heading {
+                            text: !root.direct ? qsTr("Authorize in Roon")
+                                : root.direct === "ready" ? qsTr("Connected directly to %1").arg(root.serverName)
+                                : root.direct === "connecting" ? qsTr("Connecting directly to %1…").arg(root.serverName)
+                                : root.direct === "unavailable" ? qsTr("Direct connection unavailable for %1").arg(root.serverName)
+                                : qsTr("Waiting for approval on %1").arg(root.serverName)
+                        }
                         Copy {
+                            visible: root.direct !== ""
+                            text: qsTr("We recommend enabling %1 in Roon → Settings → Extensions. DJ will use the direct connection only for features the extension doesn’t support.").arg(root.extensionName)
+                        }
+                        Copy {
+                            visible: !root.direct
                             text: root.serverName !== ""
                                 ? qsTr("In Roon on %1, open Settings → Extensions and tap Enable next to %2.")
                                     .arg(root.serverName).arg(root.extensionName)
                                 : qsTr("In Roon, open Settings → Extensions and tap Enable next to %1.").arg(root.extensionName)
                         }
-                        Muted { text: qsTr("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.") }
+                        Muted {
+                            visible: !root.direct
+                            text: qsTr("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
+                        }
                         Btn {
+                            readonly property bool start: root.direct === "available"
+                            property string pressedID: ""
+                            property bool pressedStart: false
+                            visible: root.direct !== ""
+                            enabled: !root.busy && root.c.running && !root.confirmingDisconnect
+                            text: start ? qsTr("Use direct while waiting for approval") : qsTr("Stop direct connection")
+                            Accessible.description: root.serverName
+                            onPressed: {
+                                pressedID = root.link.directID
+                                pressedStart = start
+                            }
+                            onCanceled: pressedID = ""
+                            onClicked: {
+                                // A new registration can arrive between press and release.
+                                const stale = pressedID && (pressedID !== root.link.directID || pressedStart !== start)
+                                pressedID = ""
+                                if (stale || !visible || !enabled)
+                                    return
+                                root.begin("refresh")
+                                root.c.useDirectRoon(root.link.directID, start)
+                            }
+                        }
+                        Btn {
+                            visible: !root.direct || root.direct === "available"
                             text: qsTr("Request approval again")
                             enabled: !root.busy && root.c.running
                             onClicked: {

@@ -37,16 +37,25 @@ listening preferences and listening history are also in Settings.
 In the standalone **DJ** tab, open **Connect local players** and turn on **Roon**.
 The app looks for your server and saves valid player settings automatically.
 Tap **Done** to leave the settings. Allow Local Network access when prompted.
-In Roon, select the same server, open
-**Settings → Extensions** and enable **HiPhi DJ (iOS)**. This is
-separate from **Unified Hi-Fi Control** on your NAS. If the entry is missing,
-keep DJ open, tap **Request approval again** and check Roon on another device.
-If several servers answer, choose yours. The app
-remembers the server, not its IP address. For a server outside the phone’s
-local IPv4 range or a network that blocks discovery, turn on **Enter address manually**.
+If several servers answer, choose yours. The app remembers the server,
+not its IP address. For a server outside the phone’s local IPv4 range or a
+network that blocks discovery, turn on **Enter address manually**.
 
-Turn on **Roon library** for the separate native connection. Pin a Roon room,
-choose **Library**, then choose a Roon profile. Browse **Favorites**, **Listen Later**
+We recommend enabling **HiPhi DJ (iOS)** in **Roon → Settings → Extensions**
+on that server. It’s separate from **Unified Hi-Fi Control** on your NAS.
+If the entry is missing, keep DJ open, tap **Request approval again** and
+check Roon on another device.
+
+To start listening sooner, tap **Use direct while waiting for approval**
+if offered. This applies only to the current request on that server. Open
+**Local network settings** to check progress or tap **Stop direct connection**
+without disconnecting other players. Once you approve the extension, DJ uses
+the direct connection only for features the extension doesn’t support.
+If approval is revoked or a new request starts, you’ll need to opt in again.
+
+To keep using the library after approval, turn on **Roon library**. Pin a
+Roon room, open **Library**, then choose your Roon profile. This profile
+also guides DJ’s picks while connected directly. Browse **Favorites**, **Listen Later**
 (including played albums) or **Search**. Open an exact album or track to
 play, queue, add or remove a favorite. Albums can also be added to Listen Later,
 marked played or unplayed, and removed. DJ feedback is local, not a Roon favorite.

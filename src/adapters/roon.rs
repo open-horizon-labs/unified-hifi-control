@@ -2,6 +2,8 @@
 //!
 //! Connects to Roon Core via SOOD discovery and WebSocket protocol.
 
+#[cfg(feature = "standalone")]
+mod direct;
 pub mod native;
 pub mod supplemental;
 
@@ -1097,6 +1099,7 @@ struct RoonState {
 struct PendingRegistration {
     server: String,
     retry: CancellationToken,
+    direct: Option<Arc<direct::Offer>>,
 }
 
 async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) -> Option<HashMap<String, Zone>> {
@@ -1104,7 +1107,9 @@ async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) -> Option<Hash
     let was_visible = state.connected;
     state.connected = false;
     #[cfg(feature = "standalone")]
-    let was_visible = state.awaiting_registration.take().is_some() || was_visible;
+    let pending = state.awaiting_registration.take();
+    #[cfg(feature = "standalone")]
+    let was_visible = pending.is_some() || was_visible;
     #[cfg(feature = "standalone")]
     state.zone_snapshot.take();
     state.core_name = None;
@@ -1117,6 +1122,11 @@ async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) -> Option<Hash
     state.pending_browses.clear();
     state.pending_loads.clear();
     state.pending_queue.take();
+    drop(state);
+    #[cfg(feature = "standalone")]
+    if let Some(offer) = pending.and_then(|p| p.direct) {
+        offer.retire().await;
+    }
     (was_visible || !zones.is_empty()).then_some(zones)
 }
 
@@ -1297,6 +1307,8 @@ pub struct RoonRuntimeBridge {
     publication_gate: Arc<Semaphore>,
     pending: Arc<Mutex<Option<PendingRoonCommand>>>,
     supplemental: Arc<supplemental::Pairing>,
+    #[cfg(feature = "standalone")]
+    direct: Option<Arc<direct::Host>>,
 }
 
 struct PendingRoonCommand {
@@ -1379,6 +1391,8 @@ impl RoonRuntimeBridge {
             publication_gate: Arc::new(Semaphore::new(1)),
             pending: Arc::new(Mutex::new(None)),
             supplemental: Arc::new(supplemental::Pairing::default()),
+            #[cfg(feature = "standalone")]
+            direct: None,
         }
     }
 
@@ -1642,8 +1656,19 @@ impl RoonAdapter {
         let extension = self.identity.name;
         if state.connected {
             json!({"state":"connected","server":state.core_name,"extension":extension})
-        } else if let Some(pending) = &state.awaiting_registration {
-            json!({"state":"authorizing","server":pending.server,"extension":extension})
+        } else if let Some(pending) = state
+            .awaiting_registration
+            .as_ref()
+            .filter(|p| !p.retry.is_cancelled())
+        {
+            let mut status =
+                json!({"state":"authorizing","server":pending.server,"extension":extension});
+            let offer = pending.direct.clone();
+            drop(state);
+            if let Some(offer) = offer {
+                offer.describe(&mut status).await;
+            }
+            status
         } else {
             json!({"state":"connecting","extension":extension})
         }
@@ -1651,17 +1676,15 @@ impl RoonAdapter {
 
     #[cfg(feature = "standalone")]
     pub(crate) async fn retry_registration(&self) -> Result<()> {
-        let pending = self
-            .state
-            .write()
-            .await
-            .awaiting_registration
-            .take()
-            .context(
-                "Roon is no longer waiting for approval. Refresh rooms to check the connection.",
-            )?;
-        self.bus.publish(BusEvent::RoonDisconnected);
+        let state = self.state.read().await;
+        let pending = state.awaiting_registration.as_ref().context(
+            "Roon is no longer waiting for approval. Refresh rooms to check the connection.",
+        )?;
+        if let Some(offer) = &pending.direct {
+            offer.invalidate();
+        }
         pending.retry.cancel();
+        // The event loop owns teardown, including retiring any direct rooms.
         Ok(())
     }
 
@@ -5028,6 +5051,26 @@ enum CoreConnect {
     Direct { ip: std::net::IpAddr, port: String },
 }
 
+async fn retire_core(
+    state: &Arc<RwLock<RoonState>>,
+    bridge: Option<&RoonRuntimeBridge>,
+    bus: &SharedBus,
+) {
+    if let Some(zones) = clear_roon_runtime_state(state).await {
+        for key in zones.into_keys() {
+            let zone_id = PrefixedZoneId::roon(key);
+            if let Some(bridge) = bridge {
+                if let Err(error) = bridge.publish_removed(zone_id).await {
+                    tracing::warn!(%error, "Roon Core-loss projection removal failed");
+                }
+            } else {
+                bus.publish(BusEvent::ZoneRemoved { zone_id });
+            }
+        }
+        bus.publish(BusEvent::RoonDisconnected);
+    }
+}
+
 /// Main Roon event loop
 #[allow(clippy::too_many_arguments)]
 async fn run_roon_loop(
@@ -5213,6 +5256,8 @@ async fn run_roon_loop(
 
             let Some((event, msg)) = event_result else {
                 drop(history.take());
+                supplemental_registration.take();
+                retire_core(&state_for_events, runtime_bridge_for_events.as_deref(), &bus_for_events).await;
                 // Channel closed - exit gracefully to allow reconnection
                 tracing::info!("Roon event channel closed, exiting handler");
                 restart_needed_for_events.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5223,11 +5268,18 @@ async fn run_roon_loop(
                 #[cfg(feature = "standalone")]
                 CoreEvent::Discovered(core, _) if identity.id == PHONE_EXTENSION_ID => {
                     let mut state = state_for_events.write().await;
-                    if !state.connected {
+                    if !state.connected && state.awaiting_registration.is_none() {
+                        // The SDK keeps Core.id private, but supplies the matching registry
+                        // response with this event. Never trust a host-provided address here.
+                        let direct = runtime_bridge_for_events.as_ref()
+                            .and_then(|bridge| bridge.direct.as_ref())
+                            .zip(msg.as_ref().and_then(|(raw, _)| raw["body"]["core_id"].as_str()))
+                            .and_then(|(host, id)| host.offer(id, &shutdown_for_events));
                         let server = core.display_name;
                         state.awaiting_registration = Some(PendingRegistration {
                             server: server.clone(),
                             retry: registration_retry.clone(),
+                            direct,
                         });
                         state.handshake.notify_waiters();
                         drop(state);
@@ -5240,6 +5292,15 @@ async fn run_roon_loop(
                     }
                 }
                 CoreEvent::Registered(mut core, token) => {
+                    // Never run two command owners or let a late direct removal
+                    // erase a newly subscribed extension room.
+                    #[cfg(feature = "standalone")]
+                    {
+                        let pending = state_for_events.write().await.awaiting_registration.take();
+                        if let Some(offer) = pending.and_then(|p| p.direct) {
+                            offer.retire().await;
+                        }
+                    }
                     supplemental_registration = runtime_bridge_for_events.as_ref().and_then(|bridge| {
                         bridge.supplemental.registered(&shutdown_for_events, &token)
                     });
@@ -5289,7 +5350,6 @@ async fn run_roon_loop(
                         s.connected = true;
                         #[cfg(feature = "standalone")]
                         {
-                            s.awaiting_registration = None;
                             s.handshake.notify_waiters();
                         }
                         s.core_name = Some(core_name.clone());
@@ -5317,6 +5377,7 @@ async fn run_roon_loop(
                     // Revoke the native session and history before extension callbacks.
                     drop(history.take());
                     supplemental_registration.take();
+                    retire_core(&state_for_events, runtime_bridge_for_events.as_deref(), &bus_for_events).await;
                     if let Some(active) = active_queue.take() {
                         active.finish(Err(anyhow::anyhow!("Roon disconnected during queue read"))).await;
                     }
@@ -5743,21 +5804,8 @@ async fn run_roon_loop(
         }
     }
 
-    // Both CoreEvent::Lost and a closed SDK event channel end the same session.
-    // Clear operational state and retire its canonical zones before notifying hosts.
-    if let Some(zones) = clear_roon_runtime_state(&state).await {
-        for key in zones.into_keys() {
-            let zone_id = PrefixedZoneId::roon(key);
-            if let Some(bridge) = runtime_bridge.as_ref() {
-                if let Err(error) = bridge.publish_removed(zone_id).await {
-                    tracing::warn!(%error, "Roon Core-loss projection removal failed");
-                }
-            } else {
-                bus.publish(BusEvent::ZoneRemoved { zone_id });
-            }
-        }
-        bus.publish(BusEvent::RoonDisconnected);
-    }
+    // An explicit registration retry or task exit also ends the session.
+    retire_core(&state, runtime_bridge.as_deref(), &bus).await;
 
     // Check if restart is needed
     if restart_needed.load(std::sync::atomic::Ordering::SeqCst) {

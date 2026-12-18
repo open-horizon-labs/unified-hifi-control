@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -537,15 +538,36 @@ private fun JSONObject?.lanStr(key: String, fallback: String = ""): String =
     if (this == null) fallback else str(key, fallback)
 
 @Composable
+internal fun DirectRoonButton(dj: DJSession, connection: JSONObject, on: Boolean) {
+    val direct = connection.directRoon() ?: return
+    val directID = connection.str("directID")
+    if (direct == DirectRoon.Unavailable) Hint("DJ will try again automatically.")
+    key(directID, direct.optedIn) {
+        OutlinedButton(onClick = { dj.useDirectRoon(directID, !direct.optedIn) }, enabled = on) {
+            Text(if (direct.optedIn) "Stop direct connection" else "Use direct while waiting for approval")
+        }
+    }
+}
+
+@Composable
 private fun LanRoonStatus(dj: DJSession, form: LanForm, connection: JSONObject, extension: String, on: Boolean) {
     val state = connection.str("state")
+    val direct = connection.directRoon()
+    val connected = state == "connected" || direct == DirectRoon.Ready
     val headline = LanSettings.roonHeadline(connection, extension)
     Text(headline, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     if (state == "authorizing") {
-        Hint("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
-        OutlinedButton(onClick = form::retryApproval, enabled = on) { Text("Request approval again") }
+        if (direct == null) {
+            Hint("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
+        } else {
+            Hint("We recommend enabling $extension in Roon → Settings → Extensions. DJ will use the direct connection only for features the extension doesn’t support.")
+            DirectRoonButton(dj, connection, on)
+        }
+        if (direct?.optedIn != true) {
+            OutlinedButton(onClick = form::retryApproval, enabled = on) { Text("Request approval again") }
+        }
     }
-    if (state == "connected" && dj.rooms.none { it.str("id").startsWith("roon:") }) {
+    if (connected && dj.rooms.none { it.str("id").startsWith("roon:") }) {
         Hint("No Roon rooms yet. Check Settings → Audio in Roon.")
     }
     val library = dj.libraryStatus
@@ -553,7 +575,7 @@ private fun LanRoonStatus(dj: DJSession, form: LanForm, connection: JSONObject, 
         LanSettings.libraryText(library, extension).takeIf { it.isNotEmpty() }?.let { Hint(it) }
     }
     OutlinedButton(onClick = form::reconnect, enabled = on) {
-        Text(if (state == "connected") "Refresh rooms" else "Refresh connection")
+        Text(if (connected) "Refresh rooms" else "Refresh connection")
     }
 }
 

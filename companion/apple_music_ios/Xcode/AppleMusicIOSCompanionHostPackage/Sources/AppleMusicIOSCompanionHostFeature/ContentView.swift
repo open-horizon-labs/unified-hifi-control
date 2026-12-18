@@ -322,8 +322,9 @@ public struct ContentView: View {
             model.startPolling()
             while !Task.isCancelled {
                 await session.sampleRooms()
-                let state = session.roonConnection?.state
-                try? await Task.sleep(for: .seconds(state == .connecting || state == .authorizing ? 1 : 4))
+                let connection = session.roonConnection
+                let waiting = connection?.state == .connecting || connection?.waitingForRooms == true
+                try? await Task.sleep(for: .seconds(waiting ? 1 : 4))
             }
         }
         .onDisappear {

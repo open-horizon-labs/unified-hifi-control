@@ -52,6 +52,12 @@ struct Players {
                     property var last: ({})
                     property int starts: 0
                     property int finds: 0
+                    property int directRequests: 0
+                    function useDirectRoon(id, enabled) {
+                        last = { directID: id, enabled: enabled }
+                        ++directRequests
+                        busy = true
+                    }
                     function discover() { ++finds; busy = true }
                     function connectLocal(config) { last = config; ++starts; busy = true }
                 }
@@ -150,6 +156,86 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(players.companion->property("starts").toInt(), 1, 1000);
         QCOMPARE(players.last().value("roonServerID").toString(), id);
         QVERIFY(players.last().value("roonHost").toString().isEmpty());
+    }
+
+    void directRoonRequiresAnExplicitChoiceForEachPendingApproval() {
+        Players players;
+        auto *app = players.companion;
+        QVERIFY2(app, qPrintable(players.error));
+        app->setProperty("settings", QVariantMap{{"roon", true}, {"roonHost", "127.0.0.1"},
+                                                 {"roonLibrary", true}, {"lms", true}});
+        app->setProperty("local", true);
+        app->setProperty("running", true);
+        app->setProperty("libraryStatus", "pairing");
+        QVariantMap pending{{"state", "authorizing"}, {"server", "Studio"}, {"extension", "HiPhi DJ (Linux)"}};
+        app->setProperty("connection", pending);
+        players.show();
+        QVERIFY2(players.panel, qPrintable(players.error));
+        const auto action = [&](const QString &label) {
+            auto *button = players.control(label, "clicked()");
+            return button && button->isVisible() ? button : nullptr;
+        };
+        const auto shows = [&](const QString &part) {
+            return findItem(players.root(), [&](auto *item) {
+                return item->isVisible() && item->property("text").toString().contains(part);
+            }) != nullptr;
+        };
+        const auto use = QStringLiteral("Use direct while waiting for approval");
+        const auto stop = QStringLiteral("Stop direct connection");
+        QVERIFY(!action(use));
+        QVERIFY(action("Request approval again"));
+        pending["direct"] = "available";
+        pending["directID"] = "expired";
+        app->setProperty("connection", pending);
+        QCoreApplication::processEvents();
+        QVERIFY(action(use));
+        QVERIFY(shows("Studio"));
+        QVERIFY(shows("We recommend enabling HiPhi DJ (Linux)"));
+        QVERIFY(!shows("on this server and enable"));
+        QVERIFY(QMetaObject::invokeMethod(action(use), "pressed"));
+        pending["directID"] = "first";
+        app->setProperty("connection", pending);
+        QVERIFY(QMetaObject::invokeMethod(action(use), "clicked"));
+        QCOMPARE(app->property("directRequests").toInt(), 0);
+        QVERIFY(QMetaObject::invokeMethod(action(use), "clicked"));
+        QCOMPARE(players.last().value("directID").toString(), "first");
+        QCOMPARE(players.last().value("enabled"), QVariant(true));
+        app->setProperty("busy", false);
+        QVERIFY(!shows("Connected directly"));
+        pending["direct"] = "connecting";
+        app->setProperty("connection", pending);
+        QVERIFY(action(stop));
+        QVERIFY(!action(use));
+        pending["direct"] = "ready";
+        app->setProperty("connection", pending);
+        app->setProperty("libraryStatus", "ready");
+        QVERIFY(shows("Connected directly to Studio"));
+        QVERIFY(shows("Roon library connected."));
+        QVERIFY(!action("Request approval again"));
+        QVERIFY(action(stop));
+        QVERIFY(QMetaObject::invokeMethod(action(stop), "clicked"));
+        QCOMPARE(players.last().value("enabled"), QVariant(false));
+        QCOMPARE(players.last().value("directID").toString(), "first");
+        app->setProperty("busy", false);
+        app->setProperty("connection", QVariantMap{{"state", "connected"}, {"server", "Studio"}});
+        QVERIFY(!action(use));
+        QVERIFY(!action(stop));
+        QVERIFY(!shows("We recommend enabling"));
+        pending["direct"] = "available";
+        pending["directID"] = "second";
+        app->setProperty("connection", pending);
+        QCOMPARE(app->property("directRequests").toInt(), 2);
+        QVERIFY(action(use));
+        QVERIFY(QMetaObject::invokeMethod(action(use), "clicked"));
+        QCOMPARE(players.last().value("directID").toString(), "second");
+        pending["direct"] = "unavailable";
+        app->setProperty("connection", pending);
+        app->setProperty("busy", false);
+        QVERIFY(shows("Direct connection unavailable"));
+        QVERIFY(action(stop));
+        QVERIFY(!action("Request approval again"));
+        QCOMPARE(app->property("starts").toInt(), 0);
+        QCOMPARE(app->property("finds").toInt(), 0);
     }
 
     void endpointChangeWaitsForReplacementPasswordAndPanelExit() {

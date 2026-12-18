@@ -451,13 +451,25 @@ void Companion::refresh() {
                         return;
                     if (!error.isEmpty())
                         return finish(error);
-                    const auto state = m_connection.value("state").toString();
-                    if (state == "authorizing" || state == "connected")
-                        return finish();
                     const auto servers = value.toArray();
                     for (const QJsonValue &server : servers) {
-                        if (server["id"] == serverID)
-                            return restart(m_config, false, server.toObject());
+                        if (server["id"] != serverID)
+                            continue;
+                        // The old endpoint can recover while discovery is running.
+                        m_engine->call({{"op", "roonConnection"}}, this,
+                                       [this, id, server](QJsonValue info, QString error) {
+                            if (id != m_request)
+                                return;
+                            if (!error.isEmpty())
+                                return finish(error);
+                            const auto state = info["state"].toString();
+                            if (state == "authorizing" || state == "connected") {
+                                updateStatus();
+                                return finish();
+                            }
+                            restart(m_config, false, server.toObject());
+                        });
+                        return;
                     }
                     finish(unavailable);
                 });
@@ -481,6 +493,16 @@ void Companion::retryApproval() {
             updateStatus();
         });
     }
+}
+
+void Companion::useDirectRoon(QString directID, bool enabled) {
+    if (!running() || busy() || m_connection.value("state") != "authorizing"
+        || directID.isEmpty() || m_connection.value("directID") != directID)
+        return;
+    QJsonObject request{{"op", "useDirectRoon"}, {"directID", directID}, {"enabled", enabled}};
+    if (enabled)
+        request["listener"] = m_config.value("listener").toString();
+    execute(std::move(request), [this](QJsonValue) { updateStatus(); });
 }
 
 void Companion::invalidateStatus() {

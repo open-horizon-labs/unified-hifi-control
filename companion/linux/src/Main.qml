@@ -61,7 +61,8 @@ ApplicationWindow {
     readonly property bool localMode: dj.local
     readonly property bool localRunning: dj.running
     readonly property var roon: dj.connection
-    readonly property bool authorizing: localMode && roon.state === "authorizing"
+    readonly property string direct: localMode && roon.state === "authorizing" && roon.directID ? roon.direct ?? "" : ""
+    readonly property bool authorizing: localMode && roon.state === "authorizing" && !direct
     readonly property bool connected: localMode || backend.url !== ""
     readonly property bool chat: backend.signedIn
     readonly property bool roonRoom: backend.zoneId.startsWith("roon:")
@@ -1301,7 +1302,10 @@ ApplicationWindow {
                                 : !win.connected
                                 ? qsTr("HiPhi plays Roon, Lyrion, Music Assistant, HQPlayer, OpenHome and UPnP players directly. No account or server needed.")
                                 : zonePicker.count === 0
-                                ? (!win.localMode ? qsTr("No rooms found. Check the bridge address and reconnect in Settings.")
+                                ? (win.direct === "available" || win.direct === "unavailable"
+                                    ? qsTr("Open Players & network for Roon connection options while you wait for approval.")
+                                    : win.direct === "connecting" ? qsTr("Connecting directly to %1…").arg(win.roon.serverName)
+                                    : !win.localMode ? qsTr("No rooms found. Check the bridge address and reconnect in Settings.")
                                     : win.roon.state === "connected" ? qsTr("Roon is authorized. Enable a zone in Roon under Settings → Audio.")
                                     : win.localRunning ? qsTr("Rooms appear here as your players answer.")
                                     : win.dj.busy ? qsTr("Starting HiPhi on this computer…")
@@ -2278,7 +2282,8 @@ ApplicationWindow {
                                 objectName: "playersStatus"
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: win.authorizing ? qsTr("Waiting for approval in Roon")
+                                text: win.direct === "ready" ? qsTr("Connected directly to %1").arg(win.roon.serverName)
+                                    : win.authorizing || win.direct ? qsTr("Waiting for approval in Roon")
                                     : win.localMode && win.localRunning && win.roon.state === "connected"
                                         ? qsTr("Playing on this network · Roon: %1").arg(win.roon.serverName || win.roon.name || "")
                                     : win.localMode && win.localRunning ? qsTr("Playing on this network")
