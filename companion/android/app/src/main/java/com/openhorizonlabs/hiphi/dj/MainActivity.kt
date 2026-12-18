@@ -1,6 +1,8 @@
 package com.openhorizonlabs.hiphi.dj
 
 import android.app.Application
+import android.content.Context
+import android.graphics.Rect
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -24,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -35,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
+import androidx.window.layout.WindowMetricsCalculator
 import com.openhorizonlabs.hiphi.DJEngine
 import org.json.JSONObject
 
@@ -64,11 +68,19 @@ class MainActivity : ComponentActivity() {
         val layouts = WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this)
         setContent {
             val layout by layouts.collectAsStateWithLifecycle(initialValue = null)
-            val fold = layout?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull { it.isSeparating }
+            val hinge = remember(layout, LocalConfiguration.current) {
+                val fold = layout?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull { it.isSeparating }
+                val reported = fold?.bounds?.let {
+                    if (fold.orientation == FoldingFeature.Orientation.VERTICAL) Hinge(true, it.left, it.right)
+                    else Hinge(false, it.top, it.bottom)
+                }
+                if (reported != null && reported.end > reported.start) reported
+                else displayMask() ?: reported
+            }
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
                 Surface(Modifier.fillMaxSize()) {
                     val error = engineError
-                    if (error == null) DJApp(dj, fold) else Text(error, Modifier.safeDrawingPadding().padding(24.dp))
+                    if (error == null) DJApp(dj, hinge) else Text(error, Modifier.safeDrawingPadding().padding(24.dp))
                 }
             }
         }
@@ -125,17 +137,47 @@ enum class Page(val label: String) {
     Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+internal data class Hinge(val vertical: Boolean, val start: Int, val end: Int)
+
+/** A mask is display-relative. Both panes must actually be inside this app window. */
+internal fun Hinge.inWindow(origin: Int, extent: Int): Hinge? =
+    if (start > origin && end > start && end < origin + extent) copy(start = start - origin, end = end - origin)
+    else null
+
+/** Some Duo ROMs publish a flat, zero-width fold through WindowManager. Microsoft's
+ * optional system library reports the actual occluded pixels, including rotation. */
+private fun MainActivity.displayMask(): Hinge? {
+    if (!packageManager.hasSystemFeature("com.microsoft.device.display.displaymask")) return null
+    val rotation = window.decorView.display?.rotation ?: return null
+    val bounds = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(this).bounds
+    val masks = try {
+        val type = Class.forName("com.microsoft.device.display.DisplayMask")
+        val mask = type.getMethod("fromResourcesRectApproximation", Context::class.java).invoke(null, this) ?: return null
+        type.getMethod("getBoundingRectsForRotation", Integer.TYPE).invoke(mask, rotation) as? List<*>
+    } catch (_: ReflectiveOperationException) {
+        return null
+    }
+    return masks?.filterIsInstance<Rect>()?.firstNotNullOfOrNull { rect ->
+        when {
+            rect.top <= bounds.top && rect.bottom >= bounds.bottom ->
+                Hinge(true, rect.left, rect.right).inWindow(bounds.left, bounds.width())
+            rect.left <= bounds.left && rect.right >= bounds.right ->
+                Hinge(false, rect.top, rect.bottom).inWindow(bounds.top, bounds.height())
+            else -> null
+        }
+    }
+}
+
 @Composable
-fun DJApp(dj: DJSession, fold: FoldingFeature? = null) {
+private fun DJApp(dj: DJSession, hinge: Hinge?) {
     val page = dj.page
     BackHandler(page != Page.Deck) { dj.back() }
     val density = LocalDensity.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val book = fold?.orientation == FoldingFeature.Orientation.VERTICAL
-        val split = book || (fold == null && maxWidth >= 840.dp)
-        val first = with(density) { fold?.bounds?.let { (if (book) it.left else it.top).toDp() } }
-        val last = with(density) { fold?.bounds?.let { (if (book) it.right else it.bottom).toDp() } }
-        if (split || fold != null) {
+        val split = hinge?.vertical ?: (maxWidth >= 840.dp)
+        val first = with(density) { hinge?.start?.toDp() }
+        val last = with(density) { hinge?.end?.toDp() }
+        if (split || hinge != null) {
             // Coordinates are window-relative. Keep both panes and every touch target off the hinge.
             val other = if (page == Page.Deck) {
                 if (dj.room == null) Page.Players else Page.Controls
@@ -198,6 +240,7 @@ private fun Pane(dj: DJSession, page: Page, modifier: Modifier, primary: Boolean
                     }
                 }
             }
+            if (primary) SnackbarHost(dj.acknowledgements, Modifier.align(Alignment.BottomCenter))
         }
         if (navigation) {
             NavigationBar(windowInsets = insets.only(WindowInsetsSides.Bottom)) {

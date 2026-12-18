@@ -4,7 +4,7 @@ use super::model::{rows_match, Event, Kind, Room, Track};
 use super::selection::{matches_request, Selection};
 use super::taste::Taste;
 use super::text::key;
-use super::{interrupted, Action, Cue, Outcome, Pending, Set, Source, Turn};
+use super::{interrupted, Action, Cue, Outcome, Pending, Receipt, Set, Source, Turn};
 use anyhow::{bail, ensure, Result};
 use std::collections::HashSet;
 
@@ -122,6 +122,7 @@ impl Turn<'_> {
         Ok(Outcome {
             notice,
             tracks: Some(tracks),
+            receipt: None,
         })
     }
 
@@ -268,6 +269,11 @@ impl Turn<'_> {
                 }
             }
         }
+        let receipt = (failure.is_none() && blind + opaque == 0).then_some(if enqueue {
+            Receipt::Queued
+        } else {
+            Receipt::Playing
+        });
         let notice = match (failure, sent.as_slice()) {
             (Some(error), []) => return Err(error),
             (Some(error), _) => {
@@ -301,6 +307,7 @@ impl Turn<'_> {
         Ok(Outcome {
             notice,
             tracks: Some(sent),
+            receipt,
         })
     }
 
@@ -496,7 +503,8 @@ impl Turn<'_> {
         }
         let tracks = Some(vec![first.clone()]);
         let observed = sent.lineup;
-        let declined = if after && snapshot.next().is_some() {
+        let queued = after && snapshot.next().is_some();
+        let declined = if queued {
             // Appending to someone else's queue does not authorize future refills.
             Some(format!("Added {} to the end of the queue.", first.label()))
         } else if !sent.confirmed || !observed.room.can_queue || observed.upcoming.is_none() {
@@ -515,7 +523,11 @@ impl Turn<'_> {
         if let Some(notice) = declined {
             self.record("Single pick", notice.clone());
             self.commit(move |state| state.set = Some(set))?;
-            return Ok(Outcome { notice, tracks });
+            return Ok(Outcome {
+                notice,
+                tracks,
+                receipt: (queued && sent.confirmed).then_some(Receipt::Queued),
+            });
         }
         set.lease = Some(observed);
         let committed = set.clone();
@@ -525,18 +537,28 @@ impl Turn<'_> {
         } else {
             format!("Playing {}.", first.label())
         };
-        let notice = match self.extend(player, &mut set, history).await {
-            Ok(Some(more)) => format!("{opened} {more}"),
-            Ok(None) => opened,
+        let receipt = if after {
+            Receipt::Queued
+        } else {
+            Receipt::Playing
+        };
+        let (notice, receipt) = match self.extend(player, &mut set, history).await {
+            Ok(Some(more)) if set.lease.is_none() => (more, Some(Receipt::Finished)),
+            Ok(Some(more)) => (format!("{opened} {more}"), Some(receipt)),
+            Ok(None) => (opened, Some(receipt)),
             Err(error) if interrupted(&error) => return Err(error),
             Err(error) => {
                 self.record("Stopped", error.to_string());
                 set.lease = None;
                 self.commit(move |state| state.set = Some(set))?;
-                format!("{opened} {error}")
+                (format!("{opened} {error}"), None)
             }
         };
-        Ok(Outcome { notice, tracks })
+        Ok(Outcome {
+            notice,
+            tracks,
+            receipt,
+        })
     }
 
     /// Keep exactly one chosen recording ahead of the listener, never a whole page.
@@ -613,7 +635,17 @@ impl Turn<'_> {
         self.commit(move |state| state.set = Some(committed))?;
         let room = set.room.clone();
         let history = self.history(player, &room).await?;
-        let notice = self.extend(player, &mut set, &history).await?;
-        Ok(Outcome::notice(notice.unwrap_or_default()))
+        let Some(notice) = self.extend(player, &mut set, &history).await? else {
+            return Ok(Outcome::default());
+        };
+        Ok(Outcome {
+            notice,
+            receipt: Some(if set.lease.is_some() {
+                Receipt::Queued
+            } else {
+                Receipt::Finished
+            }),
+            tracks: None,
+        })
     }
 }

@@ -54,7 +54,8 @@ gradle -p companion/android :app:assembleDebug
 adb -s DEVICE_SERIAL install -r companion/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Join the player’s Wi-Fi. Open **Players**, turn on **Roon**, then **Connect**.
+Join the player’s Wi-Fi. Open **Players** and turn on **Roon**. Discovery starts
+automatically. For manual entries, tap **Done** on the keyboard to finish editing.
 If more than one server answers, choose yours. In Roon, open **Settings → Extensions**
 and enable **HiPhi DJ (Android)**. This is separate from iPhone, Linux and NAS approval.
 Pin the room you want. Turn on **Roon library** and choose your Roon profile to

@@ -4,6 +4,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class DeckTest {
+    @Test fun aDisplayMaskSplitsOnlySpannedWindowsAtTheActualOcclusion() {
+        val gap = Hinge(true, 1344, 1410)
+        assertEquals(gap, gap.inWindow(0, 2754))
+        assertEquals(null, gap.inWindow(0, 1344))
+        assertEquals(null, gap.inWindow(1410, 1344))
+        assertEquals(Hinge(false, 1244, 1310), gap.copy(vertical = false).inWindow(100, 2300))
+        assertEquals(null, Hinge(true, 1377, 1377).inWindow(0, 2754))
+    }
+
     @Test fun positionAdvancesOnlyWhilePlayingAndStaysInTrack() {
         assertEquals(70.0, playbackPosition(60.0, true, 10.0, 200.0), 0.0)
         assertEquals(60.0, playbackPosition(60.0, false, 10.0, 200.0), 0.0)

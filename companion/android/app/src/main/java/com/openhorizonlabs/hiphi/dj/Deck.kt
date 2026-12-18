@@ -608,7 +608,7 @@ private fun Request(dj: DJSession, room: JSONObject) {
             modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         )
         if (dj.preview.isNotEmpty()) TextButton(onClick = { dj.open(Page.Search) }, modifier = Modifier.heightIn(min = touch)) {
-            Text("Review ${dj.preview.size} picks")
+            Text(if (dj.preview.size == 1) "Review pick" else "Review ${dj.preview.size} picks")
         }
     }
 }

@@ -62,6 +62,16 @@ class LanSettingsTest {
         assertEquals("new", wire(same, LanSecrets(lmsPassword = "new"), saved)!!.getString("lmsPassword"))
     }
 
+    @Test fun autosaveRequiresConfirmationOnlyWhenAStoredLoginWouldBeLost() {
+        val d = LanDraft(lms = true, lmsHost = "local", lmsUser = "me", openhome = true)
+        val saved = wire(d, LanSecrets(lmsPassword = "old"))!!
+        val moved = d.copy(lmsHost = "new")
+        assertTrue(LanSettings.dropsCredential(saved, wire(moved, saved = saved)!!))
+        assertTrue(LanSettings.dropsCredential(saved, wire(d.copy(lms = false), saved = saved)!!))
+        assertFalse(LanSettings.dropsCredential(saved, wire(moved, LanSecrets(lmsPassword = "new"), saved)!!))
+        assertFalse(LanSettings.dropsCredential(saved, wire(d.copy(devices = true), saved = saved)!!))
+    }
+
     @Test fun savedPasswordIsNotForwardedWhenProviderWasOffInTheSavedSettings() {
         val saved = JSONObject("""{"lms":false,"lmsHost":"lms.local","lmsPort":9000,"lmsUser":"me","lmsPassword":"old"}""")
         val d = LanDraft(lms = true, lmsHost = "lms.local", lmsPort = "9000", lmsUser = "me")

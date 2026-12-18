@@ -168,17 +168,28 @@ fn interrupted(error: &anyhow::Error) -> bool {
     error.is::<Interrupted>()
 }
 
+/// Only a fully confirmed write can be presented as routine feedback. A partial
+/// write can return tracks too; never infer success from them or parse `notice`.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Receipt {
+    Playing,
+    Queued,
+    Finished,
+}
+
 #[derive(Default)]
 struct Outcome {
     notice: String,
     tracks: Option<Vec<Track>>,
+    receipt: Option<Receipt>,
 }
 
 impl Outcome {
     fn notice(text: impl Into<String>) -> Self {
         Self {
             notice: text.into(),
-            tracks: None,
+            ..Self::default()
         }
     }
 }
@@ -532,6 +543,9 @@ impl Performance {
             body["confirmation"] = pending.prompt.clone().into();
         }
         drop(state);
+        if let Some(receipt) = outcome.receipt {
+            body["receipt"] = json!(receipt);
+        }
         if let Some(tracks) = outcome.tracks {
             body["tracks"] = json!(tracks);
         }

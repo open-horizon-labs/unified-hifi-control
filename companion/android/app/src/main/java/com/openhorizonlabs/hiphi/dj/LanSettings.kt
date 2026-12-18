@@ -292,6 +292,10 @@ internal object LanSettings {
     fun hqpSaved(saved: JSONObject) =
         saved.flag("hqplayer") && saved.text("hqpUsername").isNotBlank() && saved.text("hqpPassword").isNotEmpty()
 
+    fun dropsCredential(saved: JSONObject, next: JSONObject): Boolean =
+        (lmsSaved(saved) && !lmsSaved(next)) || (maSaved(saved) && !maSaved(next)) ||
+            (hqpSaved(saved) && !hqpSaved(next))
+
     private fun lmsPassword(d: LanDraft, s: LanSecrets, saved: JSONObject): String = when {
         !d.lms || s.clearLmsPassword -> ""
         s.lmsPassword.isNotEmpty() -> s.lmsPassword

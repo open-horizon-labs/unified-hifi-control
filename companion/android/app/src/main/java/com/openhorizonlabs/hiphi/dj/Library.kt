@@ -301,7 +301,7 @@ fun Library(dj: DJSession) {
                     if (current(listing) && (shelf == markedShelf || shelf == Shelf.Played && markedShelf == Shelf.ListenLater)) {
                         // A changed membership can shift provider offsets. Start at page one.
                         attempt++
-                        dj.tell(message)
+                        dj.acknowledge(message)
                     }
                 },
             )

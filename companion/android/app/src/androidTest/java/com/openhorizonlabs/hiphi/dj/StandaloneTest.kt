@@ -99,7 +99,7 @@ class StandaloneTest {
                 ui.onNodeWithText("Connect local players").performScrollTo().performClick()
                 ui.onNodeWithText("Roon").performScrollTo().performClick()
                 ui.onNodeWithText("Enter address manually").assertIsOff()
-                ui.onNodeWithText("Connect").performScrollTo().performClick()
+                ui.onNodeWithText("Connect").assertDoesNotExist()
                 await { it.connection.str("state") == "authorizing" && !it.busy }
                 ui.runOnIdle { assertEquals(studio.id, dj.config.str("roonServerID")) }
                 ui.onNodeWithText("Settings → Extensions", substring = true).assertIsDisplayed()
@@ -107,6 +107,22 @@ class StandaloneTest {
                 ui.onNodeWithText("Request approval again").performScrollTo().performClick()
                 await { it.rooms.any { row -> row.str("id") == "roon:studio-1" } && !it.busy }
                 assertEquals("HiPhi DJ (Android)", studio.extension)
+                // An incomplete edit must not replace a working connection.
+                ui.onNodeWithText("Lyrion Music Server (LMS)").performScrollTo().performClick()
+                ui.onNodeWithText("Server").performScrollTo().performTextInput("http://")
+                ui.onNodeWithText(LanSettings.HOST).assertExists()
+                ui.runOnIdle { assertFalse(dj.config.optBoolean("lms")); assertTrue(dj.running) }
+                ui.onNodeWithText("Lyrion Music Server (LMS)").performScrollTo().performClick()
+                ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+                await { it.config.optBoolean("openhome") && !it.busy }
+                ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+                await { !it.config.optBoolean("openhome") && !it.busy && it.rooms.any { row -> row.str("id") == "roon:studio-1" } }
+                ui.onNodeWithText("Apply").assertDoesNotExist()
+                ui.onNodeWithText("Roon").performScrollTo().performClick()
+                ui.onNodeWithText("Disconnect all local players?").assertIsDisplayed()
+                ui.onNodeWithText("Cancel").performClick()
+                ui.onNodeWithText("Roon").assertIsOn()
+                ui.runOnIdle { assertTrue(dj.running); assertEquals(studio.id, dj.config.str("roonServerID")) }
                 // A one-room household can already have a pin. Exercise the actual picker either way.
                 ui.onNodeWithContentDescription("Pin room").performClick()
                 ui.onNodeWithText("Study · ", substring = true).performClick()
@@ -136,6 +152,28 @@ class StandaloneTest {
         }
     }
 
+    @Test fun manualSettingsWaitForEditingToFinish() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) }
+        try {
+            ui.onNodeWithText("Connect local players").performScrollTo().performClick()
+            ui.onNodeWithText("Lyrion Music Server (LMS)").performScrollTo().performClick()
+            ui.onNodeWithText("Server").performScrollTo().performTextInput("127.0.0.1")
+            ui.onNodeWithText("Username").performScrollTo().performTextInput("listener")
+            ui.runOnIdle { assertFalse(dj.running); assertFalse(dj.busy) }
+            ui.onNodeWithText("Username").performImeAction()
+            await { it.running && !it.busy && it.config.str("lmsUser") == "listener" }
+            ui.onNodeWithText("Server").performScrollTo().performTextReplacement("http://")
+            ui.onNodeWithText("Server").performImeAction()
+            ui.onNodeWithText(LanSettings.HOST).assertExists()
+            ui.runOnIdle { assertEquals("127.0.0.1", dj.config.str("lmsHost")); assertTrue(dj.running) }
+        } finally {
+            await { !it.busy }
+            ui.runOnIdle { dj.disconnect() }
+            await { !it.running && !it.busy && it.config.length() == 0 }
+        }
+    }
+
     /** Opt-in, isolated device with verified weights. A plausible JSON plan alone isn't a pass. */
     private fun steerWithGemma(studio: Studio) {
         val prior = ui.runOnIdle { dj.models.choice }
@@ -158,6 +196,9 @@ class StandaloneTest {
             fun checkPlayerRestored() {
                 ui.onNode(hasSetTextAction()).assertIsNotFocused()
                 ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
+                // The deck is the playback confirmation. A sent track isn't a draft to review.
+                ui.onNodeWithContentDescription("Dismiss message").assertDoesNotExist()
+                ui.onNodeWithText("Review ", substring = true).assertDoesNotExist()
                 assertEquals(bottom, controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom, 1f)
                 if (hinge != null) {
                     val deck = ui.onNodeWithContentDescription("More options").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
@@ -249,7 +290,8 @@ private class Studio(music: Boolean) : Closeable {
     private val responder: Thread
 
     init {
-        repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(Core())) }
+        // Registration, approval, then two automatic provider changes.
+        repeat(4) { server.enqueue(MockResponse().withWebSocketUpgrade(Core())) }
         server.start(address, 0)
         responder = thread(isDaemon = true) {
             while (!socket.isClosed) {
