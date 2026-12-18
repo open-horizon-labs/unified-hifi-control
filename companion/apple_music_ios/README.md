@@ -34,8 +34,10 @@ controller changes the queue, DJ won’t automatically take it back.
 with a UHC server. Neither is required for local players. AirPlay output,
 listening preferences and listening history are also in Settings.
 
-In the standalone **DJ** tab, choose **Connect local players → Roon → Connect**.
-Allow Local Network access. In Roon, select the same server, open
+In the standalone **DJ** tab, open **Connect local players** and turn on **Roon**.
+The app looks for your server and saves valid player settings automatically.
+Tap **Done** to leave the settings. Allow Local Network access when prompted.
+In Roon, select the same server, open
 **Settings → Extensions** and enable **HiPhi DJ (iOS)**. This is
 separate from **Unified Hi-Fi Control** on your NAS. If the entry is missing,
 keep DJ open, tap **Request approval again** and check Roon on another device.

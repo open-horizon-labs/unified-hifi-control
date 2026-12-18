@@ -1,5 +1,6 @@
 import Foundation
 import HiPhiDJ
+import Network
 import PhoneBridge
 import Security
 import os
@@ -23,25 +24,185 @@ struct LANSettings: Codable, Equatable {
     var hqplayer = false, devices = false, maTLS = true
     // Absent on older installations, which retain their explicit address.
     var roonServerID: String?
+    var roonLibraryEnabled: Bool?
     var roonCoreID = "", roonBrokerID = ""
     var roonHost = "", roonPort = "9330", lmsHost = "", lmsPort = "9000", lmsUser = "", lmsPassword = ""
     var maHost = "", maPort = "8095", maToken = ""
-    var hqpHost = "" { didSet { if oldValue != hqpHost { forgetWebLogin() } } }
-    var hqpPort = "4321" { didSet { if oldValue != hqpPort { forgetWebLogin() } } }
+    var hqpHost = "", hqpPort = "4321"
     // Optional so existing Keychain entries still decode.
-    var hqpWebPort: String? { didSet { if oldValue != hqpWebPort { forgetWebLogin() } } }
+    var hqpWebPort: String?
     var hqpUsername: String?
     var hqpPassword: String?
 
-    private mutating func forgetWebLogin() {
-        hqpUsername = nil
-        hqpPassword = nil
+    enum Player: CaseIterable, Hashable { case roon, lms, musicAssistant, discovery, hqplayer }
+
+    var hasRoonLibrary: Bool { roonLibraryEnabled ?? !roonCoreID.isEmpty }
+    var knownRoonServerID: String? {
+        roonServerID ?? (roonHost.isEmpty && !roonCoreID.isEmpty ? roonCoreID : nil)
+    }
+
+    static func automaticRoonChoice(from servers: [RoonServer], knownID: String?) -> RoonServer? {
+        guard servers.count == 1, let server = servers.first,
+              knownID == nil || server.id == knownID else { return nil }
+        return server
+    }
+
+    func changedCredentialEndpoints(from old: Self) -> Set<Player> {
+        func sameHost(_ lhs: String, _ rhs: String) -> Bool {
+            lhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ==
+                rhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        var changed: Set<Player> = []
+        if lms && (!old.lmsUser.isEmpty || !old.lmsPassword.isEmpty) &&
+            (!sameHost(lmsHost, old.lmsHost) || UInt16(lmsPort) != UInt16(old.lmsPort)) {
+            changed.insert(.lms)
+        }
+        if musicAssistant && !old.maToken.isEmpty &&
+            (!sameHost(maHost, old.maHost) || UInt16(maPort) != UInt16(old.maPort) || maTLS != old.maTLS) {
+            changed.insert(.musicAssistant)
+        }
+        if hqplayer && (!(old.hqpUsername ?? "").isEmpty || !(old.hqpPassword ?? "").isEmpty) &&
+            (!sameHost(hqpHost, old.hqpHost) || UInt16(hqpPort) != UInt16(old.hqpPort) ||
+                UInt16(hqpWebPort ?? "8088") != UInt16(old.hqpWebPort ?? "8088")) {
+            changed.insert(.hqplayer)
+        }
+        return changed
+    }
+
+    mutating func clearCredentials(for players: Set<Player>) {
+        if players.contains(.lms) { lmsUser = ""; lmsPassword = "" }
+        if players.contains(.musicAssistant) { maToken = "" }
+        if players.contains(.hqplayer) { hqpUsername = nil; hqpPassword = nil }
+    }
+
+    mutating func restoreCredentialPlayers(_ players: Set<Player>, from saved: Self) {
+        if players.contains(.lms) {
+            (lms, lmsHost, lmsPort, lmsUser, lmsPassword) =
+                (saved.lms, saved.lmsHost, saved.lmsPort, saved.lmsUser, saved.lmsPassword)
+        }
+        if players.contains(.musicAssistant) {
+            (musicAssistant, maHost, maPort, maTLS, maToken) =
+                (saved.musicAssistant, saved.maHost, saved.maPort, saved.maTLS, saved.maToken)
+        }
+        if players.contains(.hqplayer) {
+            (hqplayer, hqpHost, hqpPort, hqpWebPort, hqpUsername, hqpPassword) =
+                (saved.hqplayer, saved.hqpHost, saved.hqpPort, saved.hqpWebPort, saved.hqpUsername, saved.hqpPassword)
+        }
+    }
+
+    // Apply only complete edits for this player. Disabled or incomplete players
+    // must not overwrite saved endpoints and logins when a different player saves.
+    mutating func complete(_ player: Player, from edit: Self, manualRoon: Bool, collections: Bool,
+                           server: RoonServer?) throws {
+        func trimmed(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func port(_ value: String, _ name: String) throws -> String {
+            guard let number = UInt16(trimmed(value)), number > 0 else {
+                throw DJError("Enter a port between 1 and 65535 for \(name).")
+            }
+            return String(number)
+        }
+        func hostname(_ value: String, _ name: String) throws -> String {
+            let host = trimmed(value)
+            let ipv6 = host.hasPrefix("[") && host.hasSuffix("]") &&
+                IPv6Address(String(host.dropFirst().dropLast())) != nil
+            let plain = !host.isEmpty && host.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) ||
+                    $0 == 45 || $0 == 46 || $0 == 95
+            }
+            guard ipv6 || plain else { throw DJError("Enter a host name or IP address for \(name).") }
+            return host
+        }
+        func login(_ user: String, _ password: String, _ name: String) throws {
+            guard user.isEmpty == password.isEmpty else {
+                throw DJError("Enter both the username and password for \(name), or leave both blank.")
+            }
+        }
+        switch player {
+        case .roon:
+            guard edit.roon else { roon = false; return }
+            let host: String
+            let control: String
+            let core: String
+            let broker: String
+            let savedServerID = knownRoonServerID
+            var serverID = savedServerID
+            if manualRoon {
+                host = trimmed(edit.roonHost)
+                guard IPv4Address(host) != nil || IPv6Address(host) != nil else {
+                    throw DJError("Enter the Roon Server IP address.")
+                }
+                control = try port(edit.roonPort, "Roon")
+                core = collections ? trimmed(edit.roonCoreID) : roonCoreID
+                if !collections { broker = roonBrokerID }
+                else if UUID(uuidString: core) != nil && core != roonCoreID { broker = "" }
+                else { broker = trimmed(edit.roonBrokerID) }
+            } else {
+                guard let id = server?.id ?? (roon && roonHost.isEmpty ? savedServerID : nil) else {
+                    throw DJError("Find a Roon Server or enter its address manually.")
+                }
+                host = ""
+                control = "9330"
+                core = id
+                broker = id == roonCoreID ? roonBrokerID : ""
+                serverID = id
+            }
+            if collections {
+                let validBroker = broker.utf8.count == 32 &&
+                    broker.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+                guard !core.isEmpty, broker.isEmpty ? UUID(uuidString: core) != nil : validBroker else {
+                    throw DJError("Enter a paired Roon Core ID and a 32-digit hexadecimal broker ID if required.")
+                }
+            }
+            roon = true
+            roonHost = host
+            roonPort = control
+            roonServerID = serverID
+            roonCoreID = core
+            roonBrokerID = broker
+            if collections != hasRoonLibrary { roonLibraryEnabled = collections }
+        case .lms:
+            guard edit.lms else { lms = false; return }
+            let host = try hostname(edit.lmsHost, "LMS")
+            let control = try port(edit.lmsPort, "LMS")
+            try login(edit.lmsUser, edit.lmsPassword, "LMS")
+            lms = true
+            lmsHost = host
+            lmsPort = control
+            lmsUser = edit.lmsUser
+            lmsPassword = edit.lmsPassword
+        case .musicAssistant:
+            guard edit.musicAssistant else { musicAssistant = false; return }
+            let host = try hostname(edit.maHost, "Music Assistant")
+            let control = try port(edit.maPort, "Music Assistant")
+            musicAssistant = true
+            maHost = host
+            maPort = control
+            maTLS = edit.maTLS
+            maToken = edit.maToken
+        case .discovery:
+            openhome = edit.openhome
+            upnp = edit.upnp
+            devices = edit.devices
+        case .hqplayer:
+            guard edit.hqplayer else { hqplayer = false; return }
+            let host = try hostname(edit.hqpHost, "HQPlayer")
+            let control = try port(edit.hqpPort, "HQPlayer")
+            let web = try port(edit.hqpWebPort ?? "8088", "HQPlayer web access")
+            try login(edit.hqpUsername ?? "", edit.hqpPassword ?? "", "HQPlayer")
+            hqplayer = true
+            hqpHost = host
+            hqpPort = control
+            hqpWebPort = web == "8088" && hqpWebPort == nil ? nil : web
+            hqpUsername = edit.hqpUsername.flatMap { $0.isEmpty ? nil : $0 }
+            hqpPassword = edit.hqpPassword.flatMap { $0.isEmpty ? nil : $0 }
+        }
     }
 
     var hasOtherPlayers: Bool { lms || musicAssistant || openhome || upnp || hqplayer || devices }
+    var hasPlayers: Bool { roon || hasOtherPlayers }
 
     func savedServer(in servers: [RoonServer]) throws -> RoonServer {
-        guard let id = roonServerID, let saved = servers.first(where: { $0.id == id }) else {
+        guard let id = knownRoonServerID, let saved = servers.first(where: { $0.id == id }) else {
             throw DJError("Couldn’t reach Roon Server. Check Wi-Fi or choose another server in Local network settings.")
         }
         return saved
@@ -69,6 +230,12 @@ struct LANSettings: Codable, Equatable {
             object.removeValue(forKey: "hqpPassword")
         }
         if !hqplayer { object.removeValue(forKey: "hqpWebPort") }
+        object.removeValue(forKey: "roonLibraryEnabled")
+        if !hasRoonLibrary {
+            object.removeValue(forKey: "roonCoreID")
+            object.removeValue(forKey: "roonBrokerID")
+        }
+        if !roonHost.isEmpty { object.removeValue(forKey: "roonServerID") }
         if let server, roon, roonHost.isEmpty, server.id == roonServerID {
             object["roonHost"] = server.host
             object["roonPort"] = Int(server.port)
@@ -133,6 +300,7 @@ final class LANPlayer: DJDiscoveryPlayer {
     var catalogListener = ""
     private(set) var running = false
     private(set) var roonIssue: String?
+    private(set) var discoveredRoonServer: RoonServer?
 
     private func call<T: Decodable>(_ request: [String: Any], as: T.Type) async throws -> T? {
         let input = try JSONSerialization.data(withJSONObject: request)
@@ -183,6 +351,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         try await stop()
         let status = try await call(["op": "start", "config": config], as: StartStatus.self)
         roonIssue = status?.roonIssue
+        discoveredRoonServer = server
         running = true
     }
 
@@ -191,6 +360,7 @@ final class LANPlayer: DJDiscoveryPlayer {
             _ = try await call(["op": "stop"], as: Empty.self)
             running = false
             roonIssue = nil
+            discoveredRoonServer = nil
         }
     }
 

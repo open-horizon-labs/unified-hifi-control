@@ -114,8 +114,10 @@ final class DJSession: ObservableObject {
         loaded = true
         if let stored = saved {
             settings = stored
-            try await lan.start(stored)
-            lanEnabled = true
+            if stored.hasPlayers {
+                try await lan.start(stored)
+                lanEnabled = true
+            }
         }
     }
 
@@ -343,43 +345,74 @@ final class DJSession: ObservableObject {
         await sample()
     }
 
-    func connectLAN(_ config: LANSettings, server: RoonServer? = nil) async {
-        endSet()
-        resetProviderHistory()
-        await perform {
+    func connectLAN(_ config: LANSettings, server: RoonServer? = nil) async -> Bool {
+        await changeLAN(to: config, server: server)
+    }
+
+    func disconnectLAN() async -> Bool {
+        await changeLAN(to: nil, server: nil)
+    }
+
+    private func changeLAN(to config: LANSettings?, server: RoonServer?) async -> Bool {
+        guard !busy else { return false }
+        let previous = settings
+        let previousServer = lan.discoveredRoonServer
+        let next = config ?? LANSettings()
+        if loaded, config == previous, lan.running == next.hasPlayers,
+           server == nil || (server?.host == previousServer?.host && server?.port == previousServer?.port &&
+                              roonConnection?.state != .offline) {
+            return true
+        }
+
+        var applied = false
+        await perform(config == nil ? "Disconnecting…" : "Connecting…") {
+            if !loaded {
+                try await load()
+                guard settings == previous else { throw DJError("Saved players finished loading. Try again.") }
+            }
+            let wasRunning = lan.running
+            let resolvedServer = server ?? lan.discoveredRoonServer.flatMap { cached in
+                next.roon && next.roonHost.isEmpty && next.roonServerID == cached.id ? cached : nil
+            }
+
+            func restore(after failure: any Error) async throws -> Never {
+                do {
+                    if wasRunning { try await lan.start(previous, server: previousServer) }
+                    else { try await lan.stop() }
+                } catch {
+                    throw DJError("\(failure.localizedDescription) Couldn’t restore the previous local connection: \(error.localizedDescription)")
+                }
+                throw failure
+            }
+
+            endSet()
+            resetProviderHistory()
             volumeBatch.cancel()
             roomNotice = nil
             proposals.removeAll()
             amplifiers = nil
             memory.interrupt()
             defer { lanEnabled = lan.running }
-            try await lan.start(config, server: server)
-            if !config.roon || config.roonServerID != settings.roonServerID ||
-                config.roonCoreID != settings.roonCoreID || config.roonHost != settings.roonHost ||
-                config.roonBrokerID != settings.roonBrokerID || config.roonPort != settings.roonPort {
+            do {
+                if next.hasPlayers { try await lan.start(next, server: resolvedServer) }
+                else { try await lan.stop() }
+            } catch {
+                if wasRunning && !lan.running { try await restore(after: error) }
+                throw error
+            }
+            do { try LANSettings.save(config) }
+            catch { try await restore(after: error) }
+
+            if config == nil || next.roonServerID != previous.roonServerID ||
+                next.roonCoreID != previous.roonCoreID || next.roonHost != previous.roonHost ||
+                next.roonBrokerID != previous.roonBrokerID || next.roonPort != previous.roonPort {
                 roonListenerID = ""
             }
-            settings = config
-            try LANSettings.save(config)
+            settings = next
+            if config == nil, let selectedID, selectedID != "applemusic:iphone" { unpin() }
+            applied = true
         }
-    }
-
-    func disconnectLAN() async {
-        endSet()
-        resetProviderHistory()
-        await perform("Disconnecting…") {
-            volumeBatch.cancel()
-            try LANSettings.save(nil)
-            try await lan.stop()
-            settings = LANSettings()
-            roonListenerID = ""
-            if let selectedID, selectedID != "applemusic:iphone" { unpin() }
-            lanEnabled = false
-            roomNotice = nil
-            amplifiers = nil
-            proposals.removeAll()
-            memory.interrupt()
-        }
+        return applied
     }
 
     private func resetProviderHistory() {
