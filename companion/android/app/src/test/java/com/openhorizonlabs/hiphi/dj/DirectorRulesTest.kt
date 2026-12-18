@@ -196,6 +196,24 @@ class DirectorRulesTest {
         assertEquals("Björk;Four Tet", DirectorRules.seedQuery(both))
     }
 
+    @Test fun artistAndVibeStayTogetherEvenWithDistractingModelSeeds() {
+        val request = "Sting with an xmas vibe"
+        for (seeds in listOf(listOf("Sting"), listOf("Bing Crosby", "Sting", "Wham!", "The Police"))) {
+            val brief = DirectorRules.steer(request, null, null, Change.Replace, "Christmas", "", emptyList(), seeds)
+            assertEquals("Sting", brief.artist)
+            assertEquals("Sting Christmas", DirectorRules.seedQuery(brief))
+            val next = DirectorRules.steer("Make it slower", brief, null, Change.Adjust, "", "slower", emptyList())
+            assertEquals("Sting Christmas", DirectorRules.seedQuery(next))
+        }
+        val other = DirectorRules.steer("Preview Björk with a winter theme", null, null, Change.Replace,
+            "Winter", "", emptyList(), listOf("Sigur Rós"), listOf(Recording("Frosti", "Björk")))
+        assertEquals("Björk winter", DirectorRules.seedQuery(other))
+        val jazz = DirectorRules.steer("Jazz with a festive vibe", null, null, Change.Replace, "Jazz", "",
+            emptyList(), listOf("Ella Fitzgerald", "Nat King Cole"))
+        assertEquals("", jazz.artist)
+        assertEquals("Ella Fitzgerald;Nat King Cole", DirectorRules.seedQuery(jazz))
+    }
+
     @Test fun onlyTheExactRecordingIsChosen() {
         assertNull(DirectorRules.rejection(row("roon:z|1", "Dreams", "Fleetwood Mac"), dreams, emptyList(), false, null))
         assertEquals("Different edition", DirectorRules.rejection(

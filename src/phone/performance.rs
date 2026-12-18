@@ -442,8 +442,7 @@ impl Performance {
             }
             Action::Preview => {
                 let turn = self.turn(0, CancellationToken::new(), false, now);
-                let query = cue.query.unwrap_or_default();
-                let result = turn.preview(player, &room, &query).await;
+                let result = turn.preview(player, &room, &cue).await;
                 Ok(self.reply(&room, &turn, result))
             }
             Action::Observe => {

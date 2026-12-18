@@ -40,6 +40,16 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
         roon_core::FakeItem::action_list("Results (Single)")
             .with_subtitle("Track by Soloist")
             .with_children(roon_core::play_actions()),
+        roon_core::FakeItem::list("Artists")
+            .with_subtitle("2 Results")
+            .with_children(vec![
+                roon_core::FakeItem::action_list("POLKADOT STINGRAY").with_subtitle("0 Albums"),
+                roon_core::FakeItem::action_list("Sting").with_subtitle("23 Albums"),
+            ]),
+        roon_core::FakeItem::action_list("Sting Intl").with_subtitle("0 Albums"),
+        roon_core::FakeItem::action_list("Christmas at Sea")
+            .with_subtitle("Track by Sting")
+            .with_children(roon_core::play_actions()),
         roon_core::FakeItem::list("Tracks")
             .with_subtitle("513 Results")
             .with_children(movements),
@@ -463,6 +473,16 @@ async fn check_browsing(
         "Play Album".into(),
         "Queue".into()
     ]));
+    // An artist row with just an action menu is still not a recording.
+    assert!(hits
+        .iter()
+        .any(|hit| hit["title"] == "Sting" && hit["kind"] == "artist" && hit["artist"] == ""));
+    assert!(!hits.iter().any(|hit| hit["title"] == "POLKADOT STINGRAY"));
+    let mix = companion_request(engine, json!({"op":"mix","room":room,"query":"Sting"}))
+        .await
+        .unwrap();
+    assert_eq!(mix.as_array().unwrap().len(), 1, "{mix}");
+    assert_eq!(mix[0]["title"], "Christmas at Sea");
     let page = dispatch(
         engine,
         request(json!({"op":"discovery","room":room,"offset":0})),

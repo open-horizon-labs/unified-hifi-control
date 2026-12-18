@@ -219,9 +219,10 @@ class Director(private val dj: DJSession) {
         ?: "this room"
 
     /** Shared Rust search, read-only. Rows keep their exact player references. */
-    private suspend fun searchRows(turn: Turn, query: String): List<JSONObject> {
+    private suspend fun searchRows(turn: Turn, query: String, requiredArtist: String? = null): List<JSONObject> {
         check(turn)
-        val reply = dj.call("cue", "room" to turn.room, "action" to "preview", "query" to query) as? JSONObject
+        val reply = dj.call("cue", "room" to turn.room, "action" to "preview", "query" to query,
+            "requiredArtist" to requiredArtist) as? JSONObject
         check(turn)
         if (reply == null || reply.optBoolean("interrupted")) throw CancellationException("Superseded")
         if (!reply.has("tracks")) refuse(reply.str("notice").ifBlank { "Search didn’t work in ${roomName(turn)}. Try again." })
@@ -270,7 +271,8 @@ class Director(private val dj: DJSession) {
             deckAnswer = respond(turn, request, track)
             return
         }
-        val fresh = DirectorRules.steer(request, previous, current, plan.change, plan.direction, plan.energy, plan.avoid, plan.seeds)
+        val fresh = DirectorRules.steer(request, previous, current, plan.change, plan.direction, plan.energy,
+            plan.avoid, plan.seeds, plan.songs)
         val profile = DirectorRules.effectiveCueProfile(dj.profile, fresh)
         val requestedCount = DirectorRules.trackCount(request, fresh.direction, plan.count)
         val named = if (requestedCount == null || requestedCount == 1) {
@@ -373,6 +375,18 @@ class Director(private val dj: DJSession) {
 
         if (named != null) {
             take(listOf(named))
+            return chosen
+        }
+        if (fresh.theme.isNotEmpty()) {
+            val rows = searchRows(turn, DirectorRules.seedQuery(fresh), fresh.artist)
+            for (row in rows) {
+                if (DirectorRules.excluded(row, fresh.exclusions) ||
+                    current != null && DirectorRules.sameSong(row, current) ||
+                    chosen.any { DirectorRules.sameSong(it, row) }
+                ) continue
+                chosen += row
+                if (chosen.size == wanted) break
+            }
             return chosen
         }
         if (DirectorRules.suggestionsMatchDirection(plan.direction, fresh)) take(plan.songs)

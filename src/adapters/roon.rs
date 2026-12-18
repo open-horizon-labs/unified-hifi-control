@@ -2645,7 +2645,8 @@ impl RoonAdapter {
             let items = self
                 .phone_search_rows(zone, &session, list.count, None)
                 .await?;
-            pages.push(json!({"session_key":session, "items":items}));
+            // A Roon artist can have the same action_list hint as a track.
+            pages.push(json!({"session_key":session, "group":group.title, "items":items}));
         }
         Ok(Value::Array(pages))
     }
@@ -4012,16 +4013,9 @@ impl RoonAdapter {
     /// either the Core already invoked it (see below), or a new list to
     /// search/descend.
     ///
-    /// # Browsing an `Action` item invokes it -- it does not open a menu
-    ///
-    /// Confirmed by `tests/mock_servers/roon_core.rs::handle_browse`'s own
-    /// "Invoking an action does not produce a list" case (its comment there
-    /// records that nothing in this repo read `BrowseResult::action` before
-    /// #545, so this was never caught): a `hint: action` item's browse
-    /// response carries `action: none`/`message`, not `action: list`, and
-    /// the load-bearing fact is which *response* came back, not the item's
-    /// own `hint` -- a `hint: action_list` item behaves the same way once
-    /// its own children resolve to a single directly-invokable action.
+    /// An `action_list` sometimes invokes directly instead of opening a
+    /// submenu. A known terminal `action` goes through `invoke_leaf`: a list
+    /// returned after that write is not permission to send another one.
     /// Checking `browse_result.action` here, instead of unconditionally
     /// calling `load()` afterward the way this method's predecessor did, is
     /// what fixes #545's play-matcher bug: the old code always reloaded and
@@ -4066,11 +4060,48 @@ impl RoonAdapter {
 
     async fn invoke_leaf(&self, session: &str, zone: &str, item: &BrowseItem) -> Result<()> {
         let key = item.item_key.as_deref().context("Action has no item_key")?;
+        let reply = self
+            .browse(BrowseOpts {
+                multi_session_key: Some(session.into()),
+                item_key: Some(key.into()),
+                zone_or_output_id: Some(zone.into()),
+                ..Default::default()
+            })
+            .await?;
         anyhow::ensure!(
-            self.enter_item(session, zone, key).await?.is_none(),
-            "Roon returned another menu instead of invoking the action."
+            !matches!(reply.action, BrowseAction::List),
+            "Roon returned another menu after the action."
         );
         Ok(())
+    }
+
+    /// Only an action_list can wrap another verb (e.g. Play Album → Play Now).
+    async fn invoke_match(
+        &self,
+        session: &str,
+        zone: &str,
+        item: &BrowseItem,
+        action: PlayAction,
+        title: &str,
+    ) -> Result<String> {
+        if matches!(item.hint, Some(ItemHint::Action)) {
+            self.invoke_leaf(session, zone, item).await?;
+        } else {
+            let key = item.item_key.as_deref().context("Action has no item_key")?;
+            if let Some(items) = self.enter_item(session, zone, key).await? {
+                let Some(inner) = find_action_item(&items, action) else {
+                    let available: Vec<_> = items.iter().map(|i| &i.title).collect();
+                    anyhow::bail!(
+                        "Action '{}' not available. Available: {:?}",
+                        action.canonical_verb(),
+                        available
+                    );
+                };
+                self.invoke_leaf(session, zone, inner).await?;
+                return Ok(format!("{}: {}", inner.title, item.title));
+            }
+        }
+        Ok(format!("{}: {title}", item.title))
     }
 
     /// Shared body of [`Self::play_item`] and [`Self::play_ref`]: browse into
@@ -4109,38 +4140,9 @@ impl RoonAdapter {
             };
 
             if let Some(matched) = find_action_item(&items, action) {
-                let verb = matched.title.clone();
-                let key = matched
-                    .item_key
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-
-                match self.enter_item(session_key, bare_zone_id, &key).await? {
-                    // `matched` was itself directly invokable (the common
-                    // case: a `hint: action` row like "Play Playlist", or a
-                    // `hint: action_list` row whose own browse turns out to
-                    // invoke rather than list -- Roon does not promise which,
-                    // so this is decided by the response either way).
-                    None => return Ok(format!("{verb}: {container_title}")),
-                    // `matched` was an `action_list` wrapper needing one more
-                    // descent (the "double-nested action_list" case: e.g.
-                    // "Play Album" opens a menu of "Play Now"/"Queue"/"Start
-                    // Radio"). Search that menu for the same intent and
-                    // invoke it, requiring a terminal response.
-                    Some(inner_items) => {
-                        let Some(inner_matched) = find_action_item(&inner_items, action) else {
-                            let available: Vec<_> = inner_items.iter().map(|i| &i.title).collect();
-                            return Err(anyhow::anyhow!(
-                                "Action '{}' not available. Available: {:?}",
-                                action.canonical_verb(),
-                                available
-                            ));
-                        };
-                        self.invoke_leaf(session_key, bare_zone_id, inner_matched)
-                            .await?;
-                        return Ok(format!("{}: {verb}", inner_matched.title));
-                    }
-                }
+                return self
+                    .invoke_match(session_key, bare_zone_id, matched, action, &container_title)
+                    .await;
             }
 
             // No row at this level directly names the requested intent --
@@ -4212,11 +4214,7 @@ impl RoonAdapter {
 
     /// Invoke the action row at `item_key` (`item_title` is that row's own
     /// title, e.g. "Play Album"), matching `action`'s intent rather than an
-    /// exact literal. Shared by `search_and_play`'s fallbacks below --
-    /// `resolve_item_key` above inlines the same `enter_item`+
-    /// [`find_action_item`] steps itself, since it also needs to thread a
-    /// human-readable container title through that this method's older,
-    /// narrower call sites never had.
+    /// exact literal. Shared by `search_and_play`'s fallbacks.
     async fn execute_play_action(
         &self,
         session_key: &str,
@@ -4241,31 +4239,8 @@ impl RoonAdapter {
                 available
             ));
         };
-        let verb = matched.title.clone();
-        let key = matched
-            .item_key
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-
-        match self.enter_item(session_key, zone_id, &key).await? {
-            None => Ok(format!("{verb}: {item_title}")),
-            // Double-nested action_list: `matched` was itself a wrapper
-            // (e.g. an inner "Play Album" opening "Play Now"/"Queue"/"Start
-            // Radio") -- search that menu for the same intent.
-            Some(inner_items) => {
-                let Some(inner_matched) = find_action_item(&inner_items, action) else {
-                    let available: Vec<_> = inner_items.iter().map(|i| &i.title).collect();
-                    return Err(anyhow::anyhow!(
-                        "Action '{}' not available. Available: {:?}",
-                        action.canonical_verb(),
-                        available
-                    ));
-                };
-                self.invoke_leaf(session_key, zone_id, inner_matched)
-                    .await?;
-                Ok(format!("{}: {verb}", inner_matched.title))
-            }
-        }
+        self.invoke_match(session_key, zone_id, matched, action, item_title)
+            .await
     }
 }
 

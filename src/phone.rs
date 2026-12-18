@@ -318,6 +318,16 @@ async fn discovery(
               "consumed":page["consumed"],"tracks":tracks}))
 }
 
+// Ungrouped artist hits carry an album count instead of a credit.
+fn roon_album_count(subtitle: &str) -> Option<u64> {
+    let (count, unit) = subtitle.trim().split_once(' ')?;
+    if unit.eq_ignore_ascii_case("album") || unit.eq_ignore_ascii_case("albums") {
+        count.parse().ok()
+    } else {
+        None
+    }
+}
+
 async fn roon_selections(
     state: &crate::api::AppState,
     room: &str,
@@ -327,6 +337,7 @@ async fn roon_selections(
     let session = page["session_key"]
         .as_str()
         .ok_or_else(|| anyhow!("Missing Roon session."))?;
+    let group = page["group"].as_str();
     let mut tracks = Vec::new();
     for hit in page["items"]
         .as_array()
@@ -338,6 +349,18 @@ async fn roon_selections(
         let key = hit["item_key"].as_str().filter(|key| !key.is_empty());
         let (Some(key), Some(title)) = (key, hit["title"].as_str()) else {
             continue;
+        };
+        let albums = hit["subtitle"].as_str().and_then(roon_album_count);
+        let kind = match group {
+            _ if tracks_only => Some("track"),
+            Some("Artists") | None if albums == Some(0) => continue,
+            Some("Artists") => Some("artist"),
+            None if albums.is_some() => Some("artist"),
+            Some("Albums") => Some("album"),
+            _ if hit["navigable"] == true => Some("collection"),
+            Some("Tracks") => Some("track"),
+            Some(_) => Some("collection"),
+            None => None,
         };
         // A title-only re-walk could play a different version. On expiration
         // require a fresh selection instead of guessing which row it was.
@@ -353,12 +376,10 @@ async fn roon_selections(
                 title: title.into(),
             })
             .await;
-        let kind = if tracks_only {
-            Some("track")
-        } else {
-            (hit["navigable"] == true).then_some("collection")
-        };
         let mut track = search_metadata(hit, title, kind);
+        if kind == Some("artist") {
+            track["artist"] = "".into();
+        }
         track["id"] = format!("{room}|{token}").into();
         tracks.push(track);
     }

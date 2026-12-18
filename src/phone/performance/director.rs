@@ -1,7 +1,7 @@
 //! What each cue does to the room (`DJPerformance.request`, `begin`, `extend`, `observe`).
 use super::lineup::{read, Lineup, Player};
 use super::model::{rows_match, Event, Kind, Room, Track};
-use super::selection::Selection;
+use super::selection::{matches_request, Selection};
 use super::taste::Taste;
 use super::text::key;
 use super::{interrupted, Action, Cue, Outcome, Pending, Set, Source, Turn};
@@ -86,9 +86,9 @@ impl Turn<'_> {
         &self,
         player: &P,
         room_id: &str,
-        query: &str,
+        cue: &Cue,
     ) -> Result<Outcome> {
-        let query = query.trim();
+        let query = cue.query.as_deref().unwrap_or_default().trim();
         ensure!(!query.is_empty(), "Enter an artist or a song title.");
         let rooms = self.guard(player.rooms()).await?;
         let Some(room) = rooms.into_iter().find(|r| r.id == room_id) else {
@@ -99,7 +99,13 @@ impl Turn<'_> {
         let mut seen = HashSet::new();
         let tracks: Vec<Track> = results
             .into_iter()
-            .filter(|t| t.sendable() && seen.insert(t.id.clone()))
+            .filter(|t| {
+                let selected = match cue.required_artist.as_deref().filter(|a| !a.is_empty()) {
+                    Some(artist) => t.playable() && matches_request(t, Some(artist), query),
+                    None => t.sendable(),
+                };
+                selected && seen.insert(t.id.clone())
+            })
             .collect();
         self.record(
             format!("Search · {}", room.label()),

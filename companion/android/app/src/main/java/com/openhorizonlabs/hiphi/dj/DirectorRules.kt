@@ -44,8 +44,9 @@ internal object DirectorRules {
         val seeds: List<String> = emptyList(),
         val requested: List<String> = emptyList(),
         val artist: String = "",
+        val theme: String = "",
     ) {
-        val summary: String get() = listOf(energy, direction).filter(String::isNotEmpty).joinToString(" ")
+        val summary: String get() = listOf(energy, direction, theme).filter(String::isNotEmpty).joinToString(" ")
             .ifEmpty { if (discovery) "Surprise me" else "A fresh selection" }
     }
 
@@ -257,6 +258,12 @@ internal object DirectorRules {
             "(?=\\s+(?:after (?:this|the current)|at the end of the queue)\\b|[,;!?]|$)",
         RegexOption.IGNORE_CASE,
     )
+    private val withTheme = Regex(
+        "^(.+?)\\s+with\\s+(?:an?\\s+)?(.+?)\\s+(?:vibe|feel|theme|mood)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val xmas = Regex("\\bx-?mas\\b", RegexOption.IGNORE_CASE)
+    private val requestStart = Regex(POLITE + "(?:play|put on|queue|enqueue|append|preview|find)(?: next)?\\s+", RegexOption.IGNORE_CASE)
     private val artistChoices = Regex("\\b(?:and|or)\\b")
     private val namedStart = Regex(
         POLITE + "(?:(?:play|queue|enqueue|append|put on|preview|find)(?: next)?|i (?:want to|d like to) hear) ",
@@ -324,7 +331,8 @@ internal object DirectorRules {
         exclusions.any { matchesTag(value, it) || matchesTag(it, value) }
 
     fun steer(text: String, previous: Brief?, current: JSONObject?, change: Change, direction: String,
-              energy: String, avoid: List<String>, seeds: List<String> = emptyList()): Brief {
+              energy: String, avoid: List<String>, seeds: List<String> = emptyList(),
+              songs: List<Recording> = emptyList()): Brief {
         val old = previous ?: Brief()
         val input = key(text)
         val comparison = comparisonClause(text)
@@ -340,12 +348,23 @@ internal object DirectorRules {
         val interpreted = profileValue(direction)?.takeUnless { blocked(it, rejected) }.orEmpty()
         val following = comparison?.let { followingDirection(text, it) }
         val positiveRequest = positiveText(text)
-        val explicitArtist = artistRequest.find(positiveRequest)?.groupValues?.get(1)?.trim()
+        val themed = withTheme.find(positiveRequest.trim().replaceFirst(requestStart, ""))
+        val subject = themed?.groupValues?.get(1)
+        // “Jazz with a festive vibe” names a style, not an artist. Only use
+        // the listener's own words when a credited name corroborates them.
+        val performer = subject?.takeIf { name ->
+            val wanted = key(name)
+            seeds.any { key(it) == wanted } || songs.any { key(it.artist) == wanted }
+        }
+        val explicitArtist = performer ?: artistRequest.find(subject ?: positiveRequest)?.groupValues?.get(1)?.trim()
             ?.trimEnd('.')?.replace(tentativeEnd, "")?.let(::profileValue)?.takeIf {
                 // Conjunctions can also be part of an artist name. Require the model to recognize
                 // the full name before treating an ambiguous list of artists as a single credit.
                 !artistChoices.containsMatchIn(key(it)) || key(it) == key(interpreted)
             }
+        val qualifier = if (themed != null && explicitArtist != null) {
+            searchTerms(listOf(themed.groupValues[2].replace(xmas, "Christmas"))).singleOrNull()
+        } else null
         val style = following ?: explicitArtist ?: interpreted
         val conflictingDirection = following != null && !contains(interpreted, following)
         val usableSeeds = if (conflictingDirection) emptyList() else searchTerms(seeds)
@@ -357,6 +376,11 @@ internal object DirectorRules {
         val artist = (explicitArtist ?: old.artist.takeIf { !resetAnchor && (action == Change.Adjust || action == Change.Surprise) })
             ?.takeUnless { blocked(it, exclusions) }.orEmpty()
         val freshSeeds = if (artist.isNotEmpty()) searchTerms(listOf(artist)) else usableSeeds.filterNot { blocked(it, exclusions) }
+        val theme = when {
+            artist.isEmpty() -> ""
+            explicitArtist != null -> qualifier.orEmpty()
+            else -> old.theme.takeUnless { blocked(it, exclusions) }.orEmpty()
+        }
         val priorDirection = old.direction.takeUnless { blocked(it, exclusions) }.orEmpty()
         val adjustedDirection = listOf(priorDirection, style.takeUnless { contains(priorDirection, it) }.orEmpty())
             .filter(String::isNotEmpty).joinToString(", ")
@@ -386,6 +410,7 @@ internal object DirectorRules {
             },
             requested = requested,
             artist = artist,
+            theme = theme,
         )
     }
 
@@ -617,7 +642,10 @@ internal object DirectorRules {
 
     /** Do not widen a set to every suggested recording artist: Rust repeats each term for every refill. */
     fun seedQuery(brief: Brief): String {
-        if (brief.artist.isNotEmpty()) return brief.seeds.firstOrNull().orEmpty()
+        if (brief.artist.isNotEmpty()) {
+            val artist = brief.seeds.firstOrNull() ?: return ""
+            return if (brief.theme.isEmpty()) artist else "$artist ${brief.theme}"
+        }
         if (brief.seeds.isNotEmpty()) return brief.seeds.joinToString(";")
         if (brief.anchored || blocked(brief.direction, brief.exclusions)) return ""
         return searchTerms(listOf(brief.direction)).firstOrNull().orEmpty()

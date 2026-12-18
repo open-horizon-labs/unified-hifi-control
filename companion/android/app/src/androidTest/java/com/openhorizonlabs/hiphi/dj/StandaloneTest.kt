@@ -154,6 +154,21 @@ class StandaloneTest {
             ui.onNode(hasText(title) and hasText(artist)).assertIsDisplayed()
             ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
             capture("rock")
+
+            // Redirect an active set. The Core publishes the change but returns
+            // another menu: neither guessing from the reply nor resending is safe.
+            studio.menuAfterWrite = true
+            ui.onNode(hasSetTextAction()).performScrollTo().performTextInput("Sting with an xmas vibe")
+            ui.onNodeWithContentDescription("Play request").performScrollTo().performClick()
+            ui.waitUntil(180_000) {
+                ui.runOnUiThread { dj.director.draft.isEmpty() && !dj.director.working && !dj.busy }
+            }
+            val seasonal = studio.selected.toList().drop(played.size)
+            assertEquals(ui.runOnIdle { dj.notice }, listOf("play", "queue"), seasonal.map { it.first })
+            assertEquals(studio.seasonal.toSet(), seasonal.map { it.second }.toSet())
+            await { it.room?.optJSONObject("current")?.str("title") == seasonal.first().second.first && it.active }
+            ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
+            capture("seasonal")
         } finally {
             ui.runOnIdle { dj.models.select(prior) }
             await { it.models.choice == prior && !it.models.savingSettings }
@@ -177,6 +192,12 @@ private class Studio(music: Boolean) : Closeable {
         "Mr. Brightside" to "The Killers", "Somebody Told Me" to "The Killers",
         "Basket Case" to "Green Day", "American Idiot" to "Green Day",
     )
+    val seasonal = listOf(
+        "Christmas at Sea" to "Sting, Mary Macmaster",
+        "Silent Night (Christmas Is Coming)" to "Sting, Shaggy",
+    )
+    private val catalog = rock + listOf("Fields of Gold" to "Sting", "Christmas" to "Another singer") + seasonal
+    @Volatile var menuAfterWrite = false
     val selected = LinkedBlockingQueue<Pair<String, Pair<String, String>>>()
     val searches = AtomicInteger()
     val id = "c15245cb-7696-49de-be0a-af0a8f6c4f98"
@@ -285,9 +306,10 @@ private class Studio(music: Boolean) : Closeable {
                         "search" -> {
                             val term = DirectorRules.key(body.getString("input"))
                             searches.incrementAndGet()
-                            rock.mapIndexedNotNull { i, (title, artist) ->
-                                if (term != "rock" && term != DirectorRules.key(artist) &&
-                                    !DirectorRules.key("$artist $title").contains(term)) null
+                            val words = term.split(' ')
+                            catalog.mapIndexedNotNull { i, (title, artist) ->
+                                val text = DirectorRules.key("$artist $title")
+                                if (!(term == "rock" && i < rock.size) && words.none { text.contains(it) }) null
                                 else row(title, "track:$i", "action_list").put("subtitle", "Track by $artist")
                             }
                         }
@@ -295,13 +317,16 @@ private class Studio(music: Boolean) : Closeable {
                             row("Queue", key.replace("track:", "queue:"), "action"))
                         "play", "queue" -> {
                             check(body.str("zone_or_output_id") == "studio-1")
-                            val song = rock[key.substringAfter(':').toInt()]
+                            val song = catalog[key.substringAfter(':').toInt()]
                             if (action == "play") { songs.clear(); paused = false }
                             songs.add(song)
                             selected.add(action to song)
                             subscription?.let { respond("CONTINUE Changed", zones().replace("\"zones\":", "\"zones_changed\":"), it) }
-                            respond("COMPLETE Success", """{"action":"none"}""")
-                            return
+                            if (!menuAfterWrite) {
+                                respond("COMPLETE Success", """{"action":"none"}""")
+                                return
+                            }
+                            listOf(row("Play Now", key, "action"))
                         }
                         else -> error("Unexpected selection")
                     }
