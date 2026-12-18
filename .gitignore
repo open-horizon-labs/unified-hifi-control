@@ -25,6 +25,8 @@ firmware/version.json
 /companion/android/local.properties
 /companion/android/build/
 /companion/android/app/build/
+/companion/android/endpoint/build/
+/companion/android/roonpackager/build/
 # Note: Cargo.lock is committed for reproducible binary builds
 dist/
 

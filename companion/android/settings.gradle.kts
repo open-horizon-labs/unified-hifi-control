@@ -15,3 +15,6 @@ pluginManagement {
 rootProject.name = "HiPhiDJ"
 include(":app", ":engine")
 project(":engine").projectDir = file("../../crates/phone/android")
+if (providers.gradleProperty("personalRoonBridge").orNull == "true") {
+    include(":endpoint", ":roonpackager")
+}
