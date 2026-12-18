@@ -151,8 +151,44 @@ final class LANPlayer: DJDiscoveryPlayer {
             }
         }
         let response = try JSONDecoder().decode(Response<T>.self, from: result)
-        if let error = response.error { throw DJError(error) }
+        if let error = response.error { throw Self.issue(error, for: request) }
         return response.data
+    }
+
+    // The embedded bridge keeps MCP's text envelope. Translate it here, before
+    // it reaches either a DJ turn or a manual control. Keep local preflight
+    // errors (including room, profile and queue changes) distinct from writes.
+    static func issue(_ detail: String, for request: [String: Any]) -> DJError {
+        let operation = request["op"] as? String
+        let fromTool = detail.hasPrefix("Error: ")
+        let message: String
+        switch operation {
+        case "play", "playCatalog":
+            if detail.hasPrefix("Error: Play error") || detail.hasPrefix("Roon did not confirm playback") {
+                let enqueue = request["enqueue"] as? Bool == true
+                return DJError(enqueue ? "Check the queue before adding this again." : "Check Now Playing before trying again.",
+                               playerReply: detail, unconfirmedWrite: true)
+            }
+            guard fromTool else { return DJError(detail) }
+            message = detail.hasPrefix("Error: ref is unknown or expired")
+                ? "This selection expired. Search again in the pinned room."
+                : "The player couldn’t use that selection. Choose another track or album."
+        case "search", "catalog":
+            message = "I couldn’t search this player. Check the connection and try again."
+        case "discovery", "albums", "profiles":
+            message = "I couldn’t open the Roon library. Check that Roon is connected."
+        case "mark" where fromTool:
+            message = "I couldn’t confirm the library change. Refresh from Roon before trying again."
+        case "queue":
+            message = "I couldn’t read the queue. Refresh the room and try again."
+        case "control" where fromTool:
+            message = "The player didn’t confirm the change. Check Now Playing."
+        case "volume" where fromTool:
+            message = "Check the volume on the player before adjusting it again."
+        default:
+            return DJError(detail)
+        }
+        return DJError(message, playerReply: detail)
     }
 
     nonisolated static func dispatch<Value: Sendable>(

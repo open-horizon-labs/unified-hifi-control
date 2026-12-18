@@ -13,7 +13,11 @@ struct StandaloneView: View {
     @State private var pairingNeeded = false
     @FocusState private var editing: Bool
     @FocusState private var composing: Bool
+    @Environment(\.horizontalSizeClass) private var size
     private var listening: Bool { screen == .dj && session.room != nil }
+    private var compactDeck: Bool {
+        composing || (size == .compact && (session.performance.notice != nil || session.performance.confirmation != nil))
+    }
 
     var body: some View {
         NavigationStack {
@@ -65,7 +69,7 @@ struct StandaloneView: View {
                         }
                     } else {
                         VStack(spacing: 8) {
-                            ListeningDeck(session: session, room: room, find: discover, compact: composing).id(room.id)
+                            ListeningDeck(session: session, room: room, find: discover, compact: compactDeck).id(room.id)
                             if room.canSearch {
                                 DJDirection(session: session)
                             } else {

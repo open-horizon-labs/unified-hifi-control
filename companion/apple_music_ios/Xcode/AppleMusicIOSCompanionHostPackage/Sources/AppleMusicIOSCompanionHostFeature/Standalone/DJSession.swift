@@ -470,7 +470,7 @@ final class DJSession: ObservableObject {
                 message = "Sent \(sent) \(sent == 1 ? "track" : "tracks") to \(room.name)."
             } catch {
                 if sent == 0 { throw error }
-                message = "Sent \(sent) of \(tracks.count). Check the queue before retrying. \(error.localizedDescription)"
+                message = "Sent \(sent) of \(tracks.count) to \(room.name). \(error.localizedDescription)"
             }
             let sentIDs = Set(tracks.prefix(sent).map(\.id))
             proposals.removeAll { sentIDs.contains($0.id) }

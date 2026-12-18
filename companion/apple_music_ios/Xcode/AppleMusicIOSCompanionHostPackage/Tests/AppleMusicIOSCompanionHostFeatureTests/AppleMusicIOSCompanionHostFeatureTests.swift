@@ -38,6 +38,25 @@ import MusicKit
     }
 }
 
+@Test @MainActor func playerRepliesTellListenersWhatToCheckWithoutShowingToolInstructions() {
+    let reply = "Error: Play error: Roon returned another menu instead of invoking the action."
+    for enqueue in [true, false] {
+        let issue = LANPlayer.issue(reply, for: ["op": "play", "enqueue": enqueue])
+        #expect(issue.localizedDescription.contains(enqueue ? "queue" : "Now Playing"))
+        #expect(!issue.localizedDescription.contains("menu"))
+    }
+    let expired = LANPlayer.issue("Error: ref is unknown or expired. Refs are short-lived -- call hifi_search again",
+                                  for: ["op": "play"])
+    #expect(expired.localizedDescription.contains("Search again"))
+    #expect(!expired.localizedDescription.contains("hifi_search"))
+    let changed = "Playback or the queue changed. I left the room alone."
+    #expect(LANPlayer.issue(changed, for: ["op": "playCatalog"]).localizedDescription == changed)
+    for op in ["search", "catalog", "queue", "control", "volume", "mark", "discovery"] {
+        let issue = LANPlayer.issue("Error: backend: unexpected MOO frame", for: ["op": op])
+        #expect(!issue.localizedDescription.contains("MOO"))
+    }
+}
+
 @Test func cancelledPlayerRequestDoesNotEnterTheRustLaneAfterQueuing() async throws {
     let (requests, worker) = AsyncStream<@Sendable () -> Void>.makeStream()
     let turn = Task {
