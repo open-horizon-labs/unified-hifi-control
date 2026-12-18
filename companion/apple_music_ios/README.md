@@ -6,10 +6,17 @@ To open an existing server, choose **Controls → Unified Hi-Fi Control**.
 
 Tap **Surprise me** to start a new set in the pinned room, even if music
 is already queued. In Roon, the DJ can pick a track from your library
-without Apple Intelligence. **Search**, **Mix from history** and playback
-controls also work without it.
+without a language model. **Search**, **Mix from history** and playback
+controls also work without one.
 
-With Apple Intelligence, type a request or tap the mic to dictate. Try
+Choose the language model in **Settings → Language model**: Apple
+Intelligence, or Gemma 4 on this iPhone. Gemma doesn’t need Apple
+Intelligence. Tap **Download Gemma 4** to fetch it (about 2.5 GB, over Wi‑Fi)
+from Hugging Face; HiPhi checks the file before using it. You can cancel,
+resume after an interruption, or delete it there. Gemma is recommended for
+iPhones with 6 GB of memory or more. HiPhi never switches models on its own.
+
+With a language model, type a request or tap the mic to dictate. Try
 “Lively rock instead of EDM,” then “More bluesy.” Send starts the music.
 Hold Send to preview instead. Questions about the track don’t change playback.
 
@@ -51,13 +58,13 @@ control playback and volume directly. Mute sets the minimum volume; raise
 it explicitly to listen again. For saved profiles, add the HQPlayer Embedded
 web login on a trusted LAN. Loading a profile restarts HQPlayer.
 
-On devices with Apple Intelligence available, ask in the panel or mention
+With a language model available, ask in the panel or mention
 “HQPlayer” in a DJ request. The assistant can read the settings and propose
 a change. Tap the proposed action to apply it to that room. The panel
 checks the pairing and available choices again before sending the command.
 To use a different assistant, tap **Share** in HQPlayer. Choose where to
 send the settings and profile names, then paste its suggested JSON back
-into the same panel for review. This works without Apple Intelligence.
+into the same panel for review. This works without a language model.
 
 Tap the cover for recording details, **Lyrics** for available Roon lyrics,
 or **Queue** to see what the player reports. Tap or hold volume controls

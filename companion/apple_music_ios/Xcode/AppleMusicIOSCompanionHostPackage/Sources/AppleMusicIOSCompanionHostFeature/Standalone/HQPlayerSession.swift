@@ -42,6 +42,7 @@ final class HQPlayerSession {
     let volume = VolumeBatch()
     private var revision = 0
     private var visible = false
+    @ObservationIgnored private var inference: Task<HQPlayerAnswer, Error>?
 
     init(session: DJSession, scope: HQPlayerScope) {
         self.session = session
@@ -55,6 +56,8 @@ final class HQPlayerSession {
     func suspend() {
         visible = false
         revision += 1
+        inference?.cancel()
+        inference = nil
         volume.cancel()
         activity = nil
         answer = nil
@@ -63,7 +66,7 @@ final class HQPlayerSession {
     func open(question: String) async {
         visible = true
         await refresh()
-        if !question.isEmpty, snapshot?.status.connected == true, HQPlayerAssistant.isAvailable {
+        if !question.isEmpty, snapshot?.status.connected == true, session.modelAvailable {
             await ask(question)
         }
     }
@@ -147,10 +150,23 @@ final class HQPlayerSession {
     func clearAnswer() { answer = nil }
 
     func ask(_ query: String) async {
-        await perform("Asking Apple Intelligence…") { ticket in
+        await perform("Asking \(session.modelName)…") { ticket in
             answer = nil
             let latest = try await read(ticket)
-            let reply = try await HQPlayerAssistant.ask(query, tools: tools(latest))
+            let scoped = try tools(latest)
+            let model = session.dj.source
+            let choice = session.modelRevision
+            // Runs as its own task so leaving the pane stops the model, not just ignores it.
+            let work = Task { try await HQPlayerAssistant.ask(query, tools: scoped, model: model) }
+            inference = work
+            defer { if inference == work { inference = nil } }
+            let reply: HQPlayerAnswer
+            do { reply = try await work.value }
+            catch {
+                if session.modelRevision != choice || work.isCancelled { throw CancellationError() }
+                throw error
+            }
+            guard session.modelRevision == choice else { throw CancellationError() }
             try check(ticket)
             answer = reply
         }

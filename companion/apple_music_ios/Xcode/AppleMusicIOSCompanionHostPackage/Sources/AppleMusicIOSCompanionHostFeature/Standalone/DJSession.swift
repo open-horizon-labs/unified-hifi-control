@@ -36,6 +36,9 @@ final class DJSession: ObservableObject {
     var room: DJRoom? { rooms.first { $0.id == selectedID } }
     var history: [DJEvent] { memory.events }
     @Published private(set) var modelAvailable = false
+    @Published private(set) var modelName = DJModelSource.appleName
+    /// Changes when the listener picks another model. Answers started before that are dropped.
+    @Published private(set) var modelRevision = 0
     @Published private(set) var libraryStatus: LibraryStatus = .disabled
     @Published private(set) var transportPending = false
     @Published private(set) var activity = "Connecting…"
@@ -49,6 +52,7 @@ final class DJSession: ObservableObject {
     let lan = LANPlayer()
     private let music = PhoneMusic()
     let dj: LocalDJ
+    let models: DJModels
     let performance: DJPerformance
     private var reconcileOnReturn = false
     private var hydration: Task<Void, Never>?
@@ -56,9 +60,28 @@ final class DJSession: ObservableObject {
     private var hydratedStatus: LibraryStatus?
 
     init() {
-        let model = LocalDJ()
+        let models = DJModels()
+        let model = LocalDJ(source: models.source)
+        self.models = models
         dj = model
         performance = DJPerformance(model: model)
+        modelName = model.modelName
+        models.onChange = { [weak self] interrupt in self?.applyModel(interrupt: interrupt) }
+    }
+
+    func chooseModel(_ choice: DJModelChoice) {
+        models.select(choice)
+    }
+
+    private func applyModel(interrupt: Bool) {
+        if interrupt {
+            // No turn continues on a model the listener didn't choose.
+            performance.interrupt()
+            modelRevision += 1
+        }
+        dj.source = models.source
+        modelName = dj.modelName
+        modelAvailable = dj.isAvailable
     }
     private var loaded = false
     private var sampling = false
@@ -245,6 +268,7 @@ final class DJSession: ObservableObject {
 
     func suspend() {
         performance.interrupt()
+        models.releaseMemory()
         reconcileOnReturn = true
         hydration?.cancel()
         hydratedRoom = nil

@@ -482,6 +482,32 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
     }
 
     @MainActor
+    func testSelectingGemmaDoesNotStartADownload() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launch()
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        app.buttons["Language model"].firstMatch.tap()
+        let choose = app.descendants(matching: .any)["Gemma 4 on this device"].firstMatch
+        XCTAssertTrue(choose.waitForExistence(timeout: 5))
+        choose.tap()
+        let download = app.buttons["Download Gemma 4"].firstMatch
+        XCTAssertTrue(download.waitForExistence(timeout: 5))
+        XCTAssertTrue(download.isEnabled)
+        XCTAssertFalse(app.buttons["Cancel and discard download"].exists)
+        let snap = XCTAttachment(screenshot: app.screenshot())
+        snap.name = "Gemma selection"
+        snap.lifetime = .keepAlways
+        add(snap)
+        app.descendants(matching: .any)["Apple Intelligence"].firstMatch.tap()
+        #else
+        throw XCTSkip("Does not modify model settings on a physical device")
+        #endif
+    }
+
+    @MainActor
     func testAirPlayRoutePickerIsAvailable() throws {
         let app = XCUIApplication()
         app.launch()

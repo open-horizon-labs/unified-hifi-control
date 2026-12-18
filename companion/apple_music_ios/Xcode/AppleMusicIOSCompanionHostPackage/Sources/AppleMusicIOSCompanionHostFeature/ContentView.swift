@@ -371,6 +371,7 @@ public struct ContentView: View {
                     LabeledContent("AirPlay output") { AirPlayRoutePicker().frame(width: 44, height: 44) }
                 }
                 Section {
+                    NavigationLink("Language model") { ModelSettingsView(session: session) }
                     NavigationLink("Listening preferences") { TasteView(session: session) }
                     NavigationLink("Listening history") { MemoryView(session: session) }
                     NavigationLink("DJ diagnostics") { DJDiagnostics(performance: session.performance) }

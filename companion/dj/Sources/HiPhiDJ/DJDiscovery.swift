@@ -61,7 +61,7 @@ extension DJSelection {
                         let choice = candidates[number - 1]
                         DJTrace.record("DJ choice", "Row \(number): \(choice.title) — \(choice.artist)")
                         return choice
-                    } catch is ContextOverflow {
+                    } catch is DJContextOverflow {
                         candidates = candidates.prefix(candidates.count / 2)
                         DJTrace.record("Model context full", "Shorter list: \(candidates.count)")
                     } catch let error as DJError {

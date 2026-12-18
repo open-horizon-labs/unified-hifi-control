@@ -324,7 +324,7 @@ struct TasteView: View {
             } footer: {
                 Text(session.modelAvailable
                      ? "The DJ uses these preferences unless you ask for something else."
-                     : "The DJ uses these preferences when Apple Intelligence is available. They don’t affect Mix or Search.")
+                     : "The DJ uses these preferences when a language model is available. They don’t affect Mix or Search.")
                 Text("To remove them, clear the text and tap Save.")
             }
         }

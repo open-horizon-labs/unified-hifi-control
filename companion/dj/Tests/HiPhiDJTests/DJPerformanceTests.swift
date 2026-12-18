@@ -162,7 +162,7 @@ final class DJPerformanceTests: XCTestCase {
         let model = LocalDJ(direct: { _ in DJChange() }, suggest: { _, _ in [] }, choose: { prompt in
             let rows = try JSONDecoder().decode([[String]].self, from: Data(prompt.utf8))
             sizes.append(rows.filter { Int($0[0]) != nil }.count)
-            if sizes.count == 1 { throw ContextOverflow() }
+            if sizes.count == 1 { throw DJContextOverflow() }
             throw DJError("Model unavailable")
         })
         let set = DJPerformance(model: model)
