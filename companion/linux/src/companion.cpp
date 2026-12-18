@@ -384,6 +384,7 @@ void Companion::refresh() {
         return;
     if (local() && !running())
         return restore();
+    emit refreshFavorite();
     if (running() && m_config.value("roon").toBool()) {
         const auto id = begin();
         if (id != m_request)

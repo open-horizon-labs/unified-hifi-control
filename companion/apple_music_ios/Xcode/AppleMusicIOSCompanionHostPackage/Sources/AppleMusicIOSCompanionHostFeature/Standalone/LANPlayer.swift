@@ -4,6 +4,12 @@ import PhoneBridge
 import Security
 import os
 
+struct TrackFavorite: Decodable, Equatable {
+    let profile: String
+    let favorite: Bool
+    let banned: Bool?
+}
+
 struct RoonConnection: Decodable, Equatable {
     enum State: String, Decodable { case connecting, authorizing, connected, offline }
     let state: State
@@ -138,6 +144,8 @@ final class LANPlayer: DJDiscoveryPlayer {
         let input = try JSONSerialization.data(withJSONObject: request)
         let queue: DispatchQueue
         switch request["op"] as? String {
+        case "favoriteCurrent" where request["action"] as? String == "status":
+            queue = Self.reads
         case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "discovery", "rooms", "libraryStatus", "history",
              "hqpStatus", "hqpProfiles":
             queue = Self.reads
@@ -177,6 +185,13 @@ final class LANPlayer: DJDiscoveryPlayer {
             message = "I couldn’t search this player. Check the connection and try again."
         case "discovery", "albums", "profiles":
             message = "I couldn’t open the Roon library. Check that Roon is connected."
+        case "favoriteCurrent":
+            if detail == "Choose a Roon profile in Library." || detail == "LMS Favorites only supports local tracks." ||
+                detail == "This track is banned in Roon." || detail.hasPrefix("The track changed.") { return DJError(detail) }
+            let player = (request["room"] as? String)?.hasPrefix("lms:") == true ? "LMS" : "Roon"
+            message = request["action"] as? String == "status"
+                ? "Couldn’t read \(player) Favorites."
+                : "Check \(player) Favorites. The player didn’t confirm the change."
         case "mark" where fromTool:
             message = "I couldn’t confirm the library change. Refresh from Roon before trying again."
         case "queue":
@@ -326,7 +341,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         _ = try await call(request, as: Empty.self)
     }
 
-    private func seekTrack(_ current: DJTrack?) throws -> [String: Any] {
+    private func recordingGuard(_ current: DJTrack?) throws -> [String: Any] {
         guard let current else { throw DJError("No track in this room.") }
         var track: [String: Any] = ["title": current.title, "artist": current.artist]
         track["album"] = current.album
@@ -337,7 +352,7 @@ final class LANPlayer: DJDiscoveryPlayer {
 
     func seek(_ seconds: Int, in room: DJRoom) async throws {
         _ = try await call(["op": "control", "room": room.id,
-                            "action": ["seek": ["seconds": seconds, "track": try seekTrack(room.current)]]], as: Empty.self)
+                            "action": ["seek": ["seconds": seconds, "track": try recordingGuard(room.current)]]], as: Empty.self)
     }
 
     func artwork(_ key: String, in room: DJRoom) async throws -> Data? {
@@ -389,6 +404,15 @@ final class LANPlayer: DJDiscoveryPlayer {
         _ = try await call(request, as: Empty.self)
     }
 
+    func favorite(in room: DJRoom, profile: String, action: RoonMark) async throws -> TrackFavorite {
+        guard let result = try await call(["op": "favoriteCurrent", "room": room.id, "profile": profile,
+                                           "track": try recordingGuard(room.current), "action": action.rawValue],
+                                          as: TrackFavorite.self) else {
+            throw DJError("Check Favorites in the player.")
+        }
+        return result
+    }
+
     func mark(in room: DJRoom, profile: String, item: String, shelf: RoonShelf, action: RoonMark) async throws -> RoonMarks {
         guard let result = try await call(["op": "mark", "room": room.id, "profile": profile, "id": item,
                                            "shelf": shelf.rawValue, "action": action.rawValue], as: RoonMarks.self)
@@ -422,7 +446,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         case let .control(control, value):
             var arguments: [String: Any] = ["action": control.rawValue]
             arguments["value"] = value
-            if control == .seek { arguments["track"] = try seekTrack(recording) }
+            if control == .seek { arguments["track"] = try recordingGuard(recording) }
             request = scope.request("hqpControl", arguments)
         }
         _ = try await call(request, as: Empty.self)

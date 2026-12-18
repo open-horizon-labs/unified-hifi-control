@@ -71,7 +71,7 @@ ApplicationWindow {
     readonly property bool canReadQueue: roomAvailable && track.canReadQueue === true
     readonly property bool canCue: localRunning && canSearch && track.canQueue === true
     readonly property bool canMix: localRunning && canSearch
-    readonly property bool canRate: localRunning && backend.canLike && !interviewing
+    readonly property bool canRate: localRunning && backend.canRate && !interviewing
     readonly property bool canBrowse: localRunning && ready && roonRoom
     readonly property bool canOpenProfile: localMode || backend.agentAvailable || backend.profile !== ""
     readonly property bool canSubmitModel: roomAvailable && chat && !interviewing
@@ -1490,42 +1490,58 @@ ApplicationWindow {
                         id: likeButton
                         objectName: "likeTrack"
                         Layout.minimumWidth: 36
+                        Layout.preferredWidth: win.narrow ? 36 : 140
                         Layout.maximumWidth: win.narrow ? 36 : 150
-                        leftPadding: win.narrow ? 0 : 10
-                        rightPadding: win.narrow ? 0 : 10
+                        readonly property bool compact: width < 122
+                        horizontalPadding: compact ? 0 : 10
+                        verticalPadding: compact ? 1 : 4
                         readonly property bool liked: backend.liked
-                        visible: backend.canLike
-                        text: liked ? qsTr("Liked in DJ") : qsTr("Like in DJ")
+                        readonly property string target: backend.likeProvider || "DJ"
+                        property string pressedRevision: ""
+                        property bool desired: false
+                        visible: backend.canRate
+                        enabled: backend.canLike
+                        text: backend.likePending ? qsTr("Checking %1…").arg(target)
+                            : backend.likeError !== "" ? qsTr("%1 Favorites").arg(target)
+                            : (liked ? qsTr("Unlike in %1") : qsTr("Like in %1")).arg(target)
                         Accessible.name: text
-                        Accessible.description: qsTr("Saved in DJ only, not in your music service")
+                        Accessible.description: backend.likeError || (target === "Roon"
+                            ? qsTr("Changes your Roon Favorites and DJ likes.")
+                            : target === "LMS" ? qsTr("Changes shared LMS Favorites and your DJ likes.")
+                            : qsTr("Only changes DJ likes on this computer."))
                         Accessible.checkable: true
                         Accessible.checked: liked
                         ToolTip.visible: hovered
                         ToolTip.delay: 550
                         ToolTip.text: Accessible.description
-                        onClicked: backend.setLiked(!liked, backend.trackRevision)
-                        contentItem: RowLayout {
-                            spacing: 6
-                            Item { Layout.fillWidth: win.narrow }
+                        onPressed: {
+                            pressedRevision = backend.likeRevision
+                            desired = !liked
+                        }
+                        onClicked: backend.setLiked(desired, pressedRevision)
+                        contentItem: GridLayout {
+                            columns: likeButton.compact ? 1 : 2
+                            rowSpacing: 0
+                            columnSpacing: 6
                             Glyph {
-                                Layout.alignment: Qt.AlignVCenter
+                                Layout.alignment: Qt.AlignCenter
                                 drawing: "M8 13.5 C3.5 10.5 2 8 2 6 A3 3 0 0 1 8 5 A3 3 0 0 1 14 6 C14 8 12.5 10.5 8 13.5 Z"
                                 stroke: likeButton.liked ? win.accent : win.ink
                                 fill: likeButton.liked ? win.accent : "transparent"
                                 opacity: likeButton.enabled ? 1 : 0.55
                             }
                             Copy {
-                                visible: !win.narrow
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: likeButton.text
-                                font: likeButton.font
+                                text: likeButton.compact ? likeButton.target : likeButton.text
+                                font.pixelSize: likeButton.compact ? 10 : likeButton.font.pixelSize
+                                font.weight: likeButton.font.weight
                                 opacity: likeButton.enabled ? 1 : 0.55
+                                horizontalAlignment: likeButton.compact ? Text.AlignHCenter : Text.AlignLeft
                                 verticalAlignment: Text.AlignVCenter
                                 elide: Text.ElideRight
                                 wrapMode: Text.NoWrap
                             }
-                            Item { Layout.fillWidth: win.narrow }
                         }
                     }
                     IconButton {
@@ -1632,6 +1648,17 @@ ApplicationWindow {
                         onClicked: win.togglePanel("queue")
                     }
                 }
+            }
+
+            MutedCopy {
+                visible: transportRow.visible && backend.likeError !== ""
+                Layout.fillWidth: true
+                text: backend.likeError
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                ToolTip.visible: errorHover.hovered && truncated
+                ToolTip.text: text
+                HoverHandler { id: errorHover }
             }
 
             RowLayout {

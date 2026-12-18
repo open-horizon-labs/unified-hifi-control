@@ -365,6 +365,15 @@ async fn check_browsing(
 ) {
     assert!(dispatch(engine,request(json!({"op":"mark","room":"roon:zone_fake_1","profile":"other","id":"guess","shelf":"listenLater","action":"add"}))).await.is_err());
     // An opt-in for a different core must not reveal profiles or disrupt ordinary playback.
+    let track = json!({"title":"Spring","artist":"Trio","album":"Seasons","duration":231});
+    let stale = companion_request(
+        engine,
+        json!({"op":"favoriteCurrent","room":"roon:zone_fake_1",
+        "action":"add","profile":"aa","track":track}),
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.to_string().contains("track changed"), "{stale}");
     assert!(dispatch(
         engine,
         request(json!({"op":"profiles", "room":"roon:zone_fake_1"}))

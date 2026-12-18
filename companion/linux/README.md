@@ -32,7 +32,9 @@ When the queue runs low, the DJ checks the pinned room's playback and queue befo
 
 Drag the volume slider and release to set the room’s level, or tap − and + for fine adjustments. Rapid taps combine into one change. The range, ceiling and step come from the room or its linked amplifier. Only you control volume, not the DJ agent. On the web, tap the album cover for track details and the list icon for the queue. **Ask about this track** answers without changing playback. **Conversation** opens the full exchange. Use the three dots beside the title to change rooms, edit your listening profile, reload the app, or end a session.
 
-**Next** skips the current track. The heart saves or removes a like in DJ, not in your music service. DJ remembers the title, artist and album across rooms and can share likes with the model. On the web, open the queue to see what’s playing next or ask about the current track without changing playback, steering or your taste profile.
+The heart shows where **Like** and **Unlike** apply, on Linux and in the browser. With a direct connection, it shows the current track’s status in **Roon** Favorites (choose a profile in **Library**, Ctrl+L, if asked) or shared **LMS** Favorites for local tracks. A confirmed change also updates DJ. If the service can’t confirm a change, refresh before trying again.
+
+**DJ** means local feedback only. This includes bridge connections, Roon without a writable library, and LMS streams. DJ remembers the title, artist and album across rooms and can share likes with the model. **Next** skips the track. Skipping, disliking, clearing feedback and clearing history never remove a favorite from your music service.
 
 Say or type **“Move playback to hqp”** to take the current queue to another Roon room, or move between two Music Assistant rooms. Use the room’s name and pause any playback there first. The bridge must support queue transfer. DJ keeps the conversation and follows the set only after the first room stops playing and the same recording is playing in the new room. Choosing a room manually just changes which room you control.
 

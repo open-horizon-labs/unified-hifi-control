@@ -347,6 +347,15 @@ impl Flags {
         }
     }
 
+    #[cfg(feature = "standalone")]
+    fn current_change(&self, enabled: bool) -> Result<Option<Mark>> {
+        ensure!(self.banned != Some(true), "This track is banned in Roon.");
+        let liked = self
+            .favorite
+            .context("Roon didn’t report this track’s favorite status.")?;
+        Ok((liked != enabled).then_some(if enabled { Mark::Favorite } else { Mark::Clear }))
+    }
+
     fn confirms(&self, before: &Self, state: Mark) -> bool {
         if state == Mark::Clear && self.banned.is_none() {
             // TrackLite may not declare IsBanned. Only a positive transition
@@ -369,6 +378,48 @@ fn track_args(pid: &[u8], oid: u64, state: Mark) -> Vec<u8> {
 
 fn album_state_args(pid: &[u8], links: &[u8], state: u32) -> Vec<u8> {
     Writer::new().sooid(pid).bytes(links).flex(state).finish()
+}
+
+#[cfg(feature = "standalone")]
+fn current_listener<'a>(g: &'a Graph, selected: &str) -> Result<&'a str> {
+    let listeners = profiles(g)?;
+    let choice = if selected.is_empty() {
+        match listeners.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
+    } else {
+        listeners
+            .into_iter()
+            .find(|p| p.field("ProfileId") == selected)
+    };
+    choice
+        .and_then(|p| p.field("ProfileId").as_str())
+        .context("Choose a Roon profile in Library.")
+}
+
+#[cfg(feature = "standalone")]
+pub(super) async fn current_favorite(
+    s: &mut Session,
+    selected: &str,
+    track: u64,
+    enabled: Option<bool>,
+) -> Result<Value> {
+    let id = current_listener(&s.graph, selected)?.to_owned();
+    let (_, pid) = profile(s, &id)?;
+    let obj = loaded(&s.graph, track, TRACK)?;
+    let flags = Flags::read(&s.graph, obj, &pid)?;
+    if let Some(want) = enabled {
+        if let Some(change) = flags.current_change(want)? {
+            let item = s.handle(track);
+            return marks(s, &id, item, Some(change)).await;
+        }
+    }
+    // An already-satisfied explicit add/remove needs no write or transition.
+    Ok(
+        json!({"status": if enabled.is_some() { "confirmed" } else { "observed" },
+              "profile_id":id, "favorite":flags.favorite, "banned":flags.banned}),
+    )
 }
 
 async fn marks(s: &mut Session, id: &str, item: Handle, state: Option<Mark>) -> Result<Value> {
@@ -847,6 +898,39 @@ mod tests {
         assert!(!after.confirms(&unknown, Mark::Clear));
         assert!(!unknown.confirms(&before, Mark::Clear));
         assert!(!banned.confirms(&before, Mark::Clear));
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn current_favorites_do_not_guess_a_listener_or_clear_a_ban() {
+        let mut g = Graph::default();
+        assert!(current_listener(&g, "").is_err());
+        g.objects
+            .insert(2, object(2, "Profile", json!({"ProfileId":"aa"})));
+        assert_eq!(current_listener(&g, "").unwrap(), "aa");
+        g.objects
+            .insert(3, object(3, "Profile", json!({"ProfileId":"bb"})));
+        assert!(current_listener(&g, "").is_err());
+        assert!(current_listener(&g, "cc").is_err());
+        assert_eq!(current_listener(&g, "bb").unwrap(), "bb");
+
+        let banned = Flags {
+            favorite: Some(false),
+            banned: Some(true),
+        };
+        assert!(banned.current_change(true).is_err());
+        assert!(banned.current_change(false).is_err());
+        let track = Flags {
+            favorite: Some(true),
+            banned: None,
+        };
+        assert_eq!(track.current_change(true).unwrap(), None);
+        assert_eq!(track.current_change(false).unwrap(), Some(Mark::Clear));
+        let unknown = Flags {
+            favorite: None,
+            banned: None,
+        };
+        assert!(unknown.current_change(true).is_err());
     }
 
     #[test]

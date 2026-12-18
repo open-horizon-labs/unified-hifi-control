@@ -4115,6 +4115,8 @@ impl LibraryAdapter for LmsAdapter {
             "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
             | "play_next_ref" => self.modes_content(operation, params).await,
             "now_playing" => self.recording_content(operation, params).await,
+            #[cfg(feature = "standalone")]
+            "current_favorite" => self.current_favorite(params).await,
             "collections_favorite_folders" => {
                 self.favorite_folders_content(operation, params).await
             }

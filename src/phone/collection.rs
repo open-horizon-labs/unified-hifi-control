@@ -1,13 +1,16 @@
 //! Profile-bound native library selections. These are not extension search/play IDs.
 use super::{payload, Shelf};
 use crate::{
+    adapters::roon::native::{playback, Request as NativeRequest},
     api::AppState,
+    bus::{runtime::CommandDeadlines, Zone},
     mcp::tools::library,
     music_actions::{self, domains},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -344,6 +347,79 @@ fn album_page(data: &Value, room: &str, profile: &str, shelf: Shelf, offset: u32
     }
     // Advance by provider rows, including other kinds such as performers.
     Ok(page(items, (end < total).then_some(end)))
+}
+
+/// Current-track Favorites never take a search hit or provider URL from the host.
+pub(super) async fn favorite_current(
+    state: &AppState,
+    zone: Zone,
+    profile: String,
+    track: Value,
+    action: Action,
+) -> Result<Value> {
+    let enabled = match action {
+        Action::Status => None,
+        Action::Add => Some(true),
+        Action::Remove => Some(false),
+        Action::Played => bail!("Favorites cannot be marked played."),
+    };
+    let room = &zone.zone_id;
+    let (data, listener) = if let Some(id) = room.strip_prefix("roon:") {
+        let gateway = state
+            .reliable_commands
+            .as_ref()
+            .context("Connect the Roon library first.")?;
+        let now = Instant::now();
+        let response = gateway
+            .request_roon_native(
+                &state.aggregator,
+                NativeRequest::Playback(playback::Action::CurrentFavorite {
+                    zone_id: id.into(),
+                    profile_id: profile.clone(),
+                    expected: Box::new(zone.now_playing.context("No track in this room.")?),
+                    enabled,
+                }),
+                CommandDeadlines {
+                    dispatch_by: now + Duration::from_secs(2),
+                    confirm_by: now + Duration::from_secs(20),
+                },
+            )
+            .await?;
+        (response.data, profile)
+    } else if room.starts_with("lms:") {
+        ensure!(
+            profile.is_empty() || profile == "server",
+            "LMS uses shared Favorites."
+        );
+        let data = state
+            .adapter_registry
+            .library_content(
+                "lms",
+                "current_favorite",
+                &json!({"zone_id":room, "track":track, "enabled":enabled}),
+            )
+            .await?;
+        (data, "server".to_owned())
+    } else {
+        bail!("This player doesn’t support Favorites.");
+    };
+    let owner = text(&data["profile_id"]).context("No Favorites profile was returned.")?;
+    ensure!(
+        listener.is_empty() || listener == owner,
+        "The Favorites profile changed."
+    );
+    let required = if enabled.is_some() {
+        "confirmed"
+    } else {
+        "observed"
+    };
+    ensure!(
+        data["status"] == required
+            && data["favorite"].is_boolean()
+            && enabled.is_none_or(|want| data["favorite"] == want && data["banned"] != true),
+        "Check Favorites in the player. I couldn’t confirm the change."
+    );
+    Ok(json!({"profile":owner, "favorite":data["favorite"], "banned":data["banned"]}))
 }
 
 pub(super) async fn mark(

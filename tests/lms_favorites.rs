@@ -53,6 +53,8 @@ struct Lyrion {
     dispatch_count: usize,
     duplicate_edition: bool,
     single_edition: bool,
+    #[cfg(feature = "standalone")]
+    current: Option<Value>,
 }
 
 async fn replay(
@@ -155,6 +157,13 @@ async fn replay(
                 server.queued = Some(text(2).to_owned());
             }
             json!({})
+        }
+        #[cfg(feature = "standalone")]
+        ("status", "-") if server.current.is_some() => {
+            assert_eq!(body["params"][0], PLAYER);
+            assert_eq!(position(2), 1);
+            json!({"mode":"play","player_connected":1,"playlist_cur_index":"7",
+                   "playlist_loop":[server.current.as_ref().unwrap()]})
         }
         ("status", _) => match &server.queued {
             Some(url) => {
@@ -269,6 +278,60 @@ impl Harness {
         assert_eq!(status, StatusCode::OK);
         body
     }
+}
+
+#[cfg(feature = "standalone")]
+#[tokio::test]
+async fn current_favorite_checks_the_live_slot_and_library_file_before_changing_lyrion() {
+    let h = Harness::start().await;
+    let row = json!({"playlist index":7,"id":"17","title":"Opening","artist":"Trio",
+                     "album":"Blue","url":TRACK,"duration":175.5});
+    let registry = &h.app.adapter_registry;
+    let favorite = |enabled: Option<bool>| async move {
+        registry
+            .library_content(
+                "lms",
+                "current_favorite",
+                &json!({
+                    "zone_id":ZONE,"enabled":enabled,
+                    "track":{"title":"Opening","artist":"Trio","album":"Blue","duration":175.5}
+                }),
+            )
+            .await
+    };
+    for (key, wrong) in [
+        ("playlist index", json!(0)),
+        ("url", json!(STATION)),
+        ("url", json!("file:///elsewhere.flac")),
+        ("id", json!(null)),
+        ("artist", json!("Other")),
+        ("album", json!("Deluxe")),
+        ("duration", json!(100)),
+    ] {
+        let mut changed = row.clone();
+        changed[key] = wrong;
+        h.server.lock().await.current = Some(changed);
+        let err = favorite(Some(true)).await.unwrap_err().to_string();
+        assert!(!err.contains("://"));
+        assert!(h.server.lock().await.favorites.is_empty());
+    }
+    h.server.lock().await.current = Some(row);
+    assert_eq!(favorite(None).await.unwrap()["favorite"], false);
+    for _ in 0..2 {
+        let receipt = favorite(Some(true)).await.unwrap();
+        assert_eq!(receipt["status"], "confirmed");
+        assert_eq!(receipt["favorite"], true);
+        assert!(!receipt.to_string().contains(TRACK));
+    }
+    assert_eq!(
+        h.server.lock().await.favorites,
+        [("Opening".to_owned(), TRACK.to_owned())]
+    );
+    h.server.lock().await.ignore_writes = true;
+    assert!(favorite(Some(false)).await.is_err());
+    h.server.lock().await.ignore_writes = false;
+    assert_eq!(favorite(Some(false)).await.unwrap()["favorite"], false);
+    assert!(h.server.lock().await.favorites.is_empty());
 }
 
 #[tokio::test]
