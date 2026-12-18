@@ -482,6 +482,13 @@ final class DJSession: ObservableObject {
         await sample()
     }
 
+    func pairHQPlayer(_ instance: String?, in source: DJRoom) async {
+        guard room?.id == source.id, room?.hqpTarget == source.hqpTarget, settings.hqplayer else { return }
+        await perform(instance == nil ? "Unpairing HQPlayer…" : "Pairing HQPlayer…") {
+            try await lan.pairHQPlayer(instance, in: source)
+        }
+    }
+
     func loadAmplifiers() async {
         await perform("Finding amplifiers…") { amplifiers = try await lan.inventory() }
     }

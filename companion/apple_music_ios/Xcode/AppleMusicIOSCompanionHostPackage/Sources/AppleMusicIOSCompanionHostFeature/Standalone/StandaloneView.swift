@@ -9,6 +9,8 @@ struct StandaloneView: View {
     @State private var showingLAN = false
     @State private var query = ""
     @State private var selection: SelectionMode?
+    @State private var hqp: HQPlayerRoute?
+    @State private var pairingNeeded = false
     @FocusState private var editing: Bool
     @FocusState private var composing: Bool
     private var listening: Bool { screen == .dj && session.room != nil }
@@ -33,6 +35,29 @@ struct StandaloneView: View {
                 if let room = session.room {
                     if screen == .controls {
                         ListeningDeck(session: session, room: room, find: nil).id(room.id)
+                        if session.settings.hqplayer && room.id != "applemusic:iphone" {
+                            Section {
+                                if let scope = HQPlayerScope(room) {
+                                    Button { hqp = HQPlayerRoute(scope: scope) } label: {
+                                        HStack {
+                                            Label("HQPlayer", systemImage: "waveform.path")
+                                            Spacer()
+                                            Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
+                                        }
+                                    }.accessibilityLabel("HQPlayer")
+                                } else if let direct = session.rooms.first(where: { $0.id.hasPrefix("hqplayer:") && $0.hqpTarget == $0.id }) {
+                                    Button("Pair HQPlayer", systemImage: "link") {
+                                        Task { await session.pairHQPlayer(direct.id, in: room) }
+                                    }.disabled(session.busy)
+                                } else {
+                                    Text("Waiting for HQPlayer at \(session.settings.hqpHost). Check the server and control port in Local network settings.")
+                                }
+                            } footer: {
+                                if room.hqpTarget == nil {
+                                    Text("Control \(session.settings.hqpHost) from \(room.name). Pairing doesn’t route audio.")
+                                }
+                            }
+                        }
                         if session.settings.devices && room.id != "applemusic:iphone" {
                             Section {
                                 NavigationLink("Amplifier") { AmplifierView(session: session) }
@@ -104,7 +129,13 @@ struct StandaloneView: View {
             .hiPhiSurface()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if listening, let room = session.room, room.canSearch {
-                    DJRequestBar(session: session, discover: discover, focused: $composing).id(room.id)
+                    DJRequestBar(session: session, discover: discover, askHQPlayer: { request in
+                        if let scope = HQPlayerScope(room) {
+                            hqp = HQPlayerRoute(scope: scope, question: request)
+                        } else {
+                            pairingNeeded = true
+                        }
+                    }, focused: $composing).id(room.id)
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -150,13 +181,29 @@ struct StandaloneView: View {
                         Button("Search music", systemImage: "magnifyingglass") { discover("", .search) }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if listening, let room = session.room, let scope = HQPlayerScope(room) {
+                        Button("HQPlayer", systemImage: "waveform.path") { hqp = HQPlayerRoute(scope: scope) }
+                    }
                     Button("Local network settings", systemImage: "slider.horizontal.3") { showingLAN = true }
                         .disabled(session.busy)
                 }
             }
             .sheet(isPresented: $showingLAN) { LANSettingsView(session: session) }
+            .navigationDestination(item: $hqp) { route in
+                HQPlayerPane(session: session, route: route)
+            }
+            .alert("HQPlayer isn’t paired", isPresented: $pairingNeeded) {
+                Button("Local network settings") { showingLAN = true }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Connect HQPlayer, then select Pair HQPlayer in Controls for this room.")
+            }
+            .onChange(of: session.room?.hqpTarget) { _, target in
+                if hqp?.scope.target != target { hqp = nil }
+            }
             .onChange(of: session.selectedID) { _, _ in
+                hqp = nil
                 query = ""
                 selection = nil
             }

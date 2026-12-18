@@ -30,6 +30,32 @@ import AppleMusicIOSCompanion
     #expect(result.error?.code == "queue_visibility_unavailable")
 }
 
+@Test func hqpWebCredentialsAreOptionalAndNeverFollowAnEndpointChange() throws {
+    var settings = LANSettings()
+    settings.hqplayer = true
+    settings.hqpHost = "studio.local"
+    let saved = try JSONEncoder().encode(settings)
+    var restored = try JSONDecoder().decode(LANSettings.self, from: saved)
+    #expect(try restored.configuration()["hqpUsername"] == nil)
+    restored.hqpWebPort = "8999"
+    restored.hqpUsername = "owner"
+    restored.hqpPassword = "test-pass"
+    let config = try restored.configuration()
+    #expect(config["hqpWebPort"] as? UInt16 == 8999)
+    #expect(config["hqpUsername"] as? String == "owner")
+    #expect(config["hqpPassword"] as? String == "test-pass")
+    var host = restored, nativePort = restored, webPort = restored
+    host.hqpHost = "elsewhere.local"
+    nativePort.hqpPort = "9876"
+    webPort.hqpWebPort = "9876"
+    for other in [host, nativePort, webPort] {
+        #expect(try other.configuration()["hqpUsername"] == nil)
+        #expect(try other.configuration()["hqpPassword"] == nil)
+    }
+    restored.hqpWebPort = "0"
+    #expect(throws: (any Error).self) { try restored.configuration() }
+}
+
 @Test func automaticRoonUsesAdvertisedPortWithoutPersistingTheAddress() throws {
     var settings = LANSettings()
     settings.roon = true

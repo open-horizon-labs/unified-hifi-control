@@ -128,11 +128,13 @@ struct DJDirection: View {
 struct DJRequestBar: View {
     @ObservedObject var session: DJSession
     let discover: (String, SelectionMode) -> Void
+    let askHQPlayer: (String) -> Void
     @State private var speech = DJDictation()
     @State private var text = ""
     @FocusState.Binding var focused: Bool
     @Environment(\.scenePhase) private var phase
     private var term: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var addressesHQPlayer: Bool { term.contains(#/(?i)\bhq\s*(?:player|p)\b/#) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -166,9 +168,13 @@ struct DJRequestBar: View {
                         .foregroundStyle(.secondary).frame(width: 44, height: 44)
                     Button("Send request", systemImage: "arrow.up.circle.fill") { send() }
                         .font(.title).frame(width: 44, height: 44).disabled(session.busy)
-                        .accessibilityHint(session.modelAvailable ? "Plays now. Touch and hold for a preview." : "Searches this player’s catalog.")
+                        .accessibilityHint(addressesHQPlayer ? "Opens HQPlayer for review." :
+                            session.modelAvailable ? "Plays now. Touch and hold for a preview." : "Searches this player’s catalog.")
                         .contextMenu {
-                            if session.modelAvailable {
+                            if session.room?.hqpTarget != nil {
+                                Button("Ask about HQPlayer", systemImage: "waveform.path") { sendToHQPlayer() }
+                            }
+                            if session.modelAvailable && !addressesHQPlayer {
                                 Button("Preview without playing", systemImage: "music.note.list") { send(preview: true) }
                             }
                         }
@@ -205,8 +211,15 @@ struct DJRequestBar: View {
         }
     }
 
+    private func sendToHQPlayer() {
+        focused = false
+        askHQPlayer(term)
+        if session.room?.hqpTarget != nil { text = "" }
+    }
+
     private func send(preview: Bool = false) {
         guard !term.isEmpty, !session.busy else { return }
+        if addressesHQPlayer { sendToHQPlayer(); return }
         focused = false
         if session.modelAvailable { session.requestMusic(term, preview: preview) }
         else { discover(term, .search) }

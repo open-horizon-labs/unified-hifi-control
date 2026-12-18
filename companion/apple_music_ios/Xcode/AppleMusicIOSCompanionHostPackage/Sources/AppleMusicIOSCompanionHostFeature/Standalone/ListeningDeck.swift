@@ -12,7 +12,6 @@ struct ListeningDeck: View {
     @State private var panel: DeckPanel?
     @State private var cover: UIImage?
     @State private var coverKey: String?
-    @State private var target: Double?
     @State private var scrub: Double?
 
     private enum DeckPanel: String, Identifiable {
@@ -80,7 +79,9 @@ struct ListeningDeck: View {
                 if let level = session.volumeBatch.projectedVolume(in: room),
                    let low = room.volumeMin, let high = room.volumeMax, let step = room.volumeStep,
                    high > low, step > 0 {
-                    volume(level: level, range: low...high, step: step)
+                    RoomVolumeBar(level: level, range: low...high, step: step, scale: room.volumeScale, setLevel: nil) {
+                        session.adjust($0, in: room)
+                    }.id(room.outputID)
                 }
             }
             .padding(.vertical, find == nil ? 6 : 0)
@@ -109,7 +110,6 @@ struct ListeningDeck: View {
         } header: {
             if find == nil { Text(room.playing ? "Now playing" : (room.current == nil ? "Listen" : "Paused")) }
         }
-        .onChange(of: room.outputID) { _, _ in target = nil }
         .onChange(of: room.current) { _, _ in scrub = nil }
         .task(id: room.current?.artworkKey) { await loadCover() }
     }
@@ -189,32 +189,6 @@ struct ListeningDeck: View {
         }
     }
 
-    private func volume(level: Double, range: ClosedRange<Double>, step: Double) -> some View {
-        let unit = room.volumeScale == "decibel" ? " dB" : (room.volumeScale == "percentage" ? "%" : "")
-        let value = (target ?? level).formatted(.number.precision(.fractionLength(0...2))) + unit
-        return HStack(spacing: 6) {
-            changeVolume(-1)
-            Slider(value: Binding(get: { target ?? level }, set: { target = $0 }), in: range, step: step) { active in
-                if !active, let destination = target {
-                    session.adjust(Int(((destination - level) / step).rounded()), in: room)
-                    target = nil
-                }
-            }
-            .accessibilityLabel("Volume").accessibilityValue(value)
-            .accessibilityAdjustableAction { direction in session.adjust(direction == .increment ? 1 : -1, in: room) }
-            changeVolume(1)
-            Text(value).font(.subheadline.monospacedDigit()).fixedSize().accessibilityHidden(true)
-        }
-    }
-
-    private func changeVolume(_ delta: Int) -> some View {
-        Button { session.adjust(delta, in: room) } label: {
-            Label(delta > 0 ? "Volume up" : "Volume down", systemImage: delta > 0 ? "plus" : "minus")
-                .labelStyle(.iconOnly).font(.headline).frame(width: 44, height: 44).contentShape(Rectangle())
-        }
-        .buttonRepeatBehavior(.enabled)
-    }
-
     private func icon(_ name: String, _ symbol: String, _ font: Font) -> some View {
         Label(name, systemImage: symbol).labelStyle(.iconOnly).font(font)
             .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
@@ -223,6 +197,43 @@ struct ListeningDeck: View {
     private func transport(_ action: DJAction, _ name: String, _ symbol: String, _ font: Font = .title2) -> some View {
         Button { Task { await session.control(action) } } label: { icon(name, symbol, font) }
             .disabled(session.transportPending || (!room.canSkip && (action == .previous || action == .next)))
+    }
+}
+
+struct RoomVolumeBar: View {
+    let level: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let scale: String?
+    let setLevel: ((Double) -> Void)?
+    let adjust: (Int) -> Void
+    @State private var target: Double?
+
+    var body: some View {
+        let unit = scale == "decibel" ? " dB" : (scale == "percentage" ? "%" : "")
+        let value = (target ?? level).formatted(.number.precision(.fractionLength(0...2))) + unit
+        return HStack(spacing: 6) {
+            changeVolume(-1)
+            Slider(value: Binding(get: { target ?? level }, set: { target = $0 }), in: range, step: step) { active in
+                if !active, let destination = target {
+                    if let setLevel { setLevel(destination) }
+                    else { adjust(Int(((destination - level) / step).rounded())) }
+                    target = nil
+                }
+            }
+            .accessibilityLabel("Volume").accessibilityValue(value)
+            .accessibilityAdjustableAction { direction in adjust(direction == .increment ? 1 : -1) }
+            changeVolume(1)
+            Text(value).font(.subheadline.monospacedDigit()).fixedSize().accessibilityHidden(true)
+        }
+    }
+
+    private func changeVolume(_ delta: Int) -> some View {
+        Button { adjust(delta) } label: {
+            Label(delta > 0 ? "Volume up" : "Volume down", systemImage: delta > 0 ? "plus" : "minus")
+                .labelStyle(.iconOnly).font(.headline).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonRepeatBehavior(.enabled)
     }
 }
 

@@ -33,7 +33,10 @@ struct LANSettingsView: View {
         }
         if draft.lms && draft.lmsHost.isEmpty { return false }
         if draft.musicAssistant && draft.maHost.isEmpty { return false }
-        if draft.hqplayer && draft.hqpHost.isEmpty { return false }
+        if draft.hqplayer {
+            if draft.hqpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+            if (draft.hqpUsername ?? "").isEmpty != (draft.hqpPassword ?? "").isEmpty { return false }
+        }
         return draft.roon || draft.hasOtherPlayers
     }
 
@@ -101,7 +104,37 @@ struct LANSettingsView: View {
                 }
                 Section {
                     Toggle("HQPlayer", isOn: $draft.hqplayer)
-                    if draft.hqplayer { address(host: $draft.hqpHost, port: $draft.hqpPort) }
+                    if draft.hqplayer {
+                        LabeledContent("Server") {
+                            TextField("HQPlayer host", text: $draft.hqpHost, prompt: Text("Host or IP address"))
+                                .accessibilityIdentifier("HQPlayer host")
+                                .keyboardType(.URL).multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("Control port") {
+                            TextField("HQPlayer port", text: $draft.hqpPort)
+                                .accessibilityIdentifier("HQPlayer port")
+                                .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                        }
+                        DisclosureGroup("Web access for profiles") {
+                            LabeledContent("Web port") {
+                                TextField("HQPlayer web port", text: Binding(
+                                    get: { draft.hqpWebPort ?? "8088" }, set: { draft.hqpWebPort = $0 }))
+                                    .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                            }
+                            TextField("Username", text: Binding(
+                                get: { draft.hqpUsername ?? "" }, set: { draft.hqpUsername = $0 }))
+                                .textContentType(.username)
+                            SecureField("Password", text: Binding(
+                                get: { draft.hqpPassword ?? "" }, set: { draft.hqpPassword = $0 }))
+                                .textContentType(.password)
+                            Text("Use your HQPlayer Embedded login on a trusted network. Changing the server or either port clears the login.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: {
+                    if draft.hqplayer {
+                        Text("Pin a room and choose Pair HQPlayer in Controls. Pairing doesn’t change the audio route.")
+                    }
                 }
                 if session.lanEnabled {
                     Section {

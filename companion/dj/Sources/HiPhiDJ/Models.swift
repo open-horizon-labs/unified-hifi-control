@@ -18,12 +18,14 @@ public struct DJRoom: Identifiable, Equatable, Codable, Sendable {
     public let canSearch: Bool
     public let canQueue: Bool
     public let canSkip: Bool
+    /// Direct HQPlayer zone ID for this room. A display name never establishes a pairing.
+    public let hqpTarget: String?
 
     public init(id: String, name: String, provider: String, playing: Bool, current: DJTrack?,
                 volume: Double?, volumeScale: String? = nil, volumeMin: Double? = nil,
                 volumeMax: Double? = nil, volumeStep: Double? = nil, outputID: String? = nil,
                 seekPosition: Double? = nil, canSeek: Bool = false, canReadQueue: Bool = false,
-                canSearch: Bool, canQueue: Bool, canSkip: Bool = true) {
+                canSearch: Bool, canQueue: Bool, canSkip: Bool = true, hqpTarget: String? = nil) {
         self.id = id
         self.name = name
         self.provider = provider
@@ -41,6 +43,7 @@ public struct DJRoom: Identifiable, Equatable, Codable, Sendable {
         self.canSearch = canSearch
         self.canQueue = canQueue
         self.canSkip = canSkip
+        self.hqpTarget = hqpTarget
     }
 }
 

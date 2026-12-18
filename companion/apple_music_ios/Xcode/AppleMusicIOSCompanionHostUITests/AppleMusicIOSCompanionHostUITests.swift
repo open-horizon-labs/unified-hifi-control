@@ -214,7 +214,7 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
 
     #if targetEnvironment(simulator)
     @MainActor
-    private func connectToLoopback(_ app: XCUIApplication, port: UInt16) {
+    private func connectToLoopback(_ app: XCUIApplication, port: UInt16, hqpPort: UInt16? = nil) {
         app.buttons["Connect local players"].tap()
         app.switches["Roon"].firstMatch.switches.firstMatch.tap()
         app.switches["Enter address manually"].firstMatch.switches.firstMatch.tap()
@@ -226,6 +226,18 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         field.doubleTap()
         field.typeText(String(port))
         XCTAssertEqual(field.value as? String, String(port))
+        if let hqpPort {
+            app.swipeUp()
+            app.switches["HQPlayer"].firstMatch.switches.firstMatch.tap()
+            app.swipeUp()
+            let host = app.textFields["HQPlayer host"]
+            host.tap()
+            host.typeText("127.0.0.1")
+            let portField = app.textFields["HQPlayer port"]
+            portField.doubleTap()
+            portField.typeText(String(hqpPort))
+            XCTAssertEqual(portField.value as? String, String(hqpPort))
+        }
         app.buttons["Connect"].tap()
     }
 
@@ -330,6 +342,69 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.navigationBars.buttons["Local network settings"].firstMatch.tap()
         XCTAssertTrue(app.textFields["Server"].waitForExistence(timeout: 5))
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+    }
+
+    @MainActor
+    func testHQPlayerPairingAndVerifiedControl() throws {
+        let core = try ApprovalServer(cover: UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20)).pngData { _ in })
+        let changed = expectation(description: "HQPlayer received SetConvolution")
+        let hqp = try LoopbackHQPlayer(changed: changed)
+        defer { core.listener.cancel(); hqp.listener.cancel() }
+        let roonReady = expectation(description: "Roon listening")
+        let hqpReady = expectation(description: "HQPlayer listening")
+        core.start(ready: roonReady)
+        hqp.start(ready: hqpReady)
+        wait(for: [roonReady, hqpReady], timeout: 5)
+        let app = XCUIApplication()
+        app.launch()
+        connectToLoopback(app, port: try XCTUnwrap(core.listener.port).rawValue,
+                          hqpPort: try XCTUnwrap(hqp.listener.port).rawValue)
+        let study = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Study'")).firstMatch
+        XCTAssertTrue(study.waitForExistence(timeout: 12))
+        study.tap()
+        app.buttons["Controls"].firstMatch.tap()
+        let pair = app.buttons["Pair HQPlayer"]
+        XCTAssertTrue(pair.waitForExistence(timeout: 10), "HQPlayer commands received: \(hqp.commands)")
+        XCTAssertFalse(app.buttons["HQPlayer"].exists)
+        pair.tap()
+        let pane = app.buttons["HQPlayer"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        app.buttons["DJ"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars.buttons["HQPlayer"].firstMatch.waitForExistence(timeout: 5))
+        let request = app.descendants(matching: .any).matching(identifier: "Music request").firstMatch
+        request.tap()
+        request.typeText("Which HQPlayer filter is active?")
+        app.buttons["Send request"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["HQPlayer"].waitForExistence(timeout: 8))
+        app.buttons["Controls"].firstMatch.tap()
+        pane.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'poly-sinc-lp'")).firstMatch.waitForExistence(timeout: 12))
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        capture("HQPlayer pipeline")
+        app.buttons["Ask another model"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Share settings"].firstMatch.waitForExistence(timeout: 5))
+        capture("HQPlayer external model")
+        app.buttons["Done"].firstMatch.tap()
+        let convolution = app.switches["Convolution"].firstMatch
+        if !convolution.isHittable { app.swipeUp() }
+        convolution.switches.firstMatch.tap()
+        wait(for: [changed], timeout: 10)
+        let confirmed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1'"), object: convolution)
+        wait(for: [confirmed], timeout: 10)
+        capture("HQPlayer processing")
+        app.swipeUp()
+        app.buttons["Unpair HQPlayer"].tap()
+        XCTAssertTrue(pair.waitForExistence(timeout: 6))
+        XCTAssertFalse(pane.exists)
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
         app.swipeUp()
         app.buttons["Disconnect local players"].tap()
         app.alerts.buttons["Disconnect"].tap()

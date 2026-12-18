@@ -24,7 +24,18 @@ struct LANSettings: Codable, Equatable {
     var roonServerID: String?
     var roonCoreID = "", roonBrokerID = ""
     var roonHost = "", roonPort = "9330", lmsHost = "", lmsPort = "9000", lmsUser = "", lmsPassword = ""
-    var maHost = "", maPort = "8095", maToken = "", hqpHost = "", hqpPort = "4321"
+    var maHost = "", maPort = "8095", maToken = ""
+    var hqpHost = "" { didSet { if oldValue != hqpHost { forgetWebLogin() } } }
+    var hqpPort = "4321" { didSet { if oldValue != hqpPort { forgetWebLogin() } } }
+    // Optional so existing Keychain entries still decode.
+    var hqpWebPort: String? { didSet { if oldValue != hqpWebPort { forgetWebLogin() } } }
+    var hqpUsername: String?
+    var hqpPassword: String?
+
+    private mutating func forgetWebLogin() {
+        hqpUsername = nil
+        hqpPassword = nil
+    }
 
     var hasOtherPlayers: Bool { lms || musicAssistant || openhome || upnp || hqplayer || devices }
 
@@ -46,6 +57,17 @@ struct LANSettings: Codable, Equatable {
             }
             object[key] = port
         }
+        if hqplayer {
+            guard let port = UInt16(hqpWebPort ?? "8088"), port > 0 else {
+                throw DJError("Enter an HQPlayer web port between 1 and 65535.")
+            }
+            object["hqpWebPort"] = port
+        }
+        if !hqplayer || (hqpUsername ?? "").isEmpty {
+            object.removeValue(forKey: "hqpUsername")
+            object.removeValue(forKey: "hqpPassword")
+        }
+        if !hqplayer { object.removeValue(forKey: "hqpWebPort") }
         if let server, roon, roonHost.isEmpty, server.id == roonServerID {
             object["roonHost"] = server.host
             object["roonPort"] = Int(server.port)
@@ -115,7 +137,8 @@ final class LANPlayer: DJDiscoveryPlayer {
         let input = try JSONSerialization.data(withJSONObject: request)
         let queue: DispatchQueue
         switch request["op"] as? String {
-        case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "discovery", "rooms", "libraryStatus", "history":
+        case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "discovery", "rooms", "libraryStatus", "history",
+             "hqpStatus", "hqpProfiles":
             queue = Self.reads
         default: queue = Self.worker
         }
@@ -303,6 +326,37 @@ final class LANPlayer: DJDiscoveryPlayer {
                                            "shelf": shelf.rawValue, "action": action.rawValue], as: RoonMarks.self)
             else { throw DJError("Roon didn’t confirm the change.") }
         return result
+    }
+
+    func pairHQPlayer(_ instance: String?, in room: DJRoom) async throws {
+        var request: [String: Any] = ["op": "hqpLink", "room": room.id, "instance": instance ?? NSNull() as Any]
+        request["target"] = room.hqpTarget
+        _ = try await call(request, as: Empty.self)
+    }
+
+    func hqpStatus(_ scope: HQPlayerScope) async throws -> HQPlayerSnapshot {
+        guard let snapshot = try await call(scope.request("hqpStatus"), as: HQPlayerSnapshot.self),
+              snapshot.room.id == scope.target else { throw DJError("Refresh to reconnect to HQPlayer.") }
+        return snapshot
+    }
+
+    func hqpProfiles(_ scope: HQPlayerScope) async throws -> [String] {
+        try await call(scope.request("hqpProfiles"), as: [String].self) ?? []
+    }
+
+    func applyHQPlayer(_ action: HQPlayerAction, in scope: HQPlayerScope) async throws {
+        let request: [String: Any]
+        switch action {
+        case let .set(setting, value):
+            request = scope.request("hqpSet", ["setting": setting.rawValue, "value": value])
+        case let .load(name):
+            request = scope.request("hqpLoad", ["profile": name])
+        case let .control(control, value):
+            var arguments: [String: Any] = ["action": control.rawValue]
+            arguments["value"] = value
+            request = scope.request("hqpControl", arguments)
+        }
+        _ = try await call(request, as: Empty.self)
     }
 
     func inventory() async throws -> Amplifiers {

@@ -42,6 +42,23 @@ choose **Library**, then choose a Roon profile. Browse **Favorites**, **Listen L
 play, queue, add or remove a favorite. Albums can also be added to Listen Later,
 marked played or unplayed, and removed. DJ feedback is local, not a Roon favorite.
 
+For HQPlayer, enter the server and control port in **Local network settings**.
+Pin the source room, then choose **Controls → Pair HQPlayer**. This adds a
+control panel, not an audio route. Pinning HQPlayer itself opens the same
+controls without pairing. Open **HQPlayer** from Controls or the waveform
+button on DJ to see the running signal, choose processing settings, or
+control playback and volume directly. Mute sets the minimum volume; raise
+it explicitly to listen again. For saved profiles, add the HQPlayer Embedded
+web login on a trusted LAN. Loading a profile restarts HQPlayer.
+
+On devices with Apple Intelligence available, ask in the panel or mention
+“HQPlayer” in a DJ request. The assistant can read the settings and propose
+a change. Tap the proposed action to apply it to that room. The panel
+checks the pairing and available choices again before sending the command.
+To use a different assistant, tap **Share** in HQPlayer. Choose where to
+send the settings and profile names, then paste its suggested JSON back
+into the same panel for review. This works without Apple Intelligence.
+
 Tap the cover for recording details, **Lyrics** for available Roon lyrics,
 or **Queue** to see what the player reports. Tap or hold volume controls
 or release the slider to change the room’s level. Set your taste in
