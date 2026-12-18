@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::{
     ffi::{c_char, CStr, CString},
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 use tokio::runtime::{Builder, Runtime};
 use unified_hifi_control::{
@@ -13,7 +13,7 @@ use unified_hifi_control::{
 };
 
 struct Session {
-    engine: StandaloneEngine,
+    engine: Arc<StandaloneEngine>,
     runtime: Runtime,
 }
 
@@ -42,15 +42,21 @@ fn run(bytes: &[u8]) -> Result<Value> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            let engine = runtime.block_on(StandaloneEngine::start(config))?;
+            let engine = runtime.block_on(runtime.spawn(StandaloneEngine::start(config)))??;
             let status = json!({"roonIssue": engine.roon_issue});
-            *active = Some(Session { engine, runtime });
+            *active = Some(Session {
+                engine: Arc::new(engine),
+                runtime,
+            });
             Ok(status)
         }
         Some("stop") => {
-            if let Some(session) = SESSION.write().map_err(|_| unavailable())?.take() {
-                session.runtime.block_on(session.engine.shutdown());
-                session.runtime.shutdown_background();
+            let mut active = SESSION.write().map_err(|_| unavailable())?;
+            if let Some(Session { runtime, engine }) = active.take() {
+                // Every request holds the read guard until its worker has finished.
+                let engine = Arc::try_unwrap(engine).map_err(|_| unavailable())?;
+                runtime.block_on(runtime.spawn(engine.shutdown()))?;
+                runtime.shutdown_background();
             }
             Ok(Value::Null)
         }
@@ -59,10 +65,14 @@ fn run(bytes: &[u8]) -> Result<Value> {
             let session = active
                 .as_ref()
                 .ok_or_else(|| anyhow!("Connect your local players first."))?;
-            session.runtime.block_on(phone::dispatch(
-                &session.engine,
-                serde_json::from_value(request)?,
-            ))
+            // block_on polls its argument on the calling thread. The full command
+            // tree can overflow a GCD stack, so only poll the join handle here.
+            let request = serde_json::from_value(request)?;
+            let engine = Arc::clone(&session.engine);
+            let job = session
+                .runtime
+                .spawn(async move { phone::dispatch(&engine, request).await });
+            session.runtime.block_on(job)?
         }
     }
 }
