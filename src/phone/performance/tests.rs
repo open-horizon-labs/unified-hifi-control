@@ -18,6 +18,8 @@ enum Mode {
     Foreign,
     /// The interfering row is removed after the first proof read.
     TransientForeign,
+    /// Roon applied the action, but its browse reply opened another list.
+    MenuAfterWrite,
     Fail,
 }
 
@@ -214,7 +216,7 @@ impl Player for Fake {
         match w.mode {
             Mode::Fail => bail!("The player refused the request."),
             Mode::Foreign | Mode::TransientForeign => w.upcoming.push(row("Intruder", "Z")),
-            Mode::Apply => {}
+            Mode::Apply | Mode::MenuAfterWrite => {}
         }
         let target = w
             .catalog
@@ -249,6 +251,9 @@ impl Player for Fake {
                 rows.append(&mut w.upcoming);
             }
             w.upcoming = rows;
+        }
+        if w.mode == Mode::MenuAfterWrite {
+            bail!("Roon returned another menu instead of invoking the action.");
         }
         Ok(())
     }
@@ -374,6 +379,81 @@ async fn clearing_taste_while_idle_changes_the_next_mix_refill() {
 }
 
 #[tokio::test]
+async fn requested_artist_constrains_the_opener_and_each_refill() {
+    let fake = Fake::new(room("lms:p"));
+    fake.with(|w| {
+        w.mix = vec![
+            track("lms:p", "1", "Queen", "Unrelated"),
+            track("lms:p", "2", "Somebody to Love", "Queen"),
+            track("lms:p", "3", "Killer Queen", "Covers"),
+            track("lms:p", "4", "Under Pressure", "Queen & David Bowie"),
+            track("lms:p", "5", "Queen of Hearts", "Juice Newton"),
+            track("lms:p", "6", "Bicycle Race", "Queen"),
+        ];
+    });
+    let perf = perf();
+    let first = cue(
+        &perf,
+        &fake,
+        json!({
+            "room":"lms:p", "action":"surprise", "query":"Queen", "requiredArtist":"Queen"
+        }),
+    )
+    .await;
+    assert_eq!(first["tracks"][0]["title"], "Somebody to Love", "{first}");
+    assert_eq!(fake.titles(), ["Under Pressure"]);
+    fake.advance();
+    cue(&perf, &fake, json!({"room":"lms:p","action":"observe"})).await;
+    assert_eq!(fake.titles(), ["Bicycle Race"]);
+}
+
+#[tokio::test]
+async fn artist_and_theme_both_constrain_the_set_even_when_search_matches_loosely() {
+    let fake = Fake::new(room("roon:z"));
+    fake.with(|w| {
+        w.mix = vec![
+            track("roon:z", "1", "Christmas", "POLKADOT STINGRAY"),
+            track("roon:z", "2", "Fields of Gold", "Sting"),
+            track("roon:z", "3", "Christmas at Sea", "Sting, Mary Macmaster"),
+            track("roon:z", "4", "Every Breath You Take", "Sting"),
+            track(
+                "roon:z",
+                "5",
+                "Silent Night (Christmas Is Coming)",
+                "Sting, Shaggy",
+            ),
+        ];
+        w.search = w.mix.clone();
+    });
+    let perf = perf();
+    let preview = cue(
+        &perf,
+        &fake,
+        json!({
+            "room":"roon:z", "action":"preview", "query":"Sting Christmas", "requiredArtist":"Sting"
+        }),
+    )
+    .await;
+    assert!(fake.writes().is_empty());
+    let first = cue(
+        &perf,
+        &fake,
+        json!({
+            "room":"roon:z", "action":"surprise", "query":"Sting Christmas", "requiredArtist":"Sting"
+        }),
+    )
+    .await;
+    assert_eq!(first["tracks"][0]["title"], "Christmas at Sea", "{first}");
+    assert_eq!(fake.titles(), ["Silent Night (Christmas Is Coming)"]);
+    assert_eq!(preview["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["tracks"][0]["title"], first["tracks"][0]["title"]);
+    assert_eq!(preview["tracks"][1]["title"], first["next"]["title"]);
+    fake.advance();
+    cue(&perf, &fake, json!({"room":"roon:z","action":"observe"})).await;
+    assert!(fake.titles().is_empty());
+}
+
+#[tokio::test]
 async fn observe_refills_after_a_natural_advance_and_lets_go_after_a_foreign_change() {
     let fake = library_room();
     fake.with(|w| w.library.push(track("roon:z", "6", "Third", "E")));
@@ -389,6 +469,7 @@ async fn observe_refills_after_a_natural_advance_and_lets_go_after_a_foreign_cha
     assert_eq!(fake.writes().len(), 3, "{refill}");
     assert!(fake.writes()[2].1);
     assert_eq!(refill["active"], true);
+    assert_eq!(refill["receipt"], "queued");
     fake.advance();
     // The listener started something else: the DJ stops without touching the queue.
     fake.with(|w| w.room.current = Some(row("Their pick", "Y")));
@@ -417,6 +498,7 @@ async fn a_pause_ends_the_set_and_an_exhausted_library_says_so() {
     fake.advance();
     let done = cue(&perf, &fake, json!({"room":"roon:z","action":"observe"})).await;
     assert_eq!(done["active"], false);
+    assert_eq!(done["receipt"], "finished");
     assert!(
         done["notice"].as_str().unwrap().contains("No more matches"),
         "{done}"
@@ -508,6 +590,42 @@ async fn after_current_asks_first_and_accept_refuses_a_changed_queue() {
 }
 
 #[tokio::test]
+async fn model_cues_cannot_adopt_a_queue_edited_while_thinking() {
+    for action in ["play", "surprise"] {
+        let fake = library_room();
+        let perf = perf();
+        let snapshot = json!({"room":"roon:z","action":"snapshot"});
+        let guard = cue(&perf, &fake, snapshot.clone()).await["guard"].clone();
+        let mut request = json!({
+            "room":"roon:z", "action":action, "guard":guard,
+            "tracks":[track("roon:z","4","Fresh","C")]
+        });
+        fake.with(|w| w.upcoming.push(row("My choice", "Me")));
+        let refused = cue(&perf, &fake, request.clone()).await;
+        assert!(
+            refused["notice"].as_str().unwrap().contains("changed"),
+            "{refused}"
+        );
+        assert_eq!(fake.titles(), ["Displaced", "My choice"]);
+        assert!(fake.writes().is_empty());
+
+        request["guard"] = cue(&perf, &fake, snapshot.clone()).await["guard"].clone();
+        cue(&perf, &fake, json!({"action":"end"})).await;
+        let cancelled = cue(&perf, &fake, request.clone()).await;
+        assert_eq!(cancelled["stale"], true);
+        assert!(fake.writes().is_empty());
+
+        request["guard"] = cue(&perf, &fake, snapshot).await["guard"].clone();
+        cue(&perf, &fake, request.clone()).await;
+        assert!(!fake.writes()[0].1);
+        let sent = fake.writes();
+        let replay = cue(&perf, &fake, request).await;
+        assert_eq!(replay["stale"], true);
+        assert_eq!(fake.writes(), sent);
+    }
+}
+
+#[tokio::test]
 async fn after_current_with_an_empty_queue_sends_without_asking() {
     let fake = Fake::new(room("lms:p"));
     let pick = track("lms:p", "t", "Wanted", "W");
@@ -564,6 +682,46 @@ async fn pausing_during_the_final_queue_read_prevents_the_write() {
 }
 
 #[tokio::test]
+async fn roon_verifies_play_and_append_after_an_ambiguous_reply_without_retrying() {
+    let fake = library_room();
+    fake.with(|w| w.mode = Mode::MenuAfterWrite);
+    let reply = cue(&perf(), &fake, json!({"room":"roon:z","action":"surprise"})).await;
+    assert_eq!(reply["active"], true, "{reply}");
+    assert_eq!(fake.writes().len(), 2);
+    assert_eq!(fake.titles(), [reply["next"]["title"].as_str().unwrap()]);
+    assert!(stages(&reply).contains(&"Playback confirmed".to_owned()));
+    assert!(stages(&reply).contains(&"Queue confirmed".to_owned()));
+    assert!(!reply["notice"].as_str().unwrap().contains("menu"));
+    assert_eq!(reply["receipt"], "playing");
+}
+
+#[tokio::test]
+async fn roon_cannot_prove_a_failed_write_from_preexisting_playback_or_an_unreadable_queue() {
+    for action in ["play", "append"] {
+        let fake = Fake::new(room("roon:z"));
+        fake.with(|w| {
+            w.mode = Mode::Fail;
+            w.room.can_read_queue = false;
+        });
+        let pick = track("roon:z", "t", "Opening", "A");
+        let reply = cue(
+            &perf(),
+            &fake,
+            json!({"room":"roon:z","action":action,"tracks":[pick]}),
+        )
+        .await;
+        let notice = reply["notice"].as_str().unwrap();
+        if action == "play" {
+            assert!(notice.contains("Couldn’t confirm"), "{reply}");
+        } else {
+            assert!(notice.contains("Couldn’t read the queue"), "{reply}");
+        }
+        assert_eq!(fake.writes().len(), 1);
+        assert!(reply.get("tracks").is_none());
+    }
+}
+
+#[tokio::test]
 async fn a_set_reports_its_confirmed_opener_if_the_first_refill_fails() {
     let fake = library_room();
     fake.with(|w| w.honored = 1);
@@ -571,6 +729,7 @@ async fn a_set_reports_its_confirmed_opener_if_the_first_refill_fails() {
     let reply = cue(&perf, &fake, json!({"room":"roon:z","action":"surprise"})).await;
     let opener = reply["tracks"][0]["title"].as_str().unwrap();
     let notice = reply["notice"].as_str().unwrap();
+    assert!(reply.get("receipt").is_none(), "{reply}");
     assert!(
         notice.starts_with(&format!("Playing “{opener}”")) && notice.contains("Couldn’t confirm"),
         "{reply}"
@@ -607,6 +766,7 @@ async fn a_partial_play_reports_exactly_what_was_sent_and_never_retries() {
         "{reply}"
     );
     assert_eq!(reply["tracks"].as_array().unwrap().len(), 1);
+    assert!(reply.get("receipt").is_none(), "{reply}");
     assert!(
         stages(&reply).contains(&"Stopped".to_owned())
             || stages(&reply).contains(&"Unconfirmed".to_owned())
@@ -636,6 +796,7 @@ async fn play_now_then_queue_the_rest_proving_each_position() {
         reply["notice"], "Playing “Song 1” by S and queued 1 more.",
         "{reply}"
     );
+    assert_eq!(reply["receipt"], "playing");
     assert_eq!(fake.titles(), ["Later", "Song 2"]);
     assert_eq!(
         fake.writes(),
@@ -689,6 +850,7 @@ async fn albums_from_direct_search_are_appended_and_proven_once_settled() {
         reply["notice"], "Added “Blue” by Joni to the end of the queue.",
         "{reply}"
     );
+    assert_eq!(reply["receipt"], "queued");
     assert_eq!(fake.titles(), ["One", "Two"]);
     let played = cue(
         &perf,
@@ -900,6 +1062,8 @@ async fn an_unreadable_queue_is_never_treated_as_empty() {
         json!({"room":"lms:p","action":"surprise","query":"M"}),
     )
     .await;
+    assert!(appended.get("receipt").is_none(), "{appended}");
+    assert!(surprise.get("receipt").is_none(), "{surprise}");
     assert_eq!(surprise["active"], false);
     assert!(
         surprise["notice"]

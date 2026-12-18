@@ -2,9 +2,10 @@ name: HiPhi DJ
 
 on:
   pull_request:
-    branches: [v4, v4.1-rc1, feat/issue-964-standalone-rc]
+    branches: [v4, v4.1-rc1, feat/issue-964-standalone-rc, feat/issue-965-shared-dj]
     paths:
       - companion/linux/**
+      - companion/android/**
       - companion/dj/**
       - companion/apple_music_ios/**
       - crates/phone/**
@@ -39,6 +40,7 @@ jobs:
             rustup show active-toolchain
             make css
             cargo test --locked --features standalone --test phone_engine --test phone_hqp --test api_contract --test mcp_contract
+            cargo test --locked --features standalone --test lms_dj_catalog --test musicassistant_provider_auth -- native_search_
             cargo test --locked --features standalone --lib -- phone:: standalone::
             cargo test --locked -p uhc-phone --lib
             dbus-run-session -- companion/linux/bin/test
@@ -61,9 +63,10 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'ndk;28.2.13676358'
-          gradle -p crates/phone/android assembleDebug
-          unzip -t crates/phone/android/build/outputs/aar/hiphi-engine-debug.aar jni/arm64-v8a/libuhc_phone.so
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'platforms;android-36' 'ndk;28.2.13676358'
+          gradle -p companion/android :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+          unzip -t companion/android/app/build/outputs/apk/debug/app-debug.apk \
+            lib/arm64-v8a/libuhc_phone.so lib/arm64-v8a/liblitertlm_jni.so
   apple:
     runs-on: macos-15
     steps:
@@ -76,5 +79,17 @@ jobs:
         working-directory: companion/apple_music_ios/Xcode
         run: |
           CARGO_PROFILE_DEV_DEBUG=0 xcodebuild -quiet -project AppleMusicIOSCompanionHost.xcodeproj \
-            -scheme AppleMusicIOSCompanionHost -configuration Debug \
-            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+             -scheme AppleMusicIOSCompanionHost -configuration Debug -derivedDataPath "$RUNNER_TEMP/host" \
+             -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      - name: Test iPhone pairing, cancellation and resumable model downloads
+        working-directory: companion/apple_music_ios/Xcode/AppleMusicIOSCompanionHostPackage
+        run: |
+          simulator=$(xcrun simctl list devices available -j | jq -er \
+            '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          # Package tests need the native library built by the host's Xcode build phase.
+          products="$RUNNER_TEMP/host/Build/Products/Debug-iphonesimulator"
+          xcodebuild -quiet -scheme AppleMusicIOSCompanionHostFeature \
+            -derivedDataPath "$RUNNER_TEMP/host-tests" -clonedSourcePackagesDirPath "$RUNNER_TEMP/host/SourcePackages" \
+            -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO ARCHS=arm64 \
+            "OTHER_LDFLAGS=\$(inherited) -L$products -luhc_phone -framework Security -framework SystemConfiguration -liconv -lz -lc++ -lresolv" \
+            -only-testing:AppleMusicIOSCompanionHostFeatureTests test

@@ -11,6 +11,7 @@ Part of [HiPhi by Open Horizon Labs](https://hiphi.audio/), UHC is free for pers
 ## Choose how you listen
 
 - **[HiPhi DJ for Linux](companion/linux/README.md)** — Pin a room, ask for music, or build a mix from listening history. Connect to players directly or use your bridge.
+- **[HiPhi DJ for Android](INSTALL.md#android)** and **[iPhone and iPad](companion/apple_music_ios/README.md)** — Pin a room and control local players without a bridge. Choose an on-device language model for music requests or use Search without one.
 - **[HiPhi Dial](https://hiphi.audio/controllers.html#dial)** — Browse your library, start playback, and turn a physical knob for volume.
 - **[HiPhi Frame](https://hiphi.audio/controllers.html#frame)** — Put album art on a color e-paper display. Frame and Dial support BLE media remotes.
 - **[Roku](https://github.com/muness/roon-knob/tree/integration/v2.8.4/roku)** — Album artwork and music controls on your TV, installed through Roku developer mode.

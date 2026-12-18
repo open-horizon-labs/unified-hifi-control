@@ -1235,20 +1235,30 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QTcpServer player;
         QVERIFY(player.listen(QHostAddress::LocalHost));
         QStringList writes;
+        const QString file = "file:///music/So%20What.flac";
+        bool saved = false;
         serveLoopback(player, [&](QByteArray, QJsonObject rpc, BridgeReply reply) {
-            const auto command = rpc["params"].toArray().at(1).toArray().at(0).toString();
+            const auto args = rpc["params"].toArray().at(1).toArray();
+            const auto command = args.at(0).toString();
             QJsonObject result;
             if (command == "players") {
                 result = {{"count", 1}, {"players_loop", QJsonArray{QJsonObject{
                     {"playerid", "aa:bb:cc:dd:ee:ff"}, {"name", "Office"},
                     {"model", "squeezeplay"}, {"power", 1}, {"connected", 1}}}}};
             } else if (command == "status") {
-                result = {{"mode", "pause"}, {"power", 1}, {"mixer volume", 35},
+                result = {{"mode", "pause"}, {"power", 1}, {"player_connected", 1}, {"mixer volume", 35},
                           {"time", 61}, {"duration", 562}, {"playlist_tracks", 1},
                           {"playlist_cur_index", 0}, {"playlist_timestamp", 123},
                           {"playlist_loop", QJsonArray{QJsonObject{
                               {"playlist index", 0}, {"title", "So What"}, {"artist", "Miles Davis"},
-                              {"album", "Kind of Blue"}, {"duration", 562}}}}};
+                              {"album", "Kind of Blue"}, {"duration", 562}, {"id", 17}, {"url", file}}}}};
+            } else if (command == "songinfo") {
+                result = {{"songinfo_loop", QJsonArray{QJsonObject{{"id", 17}, {"title", "So What"}, {"url", file}}}}};
+            } else if (command == "favorites") {
+                if (args.at(1) == "exists")
+                    result = {{"exists", saved && args.at(2) == file ? 1 : 0}};
+                else if (args.at(2) == "url:" + file)
+                    saved = args.at(1) == "add";
             } else if (command == "search") {
                 result = {{"albums_count", 1}, {"albums_loop", QJsonArray{QJsonObject{
                     {"album_id", 101}, {"album", "Kind of Blue"}, {"artist", "Miles Davis"}}}}};
@@ -1292,6 +1302,11 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         auto *seek = item(win->contentItem(), "seekSlider");
         QVERIFY(seek && seek->isVisible() && seek->isEnabled());
         QCOMPARE(seek->property("value").toDouble(), 61.0);
+        auto *heart = item(win->contentItem(), "likeTrack");
+        QVERIFY(heart && heart->isVisible());
+        QTRY_VERIFY2(heart->isEnabled(), qPrintable(backend.likeError()));
+        QCOMPARE(backend.likeProvider(), "LMS");
+        QVERIFY(!backend.displayedLike());
         if (const auto path = qEnvironmentVariable("DJ_TEST_SCREENSHOT"); !path.isEmpty()) {
             QTest::qWait(200);
             QVERIFY(win->grabWindow().save(path + ".local.png"));
@@ -1316,6 +1331,14 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QTest::keyClick(win, Qt::Key_Escape);
         QTRY_COMPARE(win->property("panel").toString(), QString());
         QVERIFY(win->isVisible());
+
+        for (const bool desired : {true, false}) {
+            QTRY_VERIFY(heart->isEnabled());
+            QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                              heart->mapToScene(heart->boundingRect().center()).toPoint());
+            QTRY_COMPARE(saved, desired);
+            QTRY_COMPARE(backend.displayedLike(), desired);
+        }
 
         auto *loader = item(win->contentItem(), "panelLoader");
         QVERIFY(loader);
@@ -1343,6 +1366,81 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         local->disconnectLocal();
         QTRY_VERIFY_WITH_TIMEOUT(!local->running(), 5000);
+    }
+
+    void roomPickerCoversTheTrackAndLeavesTheHeaderAlone() {
+        QTemporaryDir dir;
+        Translator translator(dir.filePath("language"));
+        Theme theme(dir.path());
+        Backend backend(dir.path());
+        QVariantList rooms;
+        for (int i = 0; i < 18; ++i)
+            rooms << QVariantMap{{"id", QString("roon:%1").arg(i)}, {"name", QString("Room %1").arg(i)}};
+        backend.setProperty("zones", rooms);
+        backend.setProperty("zoneId", "roon:0");
+        backend.setProperty("track", QVariantMap{{"title", "The Köln Concert, Part I"}, {"artist", "Keith Jarrett"}});
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(win && QTest::qWaitForWindowExposed(win));
+        auto *context = qmlContext(win);
+        auto *picker = qobject_cast<QQuickItem *>(context->objectForName("zonePicker"));
+        auto *stage = qobject_cast<QQuickItem *>(context->objectForName("stageHost"));
+        auto *reveal = context->objectForName("reveal");
+        QVERIFY(picker && stage && reveal);
+        // Compare against a visible track, not the first frame of the entrance animation.
+        QTRY_VERIFY(!reveal->property("running").toBool());
+        QCOMPARE(stage->opacity(), 1.0);
+        auto *popup = picker->property("popup").value<QObject *>();
+        QVERIFY(popup);
+        auto *list = popup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(list);
+        const auto shots = qEnvironmentVariable("DJ_ROOM_SHOTS");
+        for (int width : {560, 340}) {
+            win->setWidth(width);
+            QTRY_COMPARE(win->width(), width);
+            // The deck fits its height on the next event loop after a breakpoint change.
+            QTRY_COMPARE(win->height(), win->property("deckHeight").toInt());
+            QSignalSpy frame(win, &QQuickWindow::frameSwapped);
+            win->update();
+            QVERIFY(frame.wait());
+            QTRY_COMPARE(win->height(), win->property("deckHeight").toInt());
+            const auto closed = win->grabWindow();
+            if (!shots.isEmpty())
+                QVERIFY(closed.save(shots + QString("/closed-%1.png").arg(width)));
+            const auto point = picker->mapToScene(picker->boundingRect().center()).toPoint();
+            QTest::mouseClick(win, Qt::LeftButton, {}, point);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            QVERIFY(list->mapToScene({0, 0}).y() >= picker->mapToScene({0, picker->height()}).y());
+            const auto open = win->grabWindow();
+            if (!shots.isEmpty())
+                QVERIFY(open.save(shots + QString("/rooms-%1.png").arg(width)));
+            const qreal scale = open.devicePixelRatio();
+            const int corner = qRound(44 * scale);
+            QCOMPARE(open.copy(0, 0, corner, corner), closed.copy(0, 0, corner, corner));
+            // Changing what's behind the list must not change a pixel of the menu.
+            const auto bounds = list->mapRectToScene(list->boundingRect()).intersected(
+                stage->mapRectToScene(stage->boundingRect())).adjusted(4, 4, -4, -4);
+            QVERIFY(!bounds.isEmpty());
+            const auto overlap = QTransform::fromScale(scale, scale).mapRect(bounds).toAlignedRect();
+            stage->setOpacity(0);
+            QCOMPARE(win->grabWindow().copy(overlap), open.copy(overlap));
+            stage->setOpacity(1);
+            QTest::keyClick(win, Qt::Key_End);
+            QTest::keyClick(win, Qt::Key_Escape);
+            QTRY_VERIFY(!popup->property("visible").toBool());
+            QVERIFY(win->isVisible());
+            QCOMPARE(backend.property("zoneId").toString(), "roon:0");
+        }
+        QTest::keyClick(win, Qt::Key_Space);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTest::keyClick(win, Qt::Key_End);
+        QTest::keyClick(win, Qt::Key_Return);
+        QTRY_COMPARE(backend.property("zoneId").toString(), "roon:17");
     }
 
     void windowLoadsAndAnswersTheKeyboard() {
@@ -1406,6 +1504,26 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         auto *prompt = item(window->contentItem(), "prompt");
         QVERIFY(prompt);
         QTRY_VERIFY(prompt->hasActiveFocus());
+        auto *heart = item(window->contentItem(), "likeTrack");
+        QTRY_VERIFY(heart && heart->isVisible() && heart->width() > 0);
+        QVERIFY(backend.property("likeProvider").toString().isEmpty());
+        QVERIFY(heart->property("text").toString().contains("DJ"));
+        const auto point = heart->mapToScene(heart->boundingRect().center()).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, point);
+        QVERIFY(heart->property("pressed").toBool());
+        const auto first = backend.property("track").toMap();
+        auto next = first;
+        next["title"] = "Part II";
+        backend.setProperty("track", next);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, point);
+        QVERIFY(!backend.property("liked").toBool());
+        backend.setProperty("track", first);
+        QVERIFY(!backend.property("liked").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {}, point);
+        QVERIFY(backend.property("liked").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {}, point);
+        QVERIFY(!backend.property("liked").toBool());
+        prompt->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_M);
         QCOMPARE(prompt->property("text").toString(), QString("m"));
         auto *reply = item(window->contentItem(), "latestReply");

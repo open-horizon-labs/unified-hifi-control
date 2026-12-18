@@ -13,24 +13,17 @@ struct StandaloneView: View {
     @State private var pairingNeeded = false
     @FocusState private var editing: Bool
     @FocusState private var composing: Bool
+    @Environment(\.horizontalSizeClass) private var size
     private var listening: Bool { screen == .dj && session.room != nil }
+    private var compactDeck: Bool {
+        composing || (size == .compact && (session.performance.notice != nil || session.performance.confirmation != nil))
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let connection = session.roonConnection, connection.state == .authorizing,
-                   let server = connection.server, let name = connection.extension {
-                    Section {
-                        Label("Authorize in Roon", systemImage: "person.badge.key.fill")
-                            .font(.headline)
-                        Text("In Roon on **\(server)**, open **Settings → Extensions**. Tap **Enable** next to **\(name)**.")
-                        Button("Request approval again") {
-                            Task { await session.requestRoonApprovalAgain() }
-                        }
-                        .disabled(session.busy)
-                    } footer: {
-                        Text("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
-                    }
+                if session.room == nil, session.roonConnection?.waitingForRooms == true {
+                    RoonApprovalSection(session: session)
                 }
                 if let room = session.room {
                     if screen == .controls {
@@ -65,7 +58,7 @@ struct StandaloneView: View {
                         }
                     } else {
                         VStack(spacing: 8) {
-                            ListeningDeck(session: session, room: room, find: discover, compact: composing).id(room.id)
+                            ListeningDeck(session: session, room: room, find: discover, compact: compactDeck).id(room.id)
                             if room.canSearch {
                                 DJDirection(session: session)
                             } else {
@@ -230,7 +223,7 @@ struct StandaloneView: View {
                     Label("\(room.name) · \(room.provider)", systemImage: "pin")
                 }
             }
-            if session.roonConnection?.state != .authorizing &&
+            if session.roonConnection?.waitingForRooms != true &&
                 (session.lanEnabled || session.appleAuthorized || session.settings.roon || session.settings.hasOtherPlayers) {
                 Button {
                     Task { await session.refreshRooms() }
@@ -245,7 +238,7 @@ struct StandaloneView: View {
         } header: {
             if !session.rooms.isEmpty {
                 Text("Pin a room")
-            } else if session.roonConnection?.state != .authorizing && session.lanEnabled {
+            } else if session.roonConnection?.waitingForRooms != true && session.lanEnabled {
                 Text("Rooms")
             }
         }
@@ -266,6 +259,8 @@ struct StandaloneView: View {
                 Text("Connecting to Roon Server…")
             } else if session.roonConnection?.state == .connected && !session.rooms.contains(where: { $0.id.hasPrefix("roon:") }) {
                 Text("Roon is authorized. Enable a room in Roon under Settings → Audio.")
+            } else if session.roonConnection?.directOption?.status == .ready && !session.rooms.contains(where: { $0.id.hasPrefix("roon:") }) {
+                Text("Connected directly. Enable a room in Roon under Settings → Audio.")
             } else if !session.lanEnabled && session.rooms.isEmpty {
                 Text("Roon, Lyrion, Music Assistant, HQPlayer, OpenHome and UPnP connect directly.")
             }

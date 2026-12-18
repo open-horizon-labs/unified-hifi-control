@@ -6,9 +6,13 @@
 //! must remove its projection, and every coordinator/API stop route must cover
 //! every observer before it retires a shared projection.
 
-use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprMatch, ImplItem, Item, Pat};
+use syn::{Expr, ImplItem, Item};
+
+#[cfg(feature = "server")]
+#[allow(dead_code)]
+#[path = "mock_servers/roon_core.rs"]
+mod roon_core;
 
 fn parse(source: &str) -> syn::File {
     syn::parse_file(source).expect("production Rust must parse")
@@ -102,12 +106,6 @@ fn facts(block: &syn::Block) -> SyntaxFacts {
     facts
 }
 
-fn statement_facts(statement: &syn::Stmt) -> SyntaxFacts {
-    let mut facts = SyntaxFacts::default();
-    facts.visit_stmt(statement);
-    facts
-}
-
 #[derive(Default)]
 struct StopFacts {
     events: Vec<&'static str>,
@@ -178,96 +176,6 @@ fn requires_snapshot_bridge(
     );
 }
 
-fn pat_has_core_lost(pat: &Pat) -> bool {
-    let mut facts = SyntaxFacts::default();
-    facts.visit_pat(pat);
-    facts.paths.iter().any(|path| path == "CoreEvent")
-        && facts.paths.iter().any(|path| path == "Lost")
-}
-
-#[derive(Default)]
-struct CoreLossFacts {
-    saw_lost: bool,
-    collects_all_zone_ids: bool,
-    clears_cache: bool,
-    retires_each_zone: bool,
-    bridge_removal: bool,
-    bus_fallback: bool,
-    restart_after_retirement: bool,
-}
-
-impl<'ast> Visit<'ast> for CoreLossFacts {
-    fn visit_expr_match(&mut self, expression: &'ast ExprMatch) {
-        for arm in &expression.arms {
-            if !pat_has_core_lost(&arm.pat) {
-                continue;
-            }
-            self.saw_lost = true;
-            let mut arm_facts = SyntaxFacts::default();
-            arm_facts.visit_expr(&arm.body);
-            self.collects_all_zone_ids = arm_facts.method_calls.iter().any(|call| call == "keys")
-                && arm_facts.method_calls.iter().any(|call| call == "map")
-                && arm_facts.method_calls.iter().any(|call| call == "collect")
-                && arm_facts.paths.iter().any(|path| path == "PrefixedZoneId")
-                && arm_facts.paths.iter().any(|path| path == "roon");
-            self.clears_cache = arm_facts
-                .paths
-                .iter()
-                .any(|path| path == "clear_roon_runtime_state");
-            self.retires_each_zone = arm_facts
-                .paths
-                .iter()
-                .any(|path| path == "removed_zone_ids")
-                && arm_facts
-                    .method_calls
-                    .iter()
-                    .any(|call| call == "publish_removed");
-            self.bridge_removal = arm_facts
-                .method_calls
-                .iter()
-                .any(|call| call == "publish_removed");
-            self.bus_fallback = arm_facts.paths.iter().any(|path| path == "ZoneRemoved");
-            let Expr::Block(block) = arm.body.as_ref() else {
-                continue;
-            };
-            let clear_line = block.block.stmts.iter().find_map(|statement| {
-                let facts = statement_facts(statement);
-                facts
-                    .paths
-                    .iter()
-                    .any(|path| path == "clear_roon_runtime_state")
-                    .then(|| statement.span().start().line)
-            });
-            let retirement_line = block.block.stmts.iter().find_map(|statement| {
-                let facts = statement_facts(statement);
-                (facts.paths.iter().any(|path| path == "removed_zone_ids")
-                    && facts
-                        .method_calls
-                        .iter()
-                        .any(|call| call == "publish_removed")
-                    && facts.paths.iter().any(|path| path == "ZoneRemoved"))
-                .then(|| statement.span().start().line)
-            });
-            let restart_line = block.block.stmts.iter().find_map(|statement| {
-                let facts = statement_facts(statement);
-                facts
-                    .method_calls
-                    .iter()
-                    .any(|call| call == "store")
-                    .then(|| statement.span().start().line)
-            });
-            self.restart_after_retirement = self.collects_all_zone_ids
-                && self.clears_cache
-                && self.retires_each_zone
-                && self.bridge_removal
-                && self.bus_fallback
-                && matches!((clear_line, retirement_line, restart_line),
-                    (Some(clear), Some(retirement), Some(restart)) if clear < retirement && retirement < restart);
-        }
-        visit::visit_expr_match(self, expression);
-    }
-}
-
 #[test]
 fn lms_reconnect_can_republish_unchanged_players_as_snapshots() {
     requires_snapshot_bridge(
@@ -299,36 +207,79 @@ fn lms_cli_disconnect_retires_its_projection_immediately() {
     );
 }
 
-#[test]
-fn roon_core_loss_retires_every_projected_zone() {
-    let file = parse(include_str!("../src/adapters/roon.rs"));
-    let mut facts = CoreLossFacts::default();
-    facts.visit_block(named_body(&file, "run_roon_loop"));
-    assert!(facts.saw_lost, "run_roon_loop must handle CoreEvent::Lost");
-    assert!(
-        facts.collects_all_zone_ids,
-        "CoreEvent::Lost must collect every cached Roon zone ID"
-    );
-    assert!(
-        facts.clears_cache,
-        "CoreEvent::Lost must clear its operational cache"
-    );
-    assert!(
-        facts.retires_each_zone,
-        "CoreEvent::Lost must retire each collected zone"
-    );
-    assert!(
-        facts.bridge_removal,
-        "CoreEvent::Lost must use the reliable removal bridge"
-    );
-    assert!(
-        facts.bus_fallback,
-        "CoreEvent::Lost must fall back to BusEvent::ZoneRemoved"
-    );
-    assert!(
-        facts.restart_after_retirement,
-        "CoreEvent::Lost must retire projections before restart"
-    );
+// Exercise both projection paths. Loss may arrive as an SDK event or a closed
+// event channel. Neither may leave rooms visible to the reconnecting client.
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn roon_core_loss_retires_every_projected_zone() {
+    use std::{sync::Arc, time::Duration};
+    use unified_hifi_control::{
+        adapters::roon::{RoonAdapter, RoonRuntimeBridge},
+        aggregator::ZoneAggregator,
+        bus::{create_bus, runtime::build_runtime, BusEvent},
+        knobs::KnobStore,
+    };
+
+    for reliable in [false, true] {
+        let core = roon_core::FakeRoonCore::start().await;
+        core.set_zones(vec![
+            roon_core::default_zone("one", "Desk"),
+            roon_core::default_zone("two", "Office"),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let bus = create_bus();
+        let mut events = bus.subscribe();
+        let aggregate = Arc::new(ZoneAggregator::new(bus.clone()));
+        let bridge = reliable.then(|| {
+            let runtime = build_runtime(aggregate.clone(), 1, 1);
+            tokio::spawn(runtime.projection_actor.run());
+            Arc::new(RoonRuntimeBridge::new(
+                runtime.projection_ingress,
+                runtime.commands,
+            ))
+        });
+        let adapter = RoonAdapter::new_configured_with_runtime(
+            bus,
+            "http://test.invalid".into(),
+            KnobStore::new(),
+            bridge,
+        )
+        .with_state_path_for_tests(dir.path().join("roon_state.json"));
+        let runner = adapter.clone();
+        let (ip, port) = (core.ip(), core.port());
+        let run = tokio::spawn(async move {
+            runner
+                .run_event_loop_against_core_for_tests(ip, &port)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while adapter.get_zones().await.len() != 2
+                || (reliable && aggregate.zone_count().await != 2)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            core.disconnect().await;
+            let mut removed = Vec::new();
+            loop {
+                match events.recv().await.unwrap() {
+                    BusEvent::ZoneRemoved { zone_id } => removed.push(zone_id.to_string()),
+                    BusEvent::RoonDisconnected => break,
+                    _ => {}
+                }
+            }
+            assert!(adapter.get_zones().await.is_empty());
+            if reliable {
+                assert_eq!(aggregate.zone_count().await, 0);
+            } else {
+                removed.sort();
+                assert_eq!(removed, ["roon:one", "roon:two"]);
+            }
+            assert!(run.await.unwrap().is_err());
+        })
+        .await
+        .expect("Core loss must retire both rooms before restart");
+    }
 }
 
 #[test]

@@ -100,6 +100,9 @@ struct HQPlayerPane: View {
         .onChange(of: session.rooms) { _, _ in
             Task { await player.followPlayback() }
         }
+        .onChange(of: session.modelRevision) { _, _ in
+            player.modelChanged()
+        }
         .onChange(of: player.snapshot?.room.current) { _, _ in
             scrub = nil
             player.clearAnswer()
@@ -148,14 +151,14 @@ struct HQPlayerPane: View {
     }
 
     @ViewBuilder private var assistant: some View {
-        if HQPlayerAssistant.isAvailable {
+        if session.modelAvailable {
             Section {
                 HStack(alignment: .bottom) {
                     TextField("Ask about HQPlayer", text: $question,
                               prompt: Text("Ask about HQPlayer").foregroundStyle(.secondary), axis: .vertical)
                         .focused($asking).lineLimit(1...4).submitLabel(.send).onSubmit(ask)
                         .onChange(of: question) { _, _ in player.clearAnswer() }
-                    Button("Ask Apple Intelligence", systemImage: "arrow.up.circle.fill", action: ask)
+                    Button("Ask \(session.modelName)", systemImage: "arrow.up.circle.fill", action: ask)
                         .font(.title2).labelStyle(.iconOnly).buttonStyle(.borderless)
                         .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -166,11 +169,13 @@ struct HQPlayerPane: View {
                         if case .load = proposal.action { Text("Loading this profile restarts HQPlayer and interrupts playback.") }
                     }
                 }
-            } header: { Text("Apple Intelligence") } footer: {
+            } header: { Text(session.modelName) } footer: {
                 if player.answer == nil { Text("Ask about a filter or suggest a change. You decide what to apply.") }
             }
         } else if !question.isEmpty {
-            Section { Text("Apple Intelligence isn’t available on this device. You can change the settings below.") }
+            Section {
+                Text("\(session.modelName) isn’t available. Choose a model in Settings → Language model, or change the settings below.")
+            }
         }
     }
 

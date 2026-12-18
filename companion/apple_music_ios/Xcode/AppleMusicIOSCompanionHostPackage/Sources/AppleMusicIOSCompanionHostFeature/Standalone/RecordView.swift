@@ -33,6 +33,7 @@ struct RecordView<Cover: View>: View {
     @State private var question = ""
     @State private var answer = ""
     @State private var asking = false
+    @State private var inquiry: Task<Void, Never>?
     @State private var reload = 0
     @State private var selection: Tab?
     @State private var showingLAN = false
@@ -94,11 +95,11 @@ struct RecordView<Cover: View>: View {
                         case .question:
                             TextField("Ask about this track", text: $question, axis: .vertical)
                                 .textFieldStyle(.roundedBorder)
-                            Button("Ask", systemImage: "bubble.left") { Task { await ask() } }
+                            Button("Ask", systemImage: "bubble.left") { inquiry = Task { await ask() } }
                                 .disabled(asking || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if asking { ProgressView("Thinking…") }
                             if !answer.isEmpty { Text(answer).textSelection(.enabled) }
-                            Text("Apple Intelligence can make mistakes. Asking won’t change playback.")
+                            Text("\(session.modelName) can make mistakes. Asking won’t change playback.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding()
@@ -108,6 +109,9 @@ struct RecordView<Cover: View>: View {
         .hiPhiSurface()
         .navigationBarTitleDisplayMode(.inline).navigationTitle("Track details")
         .sheet(isPresented: $showingLAN) { LANSettingsView(session: session) }
+        // Leaving the page or picking another model stops a question still running on the device.
+        .onDisappear { inquiry?.cancel() }
+        .onChange(of: session.modelRevision) { _, _ in inquiry?.cancel() }
         .task(id: Fetch(track: track, status: session.libraryStatus, reload: reload)) {
             details = nil
             failure = nil
@@ -169,8 +173,12 @@ struct RecordView<Cover: View>: View {
         defer { asking = false }
         let recording = track
         let context = facts.map { "\($0.0): \($0.1)" } + (details?.credits.map { "Credit: \($0.name)" } ?? [])
-        do { answer = try await session.dj.ask(question, about: recording, facts: context) }
-        catch { answer = error.localizedDescription }
+        do {
+            let reply = try await session.dj.ask(question, about: recording, facts: context)
+            if !Task.isCancelled { answer = reply }
+        } catch {
+            if !Task.isCancelled { answer = error.localizedDescription }
+        }
     }
 }
 

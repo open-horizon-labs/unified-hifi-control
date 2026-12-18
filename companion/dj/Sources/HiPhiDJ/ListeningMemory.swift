@@ -129,6 +129,17 @@ public struct ListeningMemory {
         events.append(DJEvent(date: date, roomID: roomID, track: recording(track), feedback: rating))
     }
 
+    public mutating func removeLike(track: DJTrack, roomID: String) {
+        let key = Recording(track)
+        // Samples point into events. Keep indices valid across a removal, including
+        // rooms that were playing while the listener changed this favorite.
+        let active = samples.compactMapValues { sample in sample.index.map { events[$0].id } }
+        events.removeAll { $0.roomID == roomID && $0.feedback == .like && Recording($0.track) == key }
+        for (room, id) in active {
+            samples[room]?.index = events.lastIndex { $0.id == id }
+        }
+    }
+
     /// Local calendar, half-open hour range. 22..<6 includes 23:00 and 01:00, not 06:00.
     public func matching(roomID: String? = nil, day: Date? = nil, weekday: Int? = nil,
                          fromHour: Int = 0, untilHour: Int = 24, genre: String? = nil,

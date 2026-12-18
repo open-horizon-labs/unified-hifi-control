@@ -5,6 +5,32 @@ import UIKit
 
 enum SelectionMode: Hashable { case mix, search, library, preview }
 
+struct FavoriteTarget: Equatable {
+    let roomID: String
+    let track: DJTrack
+    let profile: String
+    let revision: Int
+
+    var player: String { roomID.hasPrefix("roon:") ? "Roon" : "LMS" }
+
+    init?(_ room: DJRoom?, library: LibraryStatus, listener: String, revision: Int) {
+        guard let room, let track = room.current else { return nil }
+        if room.id.hasPrefix("roon:") && library == .ready { profile = listener }
+        else if room.id.hasPrefix("lms:") { profile = "server" }
+        else { return nil }
+        roomID = room.id
+        self.track = track
+        self.revision = revision
+    }
+}
+
+enum FavoriteStatus {
+    case loading, local
+    case choose([RoonListener])
+    case ready(TrackFavorite)
+    case unavailable(String)
+}
+
 @MainActor
 final class DJSession: ObservableObject {
     @Published private(set) var rooms: [DJRoom] = []
@@ -15,20 +41,17 @@ final class DJSession: ObservableObject {
     @Published private(set) var refreshingRooms = false
     @Published private(set) var roomNotice: String?
     @Published private(set) var roonConnection: RoonConnection?
+    @Published private(set) var approvalIssue: String?
     private var approvalTask: UIBackgroundTaskIdentifier = .invalid
     @Published private(set) var appleAuthorized = false
     @Published private(set) var musicIssue: String?
-    @Published var roonListenerID = "" {
+    @Published private(set) var roonListenerID = "" {
         didSet {
             guard oldValue != roonListenerID else { return }
-            lan.catalogListener = libraryStatus == .ready ? roonListenerID : ""
             if room?.id.hasPrefix("roon:") == true { performance.end(); clearProposals() }
         }
     }
-    // A MusicKit grant (including one for remote pairing) is not a choice to
-    // observe this device. Preserve an existing local pin across the upgrade.
-    private var useDeviceMusic = UserDefaults.standard.object(forKey: "dj.deviceMusic") as? Bool
-        ?? (UserDefaults.standard.string(forKey: "dj.pinnedRoom") == "applemusic:iphone")
+    private var enablingDeviceMusic = false
     @Published private(set) var lanEnabled = false
     @Published private(set) var settings = LANSettings()
     @Published private(set) var memory = ListeningMemory()
@@ -36,8 +59,23 @@ final class DJSession: ObservableObject {
     var room: DJRoom? { rooms.first { $0.id == selectedID } }
     var history: [DJEvent] { memory.events }
     @Published private(set) var modelAvailable = false
+    @Published private(set) var modelName = DJModelSource.appleName
+    /// Changes when the listener picks another model. Answers started before that are dropped.
+    @Published private(set) var modelRevision = 0
     @Published private(set) var libraryStatus: LibraryStatus = .disabled
     @Published private(set) var transportPending = false
+    @Published private(set) var favoritePending = false
+    @Published private var favoriteRevision = 0
+    private var favoriteRequest = 0
+    @Published private var favoriteRead: (FavoriteTarget, FavoriteStatus)?
+    var favoriteTarget: FavoriteTarget? {
+        FavoriteTarget(room, library: libraryStatus, listener: roonListenerID, revision: favoriteRevision)
+    }
+    var favoriteStatus: FavoriteStatus {
+        guard let target = favoriteTarget else { return .local }
+        guard let (loaded, status) = favoriteRead, loaded == target else { return .loading }
+        return status
+    }
     @Published private(set) var activity = "Connecting…"
     private(set) var positionDate = Date()
     let volumeBatch = VolumeBatch()
@@ -47,8 +85,12 @@ final class DJSession: ObservableObject {
     }
 
     let lan = LANPlayer()
-    private let music = PhoneMusic()
+    // A MusicKit grant (including one for remote pairing) is not a choice to
+    // observe this device. Preserve an existing local pin across the upgrade.
+    private let music = PhoneMusic(enabled: UserDefaults.standard.object(forKey: "dj.deviceMusic") as? Bool
+        ?? (UserDefaults.standard.string(forKey: "dj.pinnedRoom") == "applemusic:iphone"))
     let dj: LocalDJ
+    let models: DJModels
     let performance: DJPerformance
     private var reconcileOnReturn = false
     private var hydration: Task<Void, Never>?
@@ -56,9 +98,28 @@ final class DJSession: ObservableObject {
     private var hydratedStatus: LibraryStatus?
 
     init() {
-        let model = LocalDJ()
+        let models = DJModels()
+        let model = LocalDJ(source: models.source)
+        self.models = models
         dj = model
         performance = DJPerformance(model: model)
+        modelName = model.modelName
+        models.onChange = { [weak self] interrupt in self?.applyModel(interrupt: interrupt) }
+    }
+
+    func chooseModel(_ choice: DJModelChoice) {
+        models.select(choice)
+    }
+
+    private func applyModel(interrupt: Bool) {
+        if interrupt {
+            // No turn continues on a model the listener didn't choose.
+            performance.interrupt()
+            modelRevision += 1
+        }
+        dj.source = models.source
+        modelName = dj.modelName
+        modelAvailable = dj.isAvailable
     }
     private var loaded = false
     private var sampling = false
@@ -91,8 +152,10 @@ final class DJSession: ObservableObject {
         loaded = true
         if let stored = saved {
             settings = stored
-            try await lan.start(stored)
-            lanEnabled = true
+            if stored.hasPlayers {
+                try await lan.start(stored)
+                lanEnabled = true
+            }
         }
     }
 
@@ -114,7 +177,7 @@ final class DJSession: ObservableObject {
         guard !busy else { return }
         refreshingRooms = true
         roomNotice = nil
-        defer { refreshingRooms = false }
+        defer { refreshingRooms = false; refreshFavorite() }
         var receivedSnapshot = false
         await perform {
             if !loaded { try await load() }
@@ -139,12 +202,17 @@ final class DJSession: ObservableObject {
                     server = nil
                 }
                 guard generation == revision, !Task.isCancelled else { return }
-                endSet()
-                proposals.removeAll()
-                amplifiers = nil
-                memory.interrupt()
-                defer { lanEnabled = lan.running }
-                try await lan.start(settings, server: server)
+                // Approval or a direct session may have arrived during discovery.
+                let live = try await lan.roonConnection()
+                guard generation == revision, !Task.isCancelled else { return }
+                if live?.state != .authorizing && live?.state != .connected {
+                    endSet()
+                    proposals.removeAll()
+                    amplifiers = nil
+                    memory.interrupt()
+                    defer { lanEnabled = lan.running }
+                    try await lan.start(settings, server: server)
+                }
                 status = try await lan.refreshRoon()
             }
             guard generation == revision else { return }
@@ -171,17 +239,17 @@ final class DJSession: ObservableObject {
         defer { sampling = false }
         do {
             let local = try await lan.rooms()
-            let connection = settings.roon && !local.contains(where: { $0.id.hasPrefix("roon:") })
-                ? try await lan.roonConnection() : nil
-            let phone = useDeviceMusic ? try await music.rooms() : []
+            // Direct rooms can be live while the extension still awaits approval.
+            let connection = settings.roon ? try await lan.roonConnection() : nil
+            let phone = try await music.rooms()
             let status = settings.roon ? (try? await lan.libraryStatus()) ?? .unavailable : .disabled
             guard generation == revision, !Task.isCancelled else { return }
             if status != libraryStatus {
                 libraryStatus = status
-                lan.catalogListener = status == .ready ? roonListenerID : ""
             }
             if roonConnection != connection {
                 roonConnection = connection
+                approvalIssue = nil
                 if connection?.state == .authorizing { roomNotice = nil }
             }
             if appleAuthorized != !phone.isEmpty { appleAuthorized = !phone.isEmpty }
@@ -192,6 +260,7 @@ final class DJSession: ObservableObject {
                 if pin?.current != room?.current || pin?.seekPosition != room?.seekPosition || pin?.playing != room?.playing {
                     positionDate = Date()
                 }
+                if pin?.id != room?.id || pin?.current != room?.current { favoriteRead = nil }
                 if pin?.id != room?.id || pin?.outputID != room?.outputID { volumeBatch.cancel() }
                 rooms = fresh
             }
@@ -210,7 +279,7 @@ final class DJSession: ObservableObject {
             }
             if Date().timeIntervalSince(lastSave) >= 30 && !history.isEmpty { saveMemory() }
         } catch {
-            guard generation == revision else { return }
+            guard generation == revision, !Task.isCancelled else { return }
             roonConnection = nil
             rooms = []
             endSet()
@@ -220,11 +289,39 @@ final class DJSession: ObservableObject {
         }
     }
 
-    func requestRoonApprovalAgain() async {
-        guard roonConnection?.state == .authorizing else { return }
-        await perform {
+    private func changeRoonApproval(_ label: String, action: () async throws -> Void) async {
+        await perform(label) {
             roomNotice = nil
-            try await lan.retryRoonRegistration()
+            approvalIssue = nil
+            do { try await action() }
+            catch { approvalIssue = error.localizedDescription }
+        }
+    }
+
+    func requestRoonApprovalAgain() async {
+        guard roonConnection?.state == .authorizing, roonConnection?.activeDirectID == nil else { return }
+        await changeRoonApproval("Requesting approval…") { try await lan.retryRoonRegistration() }
+    }
+
+    func useDirectRoon(_ enabled: Bool, directID: String) async {
+        guard let option = roonConnection?.directOption, option.id == directID, option.optedIn != enabled else { return }
+        await changeRoonApproval(enabled ? "Connecting directly…" : "Stopping direct connection…") {
+            try await lan.useDirectRoon(directID: directID, enabled: enabled, listener: roonListenerID)
+        }
+    }
+
+    func chooseRoonListener(_ id: String) {
+        guard id != roonListenerID else { return }
+        guard let directID = roonConnection?.activeDirectID else {
+            roonListenerID = id
+            return
+        }
+        Task {
+            guard roonConnection?.activeDirectID == directID else { return }
+            await perform("Choosing Roon profile…") {
+                try await lan.directRoonListener(directID: directID, listener: id)
+                roonListenerID = id
+            }
         }
     }
 
@@ -244,7 +341,9 @@ final class DJSession: ObservableObject {
     }
 
     func suspend() {
+        refreshFavorite()
         performance.interrupt()
+        models.releaseMemory()
         reconcileOnReturn = true
         hydration?.cancel()
         hydratedRoom = nil
@@ -295,11 +394,12 @@ final class DJSession: ObservableObject {
     }
 
     func connectApple() async {
-        guard !busy else { return }
+        guard !busy, !enablingDeviceMusic else { return }
+        enablingDeviceMusic = true
+        defer { enablingDeviceMusic = false }
         musicIssue = nil
         do {
-            try await music.authorize()
-            useDeviceMusic = true
+            try await music.enable()
             UserDefaults.standard.set(true, forKey: "dj.deviceMusic")
             generation += 1
             await sample()
@@ -308,55 +408,88 @@ final class DJSession: ObservableObject {
     }
 
     func disableApple() async {
-        useDeviceMusic = false
+        music.disable()
         UserDefaults.standard.set(false, forKey: "dj.deviceMusic")
         musicIssue = nil
-        music.clearPreview()
+        appleAuthorized = false
+        rooms.removeAll { $0.id == "applemusic:iphone" }
         if selectedID == "applemusic:iphone" { unpin() }
         else { generation += 1 }
         await sample()
     }
 
-    func connectLAN(_ config: LANSettings, server: RoonServer? = nil) async {
-        endSet()
-        resetProviderHistory()
-        await perform {
+    func connectLAN(_ config: LANSettings, server: RoonServer? = nil) async -> Bool {
+        await changeLAN(to: config, server: server)
+    }
+
+    func disconnectLAN() async -> Bool {
+        await changeLAN(to: nil, server: nil)
+    }
+
+    private func changeLAN(to config: LANSettings?, server: RoonServer?) async -> Bool {
+        guard !busy else { return false }
+        let previous = settings
+        let previousServer = lan.discoveredRoonServer
+        let next = config ?? LANSettings()
+        if loaded, config == previous, lan.running == next.hasPlayers,
+           server == nil || (server?.host == previousServer?.host && server?.port == previousServer?.port &&
+                              roonConnection?.state != .offline) {
+            return true
+        }
+
+        var applied = false
+        await perform(config == nil ? "Disconnecting…" : "Connecting…") {
+            if !loaded {
+                try await load()
+                guard settings == previous else { throw DJError("Saved players finished loading. Try again.") }
+            }
+            let wasRunning = lan.running
+            let resolvedServer = server ?? lan.discoveredRoonServer.flatMap { cached in
+                next.roon && next.roonHost.isEmpty && next.roonServerID == cached.id ? cached : nil
+            }
+
+            func restore(after failure: any Error) async throws -> Never {
+                do {
+                    if wasRunning { try await lan.start(previous, server: previousServer) }
+                    else { try await lan.stop() }
+                } catch {
+                    throw DJError("\(failure.localizedDescription) Couldn’t restore the previous local connection: \(error.localizedDescription)")
+                }
+                throw failure
+            }
+
+            endSet()
+            resetProviderHistory()
             volumeBatch.cancel()
             roomNotice = nil
             proposals.removeAll()
             amplifiers = nil
             memory.interrupt()
             defer { lanEnabled = lan.running }
-            try await lan.start(config, server: server)
-            if !config.roon || config.roonServerID != settings.roonServerID ||
-                config.roonCoreID != settings.roonCoreID || config.roonHost != settings.roonHost ||
-                config.roonBrokerID != settings.roonBrokerID || config.roonPort != settings.roonPort {
+            do {
+                if next.hasPlayers { try await lan.start(next, server: resolvedServer) }
+                else { try await lan.stop() }
+            } catch {
+                if wasRunning && !lan.running { try await restore(after: error) }
+                throw error
+            }
+            do { try LANSettings.save(config) }
+            catch { try await restore(after: error) }
+
+            if config == nil || next.roonServerID != previous.roonServerID ||
+                next.roonCoreID != previous.roonCoreID || next.roonHost != previous.roonHost ||
+                next.roonBrokerID != previous.roonBrokerID || next.roonPort != previous.roonPort {
                 roonListenerID = ""
             }
-            settings = config
-            try LANSettings.save(config)
+            settings = next
+            if config == nil, let selectedID, selectedID != "applemusic:iphone" { unpin() }
+            applied = true
         }
-    }
-
-    func disconnectLAN() async {
-        endSet()
-        resetProviderHistory()
-        await perform("Disconnecting…") {
-            volumeBatch.cancel()
-            try LANSettings.save(nil)
-            try await lan.stop()
-            settings = LANSettings()
-            roonListenerID = ""
-            if let selectedID, selectedID != "applemusic:iphone" { unpin() }
-            lanEnabled = false
-            roomNotice = nil
-            amplifiers = nil
-            proposals.removeAll()
-            memory.interrupt()
-        }
+        return applied
     }
 
     private func resetProviderHistory() {
+        refreshFavorite()
         hydration?.cancel()
         hydratedRoom = nil
         memory = ListeningMemory(events: memory.events)
@@ -438,13 +571,13 @@ final class DJSession: ObservableObject {
             do {
                 for track in tracks {
                     guard revision == generation, self.room?.id == room.id else { throw CancellationError() }
-                    try await engine.play(track, in: room, enqueue: enqueue || sent > 0)
+                    try await engine.play(track, in: room, enqueue: enqueue || sent > 0, matching: nil)
                     sent += 1
                 }
                 message = "Sent \(sent) \(sent == 1 ? "track" : "tracks") to \(room.name)."
             } catch {
                 if sent == 0 { throw error }
-                message = "Sent \(sent) of \(tracks.count). Check the queue before retrying. \(error.localizedDescription)"
+                message = "Sent \(sent) of \(tracks.count) to \(room.name). \(error.localizedDescription)"
             }
             let sentIDs = Set(tracks.prefix(sent).map(\.id))
             proposals.removeAll { sentIDs.contains($0.id) }
@@ -502,11 +635,69 @@ final class DJSession: ObservableObject {
         }
     }
 
-    func rate(_ feedback: DJFeedback) {
-        guard let room, let current = room.current else { return }
+    func refreshFavorite() {
+        favoriteRevision += 1
+        favoriteRead = nil
+    }
+
+    func loadFavorite() async {
+        guard let target = favoriteTarget, let room, !favoritePending else { return }
+        favoriteRequest += 1
+        let request = favoriteRequest
+        let state: FavoriteStatus
+        do {
+            let result = try await lan.favorite(in: room, profile: target.profile, action: .status)
+            state = .ready(result)
+        } catch where error.localizedDescription == "Choose a Roon profile in Library." {
+            guard !Task.isCancelled, target == favoriteTarget else { return }
+            let profiles = (try? await lan.listeners(in: room)) ?? []
+            state = profiles.isEmpty ? .unavailable("Couldn’t load Roon profiles.") : .choose(profiles)
+        } catch where error.localizedDescription == "LMS Favorites only supports local tracks." {
+            state = .local
+        } catch {
+            state = .unavailable(error.localizedDescription)
+        }
+        guard !Task.isCancelled, target == favoriteTarget, request == favoriteRequest else { return }
+        favoriteRead = (target, state)
+    }
+
+    func toggleFavorite(_ item: TrackFavorite, for target: FavoriteTarget) async {
+        guard target == favoriteTarget, let room, !favoritePending, item.banned != true,
+              case .ready(let displayed) = favoriteStatus, displayed == item else { return }
+        // A concurrent status read must not overwrite the write's readback.
+        favoriteRequest += 1
+        favoritePending = true
+        message = nil
+        defer {
+            favoritePending = false
+            if target != favoriteTarget && target.revision == favoriteRevision { refreshFavorite() }
+        }
+        do {
+            let result = try await lan.favorite(in: room, profile: item.profile, action: item.favorite ? .remove : .add)
+            guard target == favoriteTarget else { return }
+            favoriteRead = (target, .ready(result))
+            if result.favorite {
+                memory.rate(.like, track: target.track, roomID: room.id)
+            } else {
+                memory.removeLike(track: target.track, roomID: room.id)
+            }
+            saveMemory()
+        } catch {
+            guard target == favoriteTarget else { return }
+            message = error.localizedDescription
+            // A missing receipt isn't permission to send the change again.
+            refreshFavorite()
+        }
+    }
+
+    func rate(_ feedback: DJFeedback, in displayed: DJRoom) {
+        guard let room, let current = room.current, room.id == displayed.id, current == displayed.current else { return }
+        if feedback == .like {
+            guard case .local = favoriteStatus else { return }
+        }
         memory.rate(feedback, track: current, roomID: room.id)
         switch feedback {
-        case .like: message = "Liked “\(current.title)”."
+        case .like: message = "Liked in DJ: \(current.title)"
         case .dislike: message = "Disliked “\(current.title)”."
         case .skip: message = "Marked “\(current.title)” as skipped."
         }

@@ -21,7 +21,7 @@ struct DJDiagnostics: View {
                                 Text("\(entry.elapsed, specifier: "%.2f") s")
                                     .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                             }
-                            if entry.stage.hasPrefix("Apple input") {
+                            if entry.stage.contains(" input · ") {
                                 DisclosureGroup("View prompt") {
                                     Text(verbatim: entry.detail).font(.footnote).textSelection(.enabled)
                                 }

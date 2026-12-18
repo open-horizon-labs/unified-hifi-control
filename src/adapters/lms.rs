@@ -52,7 +52,8 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -343,16 +344,91 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
 /// Multiplier for poll interval when subscription is active (15x base interval)
 const SUBSCRIPTION_INTERVAL_MULTIPLIER: u64 = 15;
 
-/// How many results [`LmsAdapter::assert_library_id_exists`] (#396) requests
-/// when re-validating a `Library` ref by its mint-time title.
-///
-/// Sized well above any plausible count of library entries sharing one exact
-/// title, so the search-by-title re-validation actually surfaces the target
-/// id rather than missing it purely because too many other entries share the
-/// same title. See that method's own doc comment for why this number exists
-/// at all, and `tests/mcp_refs.rs::lms_a_valid_ref_beyond_the_validation_search_limit_still_resolves`
-/// for the test that found the original value (50) was not generous enough.
-const LIBRARY_VALIDATION_SEARCH_LIMIT: usize = 500;
+const SEARCH_PAGE_SIZE: usize = 50;
+const PLAYLIST_VALIDATION_SEARCH_LIMIT: usize = 500;
+
+const LIBRARY_SEARCH_LOOPS: [(&str, &str, &str, LmsSearchResultType); 3] = [
+    (
+        "albums_loop",
+        "albums_count",
+        "album",
+        LmsSearchResultType::Album,
+    ),
+    (
+        "contributors_loop",
+        "contributors_count",
+        "contributor",
+        LmsSearchResultType::Artist,
+    ),
+    (
+        "tracks_loop",
+        "tracks_count",
+        "track",
+        LmsSearchResultType::Track,
+    ),
+];
+
+#[derive(Default)]
+struct SearchPaging {
+    offset: usize,
+    pages: HashSet<u64>,
+}
+
+impl SearchPaging {
+    fn advance(&mut self, next: Option<usize>, has_rows: bool, signature: u64) -> Result<bool> {
+        if next == Some(self.offset) || (has_rows && !self.pages.insert(signature)) {
+            return Err(anyhow!(
+                "LMS search pagination did not advance at offset {}",
+                self.offset,
+            ));
+        }
+        if let Some(next) = next {
+            self.offset = next;
+        }
+        Ok(next.is_some())
+    }
+}
+
+fn search_count(result: &Value, key: &str) -> Option<usize> {
+    lms_i64(result.get(key)).and_then(|n| usize::try_from(n).ok())
+}
+
+fn library_search_rows<'a>(page: &'a Value, key: &str) -> &'a [Value] {
+    page.get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "standalone")]
+fn global_search_page_signature(rows: &[Value]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for row in rows {
+        if let Some(fields) = row.as_object() {
+            fields.len().hash(&mut hash);
+            for (key, value) in fields {
+                key.hash(&mut hash);
+                if key == "id" {
+                    // XMLBrowser may reissue a session prefix even when it
+                    // ignores the offset. Compare the breadcrumb's positions,
+                    // but keep the server's original ID for subsequent queries.
+                    if let Some((session, positions)) =
+                        value.as_str().and_then(|id| id.split_once('.'))
+                    {
+                        if session.len() == 8 && session.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            positions.hash(&mut hash);
+                            continue;
+                        }
+                    }
+                }
+                value.hash(&mut hash);
+            }
+        } else {
+            row.hash(&mut hash);
+        }
+    }
+    hash.finish()
+}
 
 /// Get the poll interval from LMS_POLL_INTERVAL env var, or use default
 fn get_poll_interval() -> Duration {
@@ -1856,7 +1932,9 @@ impl LmsAdapter {
         };
 
         // Get top-level providers
-        let result = self.globalsearch_items(&player_id, query, None).await?;
+        let result = self
+            .globalsearch_items(&player_id, query, None, 0, false)
+            .await?;
 
         let items = match Self::get_items_from_result(&result) {
             Some(items) => items,
@@ -1911,23 +1989,128 @@ impl LmsAdapter {
         Ok(results)
     }
 
-    /// Execute a globalsearch items query
+    /// Native selections need all addressable matches, not the conversational
+    /// first page. XMLBrowser IDs locate a node in this search, not durable
+    /// playback targets; request URLs as a separate playback handle.
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn search_for_player(
+        &self,
+        query: &str,
+        player_id: &str,
+    ) -> Result<Vec<LmsSearchResult>> {
+        let player_id = strip_lms_prefix(player_id);
+        let mut results = Vec::new();
+        for provider in self
+            .paged_globalsearch_items(player_id, query, None)
+            .await?
+        {
+            if let Some(hit) = self.parse_global_search_hit(&provider, true) {
+                results.push(hit);
+            } else if let Some(provider_id) = Self::global_search_branch(&provider) {
+                for category in self
+                    .paged_globalsearch_items(player_id, query, Some(provider_id))
+                    .await?
+                {
+                    if let Some(hit) = self.parse_global_search_hit(&category, true) {
+                        results.push(hit);
+                    } else if Self::is_global_search_song_category(&category) {
+                        if let Some(category_id) = Self::global_search_branch(&category) {
+                            let rows = self
+                                .paged_globalsearch_items(player_id, query, Some(category_id))
+                                .await?;
+                            results.extend(
+                                rows.iter()
+                                    .filter_map(|row| self.parse_global_search_hit(row, true)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A provider may only expose positional breadcrumbs. They must not
+        // suppress library fallback when none of those rows can mint a ref.
+        if !results.iter().any(|row| row.id > 0 || row.url.is_some()) {
+            self.visit_library_search_pages(query, None, |kind, entity, row| {
+                results.extend(Self::parse_library_hit(kind, entity, row));
+                false
+            })
+            .await?;
+        }
+        Ok(results)
+    }
+
+    fn is_global_search_song_category(item: &Value) -> bool {
+        matches!(item["name"].as_str(), Some("Songs" | "Everything"))
+    }
+
+    #[cfg(feature = "standalone")]
+    fn global_search_branch(item: &Value) -> Option<&str> {
+        if lms_flag(item.get("hasitems")) && !Self::is_global_search_audio(item) {
+            item["id"].as_str()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "standalone")]
+    async fn paged_globalsearch_items(
+        &self,
+        player_id: &str,
+        query: &str,
+        item_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut paging = SearchPaging::default();
+        let mut total = None;
+        loop {
+            let mut result = self
+                .globalsearch_items(player_id, query, item_id, paging.offset, true)
+                .await?;
+            total = search_count(&result, "count").or(total);
+            let key = if result.get("loop_loop").is_some() {
+                "loop_loop"
+            } else {
+                "items_loop"
+            };
+            let rows = result.get_mut(key).and_then(Value::as_array_mut);
+            let len = rows.as_ref().map_or(0, |rows| rows.len());
+            let end = paging.offset + len;
+            let next = total.map_or(len != 0, |total| total > end).then_some(end);
+            let signature = rows
+                .as_deref()
+                .map_or(0, |rows| global_search_page_signature(rows));
+            let more = paging.advance(next, len != 0, signature)?;
+            if let Some(rows) = rows {
+                items.append(rows);
+            }
+            if !more {
+                return Ok(items);
+            }
+        }
+    }
+
+    /// Execute a globalsearch items query.
     async fn globalsearch_items(
         &self,
         player_id: &str,
         query: &str,
         item_id: Option<&str>,
-    ) -> Result<serde_json::Value> {
+        offset: usize,
+        want_url: bool,
+    ) -> Result<Value> {
         let mut params = vec![
             json!("globalsearch"),
             json!("items"),
-            json!(0),
-            json!(50),
+            json!(offset),
+            json!(SEARCH_PAGE_SIZE),
             json!(format!("search:{}", query)),
         ];
 
         if let Some(id) = item_id {
             params.push(json!(format!("item_id:{}", id)));
+        }
+        if want_url {
+            params.push(json!("want_url:1"));
         }
 
         self.rpc.execute(Some(player_id), params).await
@@ -1951,7 +2134,7 @@ impl LmsAdapter {
     ) -> Result<Vec<LmsSearchResult>> {
         // Get the provider's categories (Everything, Playlists, Artists, Albums, Songs)
         let result = self
-            .globalsearch_items(player_id, query, Some(provider_item_id))
+            .globalsearch_items(player_id, query, Some(provider_item_id), 0, false)
             .await?;
 
         let items = match Self::get_items_from_result(&result) {
@@ -1967,7 +2150,6 @@ impl LmsAdapter {
                 break;
             }
 
-            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let item_id = item.get("id").and_then(|v| v.as_str());
             let has_items = item.get("hasitems").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
             let is_audio = item.get("isaudio").and_then(|v| v.as_i64()).unwrap_or(0) == 1
@@ -1982,8 +2164,10 @@ impl LmsAdapter {
             }
 
             // Drill into "Songs" or "Everything" to get actual tracks
-            if has_items && item_id.is_some() && (name == "Songs" || name == "Everything") {
-                let songs_result = self.globalsearch_items(player_id, query, item_id).await?;
+            if has_items && item_id.is_some() && Self::is_global_search_song_category(item) {
+                let songs_result = self
+                    .globalsearch_items(player_id, query, item_id, 0, false)
+                    .await?;
 
                 if let Some(songs) = Self::get_items_from_result(&songs_result) {
                     for song in songs {
@@ -2008,13 +2192,24 @@ impl LmsAdapter {
     /// - url (for direct playback)
     /// - numeric id > 0 (for library items)
     fn parse_single_item(&self, item: &serde_json::Value) -> Option<LmsSearchResult> {
+        self.parse_global_search_hit(item, false)
+    }
+
+    fn is_global_search_audio(item: &Value) -> bool {
+        lms_i64(item.get("isaudio")) == Some(1) || item["type"].as_str() == Some("audio")
+    }
+
+    fn parse_global_search_hit(&self, item: &Value, native: bool) -> Option<LmsSearchResult> {
         let title = item
             .get("name")
             .or_else(|| item.get("title"))
             .and_then(|v| v.as_str())?;
 
-        let is_audio = item.get("isaudio").and_then(|v| v.as_i64()).unwrap_or(0) == 1
-            || item.get("type").and_then(|v| v.as_str()) == Some("audio");
+        let is_audio = if native {
+            Self::is_global_search_audio(item)
+        } else {
+            item["isaudio"].as_i64() == Some(1) || item["type"].as_str() == Some("audio")
+        };
 
         if !is_audio {
             return None;
@@ -2027,15 +2222,24 @@ impl LmsAdapter {
         let numeric_id = item
             .get("id")
             .and_then(|v| v.as_i64())
-            .or_else(|| item.get("track_id").and_then(|v| v.as_i64()))
+            .or_else(|| {
+                if native {
+                    lms_i64(item.get("track_id"))
+                } else {
+                    item["track_id"].as_i64()
+                }
+            })
             .unwrap_or(0);
 
         // Get URL for direct playback
-        let url = item
-            .get("play")
-            .or_else(|| item.get("url"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let url = if native {
+            item["url"].as_str().or_else(|| item["play"].as_str())
+        } else {
+            item.get("play")
+                .or_else(|| item.get("url"))
+                .and_then(Value::as_str)
+        }
+        .map(String::from);
 
         // Must have at least one playback handle
         if string_item_id.is_none() && url.is_none() && numeric_id <= 0 {
@@ -2066,100 +2270,113 @@ impl LmsAdapter {
     /// Loops with no matches are omitted from the response entirely rather than
     /// returned empty, so absent is normal, not an error.
     async fn search_library(&self, query: &str, limit: usize) -> Result<Vec<LmsSearchResult>> {
-        let result = self
-            .rpc
+        let page = self.search_library_page(query, 0, limit).await?;
+        let mut results = Vec::new();
+        for (key, _, entity, kind) in LIBRARY_SEARCH_LOOPS {
+            let remaining = limit.saturating_sub(results.len());
+            results.extend(
+                library_search_rows(&page, key)
+                    .iter()
+                    .take(remaining)
+                    .filter_map(|row| Self::parse_library_hit(kind, entity, row)),
+            );
+        }
+        debug!(
+            query,
+            results = results.len(),
+            "LMS library search completed (fallback)"
+        );
+        Ok(results)
+    }
+
+    async fn search_library_page(&self, query: &str, offset: usize, limit: usize) -> Result<Value> {
+        self.rpc
             .execute(
                 None,
                 vec![
                     json!("search"),
-                    json!(0),
+                    json!(offset),
                     json!(limit),
-                    json!(format!("term:{}", query)),
+                    json!(format!("term:{query}")),
                 ],
             )
-            .await?;
+            .await
+    }
 
-        let mut results = Vec::new();
+    fn parse_library_hit(
+        kind: LmsSearchResultType,
+        entity: &str,
+        row: &Value,
+    ) -> Option<LmsSearchResult> {
+        Some(LmsSearchResult {
+            result_type: kind,
+            id: loop_entity_id(row, entity)?,
+            title: row[entity].as_str()?.into(),
+            artist: if kind != LmsSearchResultType::Artist {
+                row["artist"].as_str().map(String::from)
+            } else {
+                None
+            },
+            album: if kind == LmsSearchResultType::Track {
+                row["album"].as_str().map(String::from)
+            } else {
+                None
+            },
+            url: None,
+            item_id: None,
+        })
+    }
 
-        // Parse albums — albums_loop[].album_id / .album
-        if let Some(albums) = result.get("albums_loop").and_then(|v| v.as_array()) {
-            for album in albums.iter().take(limit) {
-                if let (Some(id), Some(title)) = (
-                    loop_entity_id(album, "album"),
-                    album.get("album").and_then(|v| v.as_str()),
-                ) {
-                    results.push(LmsSearchResult {
-                        result_type: LmsSearchResultType::Album,
-                        id,
-                        title: title.to_string(),
-                        artist: album
-                            .get("artist")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        album: None,
-                        url: None,
-                        item_id: None,
-                    });
+    /// Visit library search rows until the visitor matches or LMS exhausts the
+    /// relevant typed loops. `count` includes entities we don't represent (for
+    /// example, genres), and is not the offset of any one loop.
+    async fn visit_library_search_pages(
+        &self,
+        query: &str,
+        only: Option<LmsSearchResultType>,
+        mut visit: impl FnMut(LmsSearchResultType, &str, &Value) -> bool,
+    ) -> Result<bool> {
+        let mut paging = SearchPaging::default();
+        // The request offset applies to every loop. Track their coverage
+        // separately in case the server returns differently sized pages.
+        let mut covered = [0usize; LIBRARY_SEARCH_LOOPS.len()];
+        let mut totals = [None; LIBRARY_SEARCH_LOOPS.len()];
+        loop {
+            let page = self
+                .search_library_page(query, paging.offset, SEARCH_PAGE_SIZE)
+                .await?;
+            let mut hash = DefaultHasher::new();
+            let mut next = None::<usize>;
+            let mut has_rows = false;
+            for (index, (key, count_key, entity, kind)) in
+                LIBRARY_SEARCH_LOOPS.into_iter().enumerate()
+            {
+                if only.is_some_and(|only| only != kind) {
+                    continue;
+                }
+                let rows = library_search_rows(&page, key);
+                rows.hash(&mut hash);
+                has_rows |= !rows.is_empty();
+                let overlap = covered[index].saturating_sub(paging.offset);
+                if rows
+                    .iter()
+                    .skip(overlap)
+                    .any(|row| visit(kind, entity, row))
+                {
+                    return Ok(true);
+                }
+                let end = paging.offset + rows.len();
+                covered[index] = covered[index].max(end);
+                totals[index] = search_count(&page, count_key).or(totals[index]);
+                let more = totals[index].map_or(!rows.is_empty(), |total| total > end);
+                if more {
+                    next = Some(next.map_or(end, |candidate| candidate.min(end)));
                 }
             }
-        }
-
-        // Parse artists — contributors_loop[].contributor_id / .contributor
-        // (LMS's own type name here is "contributor", not "artist"; the published
-        // CLI reference still documents this key as artist_id, which live 9.1.2
-        // contradicts.)
-        if let Some(artists) = result.get("contributors_loop").and_then(|v| v.as_array()) {
-            for artist in artists.iter().take(limit.saturating_sub(results.len())) {
-                if let (Some(id), Some(name)) = (
-                    loop_entity_id(artist, "contributor"),
-                    artist.get("contributor").and_then(|v| v.as_str()),
-                ) {
-                    results.push(LmsSearchResult {
-                        result_type: LmsSearchResultType::Artist,
-                        id,
-                        title: name.to_string(),
-                        artist: None,
-                        album: None,
-                        url: None,
-                        item_id: None,
-                    });
-                }
+            if !paging.advance(next, has_rows, hash.finish())? {
+                return Ok(false);
             }
         }
-
-        // Parse tracks — tracks_loop[].track_id / .track
-        if let Some(tracks) = result.get("tracks_loop").and_then(|v| v.as_array()) {
-            for track in tracks.iter().take(limit.saturating_sub(results.len())) {
-                if let (Some(id), Some(title)) = (
-                    loop_entity_id(track, "track"),
-                    track.get("track").and_then(|v| v.as_str()),
-                ) {
-                    results.push(LmsSearchResult {
-                        result_type: LmsSearchResultType::Track,
-                        id,
-                        title: title.to_string(),
-                        artist: track
-                            .get("artist")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        album: track
-                            .get("album")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        url: None,
-                        item_id: None,
-                    });
-                }
-            }
-        }
-
-        debug!(
-            query = query,
-            results = results.len(),
-            "LMS library search completed (fallback)"
-        );
-
-        Ok(results)
     }
 
     // =========================================================================
@@ -2744,7 +2961,7 @@ impl LmsAdapter {
                         vec![
                             json!("playlists"),
                             json!(0),
-                            json!(LIBRARY_VALIDATION_SEARCH_LIMIT),
+                            json!(PLAYLIST_VALIDATION_SEARCH_LIMIT),
                             json!(format!("search:{title}")),
                         ],
                     )
@@ -2814,56 +3031,20 @@ impl LmsAdapter {
     /// point of validating before a mutating call. A wrong filter name would
     /// have made this method worse than not having it.
     ///
-    /// This version instead reuses [`Self::search_library`] — parsing already
-    /// verified against a recorded live Lyrion 9.1.2 response (#407,
-    /// `tests/fixtures/lms/`) — searching by the title captured when the
-    /// target was found, and checking whether any returned entity of the
-    /// right kind has the target id. A wrong assumption here fails **closed**
-    /// instead: if the title no longer matches anything (or the entity is
-    /// gone), no result carries the target id, and this refuses exactly as it
-    /// should. The trade a wrong assumption could still make is a false
-    /// negative — refusing a still-valid id because the title changed since
-    /// mint time — which is the safe direction to be wrong in.
-    ///
-    /// # A second false-negative source, found and closed during review
-    ///
-    /// Searching by title only surfaces a *bounded* number of matches
-    /// ([`LIBRARY_VALIDATION_SEARCH_LIMIT`]). If more entries than that share
-    /// the exact title captured at mint time (a box set re-release, a
-    /// self-titled album by different artists, a generic "Live"), a
-    /// still-valid id outside that window is wrongly refused —
-    /// `tests/mcp_refs.rs::lms_a_valid_ref_beyond_the_validation_search_limit_still_resolves`
-    /// reproduces this directly (it failed against the original limit of 50
-    /// before this constant was raised). The limit is generous enough that a
-    /// real collision is implausible, but "implausible" is not "impossible";
-    /// this is a known, bounded, fail-*closed* residual risk, not a claim
-    /// that no library can ever trigger it.
-    ///
-    /// # This is not free, and that cost is unmeasured
-    ///
-    /// This method runs unconditionally before every `hifi_play_ref`
-    /// resolution of a `Library` target (`play_target` passes
-    /// `validate_title: Some` for that path) — a full-text `search` over up
-    /// to [`LIBRARY_VALIDATION_SEARCH_LIMIT`] rows, on every such call, not
-    /// only when a ref is actually stale. That is a real latency cost on top
-    /// of the eventual `playlistcontrol` call, and this project ships to
-    /// NAS- and SBC-class hardware (see the Synology/QNAP build targets in
-    /// CI) where a large-library full-text search is not necessarily cheap.
-    /// No benchmark exists for this yet; if `hifi_play_ref` on LMS turns out
-    /// noticeably slower than `hifi_play`'s own query path, this method is
-    /// the place to look first.
+    /// Search by the mint-time title and walk the matching entity loop until
+    /// the exact title and id are present or LMS exhausts the matches. A
+    /// full-text match alone could be a renamed row with a recycled id.
     async fn assert_library_id_exists(
         &self,
         kind: LmsSearchResultType,
         id: i64,
         title: &str,
     ) -> Result<()> {
-        let candidates = self
-            .search_library(title, LIBRARY_VALIDATION_SEARCH_LIMIT)
+        let exists = self
+            .visit_library_search_pages(title, Some(kind), |_, entity, row| {
+                row[entity].as_str() == Some(title) && loop_entity_id(row, entity) == Some(id)
+            })
             .await?;
-        let exists = candidates
-            .iter()
-            .any(|c| c.result_type == kind && c.id == id);
         if !exists {
             anyhow::bail!(
                 "{} id {} (title {:?}) no longer exists in the LMS library (rescanned \
@@ -3934,6 +4115,8 @@ impl LibraryAdapter for LmsAdapter {
             "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
             | "play_next_ref" => self.modes_content(operation, params).await,
             "now_playing" => self.recording_content(operation, params).await,
+            #[cfg(feature = "standalone")]
+            "current_favorite" => self.current_favorite(params).await,
             "collections_favorite_folders" => {
                 self.favorite_folders_content(operation, params).await
             }

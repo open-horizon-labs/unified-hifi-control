@@ -61,7 +61,8 @@ ApplicationWindow {
     readonly property bool localMode: dj.local
     readonly property bool localRunning: dj.running
     readonly property var roon: dj.connection
-    readonly property bool authorizing: localMode && roon.state === "authorizing"
+    readonly property string direct: localMode && roon.state === "authorizing" && roon.directID ? roon.direct ?? "" : ""
+    readonly property bool authorizing: localMode && roon.state === "authorizing" && !direct
     readonly property bool connected: localMode || backend.url !== ""
     readonly property bool chat: backend.signedIn
     readonly property bool roonRoom: backend.zoneId.startsWith("roon:")
@@ -71,7 +72,7 @@ ApplicationWindow {
     readonly property bool canReadQueue: roomAvailable && track.canReadQueue === true
     readonly property bool canCue: localRunning && canSearch && track.canQueue === true
     readonly property bool canMix: localRunning && canSearch
-    readonly property bool canRate: localRunning && backend.canLike && !interviewing
+    readonly property bool canRate: localRunning && backend.canRate && !interviewing
     readonly property bool canBrowse: localRunning && ready && roonRoom
     readonly property bool canOpenProfile: localMode || backend.agentAvailable || backend.profile !== ""
     readonly property bool canSubmitModel: roomAvailable && chat && !interviewing
@@ -136,13 +137,13 @@ ApplicationWindow {
 
     property string panel: ""
     property var backStack: []
-    // Panels in their own files, created only while open.
+    // Settings drafts can outlive a visit to the Players panel.
     readonly property var panelFiles: ({
-        details: "TrackPanel.qml", network: "NetworkPanel.qml", library: "LibraryPanel.qml",
+        details: "TrackPanel.qml", library: "LibraryPanel.qml",
         search: "SearchPanel.qml", history: "HistoryPanel.qml", diagnostics: "DiagnosticsPanel.qml",
         queue: "QueuePanel.qml", hqp: "HqpPanel.qml"
     })
-    readonly property bool filePanel: panelFiles[panel] !== undefined
+    readonly property bool filePanel: panel === "network" || panelFiles[panel] !== undefined
     property string trackTab: "info"
     property string searchQuery: ""
     property bool searchMix: false
@@ -153,11 +154,17 @@ ApplicationWindow {
         feedbackMenu?.close()
     }
     onPanelChanged: {
+        if (panel === "network") {
+            if (!networkLoader.item)
+                networkLoader.setSource(Qt.resolvedUrl("NetworkPanel.qml"), { host: win })
+        } else {
+            networkLoader.item?.leavePanel()
+        }
         const file = panelFiles[panel]
         if (file)
-            panelLoader.setSource(Qt.resolvedUrl(file), { host: win })
+            detailLoader.setSource(Qt.resolvedUrl(file), { host: win })
         else
-            panelLoader.source = ""
+            detailLoader.source = ""
     }
     readonly property string currentProfile: backend.profile
     readonly property string currentUrl: backend.url
@@ -435,6 +442,8 @@ ApplicationWindow {
     onClosing: event => {
         if (backend.recording)
             backend.cancel()
+        if (panel === "network")
+            networkLoader.item?.leavePanel()
         event.accepted = false
         hide()
     }
@@ -990,8 +999,11 @@ ApplicationWindow {
                     wrapMode: Text.NoWrap
                 }
 
-                ComboBox {
+                DeckComboBox {
                     id: zonePicker
+                    host: win
+                    menuWidth: Math.max(width, Math.min(244, win.width - 2 * deck.anchors.margins))
+                    menuTopMargin: deck.anchors.margins + parent.y + y + height + 4
                     visible: win.stageView || win.panel === "settings"
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: Math.min(214, win.width * 0.36)
@@ -1015,7 +1027,7 @@ ApplicationWindow {
                     background: Rectangle {
                         radius: win.corner
                         color: zonePicker.hovered || zonePicker.down ? win.hoverSurface : win.surface
-                        border.color: zonePicker.visualFocus || (zonePicker.count > 0 && win.zoneIndex < 0)
+                        border.color: zonePicker.down || zonePicker.visualFocus || (zonePicker.count > 0 && win.zoneIndex < 0)
                             ? win.accent : win.rule
                     }
                     contentItem: RowLayout {
@@ -1043,7 +1055,7 @@ ApplicationWindow {
                     indicator: Glyph {
                         x: zonePicker.mirrored ? 5 : zonePicker.width - width - 5
                         y: Math.round((zonePicker.height - height) / 2)
-                        drawing: "M4.5 6.5 L8 10 L11.5 6.5"
+                        drawing: zonePicker.down ? "M4.5 10 L8 6.5 L11.5 10" : "M4.5 6.5 L8 10 L11.5 6.5"
                     }
                 }
 
@@ -1290,7 +1302,10 @@ ApplicationWindow {
                                 : !win.connected
                                 ? qsTr("HiPhi plays Roon, Lyrion, Music Assistant, HQPlayer, OpenHome and UPnP players directly. No account or server needed.")
                                 : zonePicker.count === 0
-                                ? (!win.localMode ? qsTr("No rooms found. Check the bridge address and reconnect in Settings.")
+                                ? (win.direct === "available" || win.direct === "unavailable"
+                                    ? qsTr("Open Players & network for Roon connection options while you wait for approval.")
+                                    : win.direct === "connecting" ? qsTr("Connecting directly to %1…").arg(win.roon.serverName)
+                                    : !win.localMode ? qsTr("No rooms found. Check the bridge address and reconnect in Settings.")
                                     : win.roon.state === "connected" ? qsTr("Roon is authorized. Enable a zone in Roon under Settings → Audio.")
                                     : win.localRunning ? qsTr("Rooms appear here as your players answer.")
                                     : win.dj.busy ? qsTr("Starting HiPhi on this computer…")
@@ -1490,42 +1505,58 @@ ApplicationWindow {
                         id: likeButton
                         objectName: "likeTrack"
                         Layout.minimumWidth: 36
+                        Layout.preferredWidth: win.narrow ? 36 : 140
                         Layout.maximumWidth: win.narrow ? 36 : 150
-                        leftPadding: win.narrow ? 0 : 10
-                        rightPadding: win.narrow ? 0 : 10
+                        readonly property bool compact: width < 122
+                        horizontalPadding: compact ? 0 : 10
+                        verticalPadding: compact ? 1 : 4
                         readonly property bool liked: backend.liked
-                        visible: backend.canLike
-                        text: liked ? qsTr("Liked in DJ") : qsTr("Like in DJ")
+                        readonly property string target: backend.likeProvider || "DJ"
+                        property string pressedRevision: ""
+                        property bool desired: false
+                        visible: backend.canRate
+                        enabled: backend.canLike
+                        text: backend.likePending ? qsTr("Checking %1…").arg(target)
+                            : backend.likeError !== "" ? qsTr("%1 Favorites").arg(target)
+                            : (liked ? qsTr("Unlike in %1") : qsTr("Like in %1")).arg(target)
                         Accessible.name: text
-                        Accessible.description: qsTr("Saved in DJ only, not in your music service")
+                        Accessible.description: backend.likeError || (target === "Roon"
+                            ? qsTr("Changes your Roon Favorites and DJ likes.")
+                            : target === "LMS" ? qsTr("Changes shared LMS Favorites and your DJ likes.")
+                            : qsTr("Only changes DJ likes on this computer."))
                         Accessible.checkable: true
                         Accessible.checked: liked
                         ToolTip.visible: hovered
                         ToolTip.delay: 550
                         ToolTip.text: Accessible.description
-                        onClicked: backend.setLiked(!liked, backend.trackRevision)
-                        contentItem: RowLayout {
-                            spacing: 6
-                            Item { Layout.fillWidth: win.narrow }
+                        onPressed: {
+                            pressedRevision = backend.likeRevision
+                            desired = !liked
+                        }
+                        onClicked: backend.setLiked(desired, pressedRevision)
+                        contentItem: GridLayout {
+                            columns: likeButton.compact ? 1 : 2
+                            rowSpacing: 0
+                            columnSpacing: 6
                             Glyph {
-                                Layout.alignment: Qt.AlignVCenter
+                                Layout.alignment: Qt.AlignCenter
                                 drawing: "M8 13.5 C3.5 10.5 2 8 2 6 A3 3 0 0 1 8 5 A3 3 0 0 1 14 6 C14 8 12.5 10.5 8 13.5 Z"
                                 stroke: likeButton.liked ? win.accent : win.ink
                                 fill: likeButton.liked ? win.accent : "transparent"
                                 opacity: likeButton.enabled ? 1 : 0.55
                             }
                             Copy {
-                                visible: !win.narrow
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: likeButton.text
-                                font: likeButton.font
+                                text: likeButton.compact ? likeButton.target : likeButton.text
+                                font.pixelSize: likeButton.compact ? 10 : likeButton.font.pixelSize
+                                font.weight: likeButton.font.weight
                                 opacity: likeButton.enabled ? 1 : 0.55
+                                horizontalAlignment: likeButton.compact ? Text.AlignHCenter : Text.AlignLeft
                                 verticalAlignment: Text.AlignVCenter
                                 elide: Text.ElideRight
                                 wrapMode: Text.NoWrap
                             }
-                            Item { Layout.fillWidth: win.narrow }
                         }
                     }
                     IconButton {
@@ -1544,6 +1575,11 @@ ApplicationWindow {
                         Menu {
                             id: feedbackMenu
                             y: feedbackButton.height
+                            background: Rectangle {
+                                color: win.color
+                                border.color: win.rule
+                                radius: win.smallCorner
+                            }
                             property string revision: ""
                             function rate(vote) {
                                 if (win.canRate && revision === win.trackRevision)
@@ -1632,6 +1668,17 @@ ApplicationWindow {
                         onClicked: win.togglePanel("queue")
                     }
                 }
+            }
+
+            MutedCopy {
+                visible: transportRow.visible && backend.likeError !== ""
+                Layout.fillWidth: true
+                text: backend.likeError
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                ToolTip.visible: errorHover.hovered && truncated
+                ToolTip.text: text
+                HoverHandler { id: errorHover }
             }
 
             RowLayout {
@@ -2262,7 +2309,8 @@ ApplicationWindow {
                                 objectName: "playersStatus"
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: win.authorizing ? qsTr("Waiting for approval in Roon")
+                                text: win.direct === "ready" ? qsTr("Connected directly to %1").arg(win.roon.serverName)
+                                    : win.authorizing || win.direct ? qsTr("Waiting for approval in Roon")
                                     : win.localMode && win.localRunning && win.roon.state === "connected"
                                         ? qsTr("Playing on this network · Roon: %1").arg(win.roon.serverName || win.roon.name || "")
                                     : win.localMode && win.localRunning ? qsTr("Playing on this network")
@@ -2613,18 +2661,29 @@ ApplicationWindow {
 
             // Panels in their own files (see panelFiles). Each sets implicitHeight
             // and scrolls inside the height it gets here.
-            Loader {
+            Item {
                 id: panelLoader
                 objectName: "panelLoader"
-                readonly property var panel: item
+                readonly property var panel: win.panel === "network" ? networkLoader.item : detailLoader.item
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumWidth: 0
                 Layout.preferredWidth: 0
                 Layout.preferredHeight: panel ? Math.min(520, Math.ceil(panel.implicitHeight)) : 0
                 Layout.minimumHeight: panel ? Math.min(140, Math.ceil(panel.implicitHeight)) : 0
-                visible: win.filePanel && !win.interviewing && status === Loader.Ready
+                visible: win.filePanel && !win.interviewing && panel !== null
                 clip: true
+
+                Loader {
+                    id: networkLoader
+                    anchors.fill: parent
+                    visible: win.panel === "network"
+                }
+                Loader {
+                    id: detailLoader
+                    anchors.fill: parent
+                    visible: win.panel !== "network"
+                }
             }
 
             Flickable {

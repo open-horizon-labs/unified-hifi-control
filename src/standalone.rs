@@ -151,7 +151,11 @@ impl StandaloneConfig {
         self.roon && !self.roon_core_id.trim().is_empty()
     }
 
-    fn supplemental(&self, ip: Option<IpAddr>) -> Result<Option<roon::supplemental::NativeConfig>> {
+    fn supplemental(
+        &self,
+        ip: Option<IpAddr>,
+        port: u16,
+    ) -> Result<Option<roon::supplemental::NativeConfig>> {
         if !self.library_enabled() {
             return Ok(None);
         }
@@ -173,7 +177,7 @@ impl StandaloneConfig {
                 .context("Enter the 32-digit hexadecimal broker ID")?;
             bytes
         };
-        roon::supplemental::NativeConfig::new(pin.to_owned(), (host, 9332).into(), id).map(Some)
+        roon::supplemental::NativeConfig::new(pin.to_owned(), (host, port).into(), id).map(Some)
     }
 
     fn validate(&self) -> Result<Option<IpAddr>> {
@@ -285,9 +289,28 @@ fn bus_change(event: &BusEvent) -> bool {
 }
 
 impl StandaloneEngine {
-    pub async fn start(mut config: StandaloneConfig) -> Result<Self> {
+    pub async fn start(config: StandaloneConfig) -> Result<Self> {
+        Self::start_at(config, 9332).await
+    }
+
+    /// Test the two protocols on independent ephemeral loopback ports.
+    #[doc(hidden)]
+    pub async fn start_with_roon_native_port_for_tests(
+        config: StandaloneConfig,
+        port: u16,
+    ) -> Result<Self> {
+        ensure!(
+            config.validate()?.is_some_and(|ip| ip.is_loopback()) && port != 0,
+            "Test Roon server must be on loopback."
+        );
+        Self::start_at(config, port).await
+    }
+
+    async fn start_at(mut config: StandaloneConfig, native_port: u16) -> Result<Self> {
         let mut core = config.validate()?;
         let library_enabled = config.library_enabled();
+        let selected =
+            core.is_some() || !config.roon_server_id.trim().is_empty() || library_enabled;
         let mut roon_issue = None;
         // Restore by identity, not yesterday's DHCP address. A manual endpoint always
         // wins. Never keep other adapters offline just because Roon is unreachable.
@@ -300,7 +323,7 @@ impl StandaloneEngine {
                 }
             }
         }
-        let supplemental = config.supplemental(core)?;
+        let supplemental = config.supplemental(core, native_port)?;
         let mut settings = config.settings();
         settings.capabilities.roon_native_writes = Some(library_enabled);
         crate::tls::install_crypto_provider();
@@ -314,14 +337,20 @@ impl StandaloneEngine {
         let ingress = runtime.projection_ingress;
         let commands = runtime.commands;
         let knobs = KnobStore::new();
+        let mut bridge = roon::RoonRuntimeBridge::new(ingress.clone(), commands.clone());
+        if let Some(ip) = core.filter(|_| selected) {
+            bridge.offer_direct(
+                aggregator.clone(),
+                (ip, native_port).into(),
+                config.roon_server_id.trim(),
+                supplemental.clone(),
+            );
+        }
         let mut roon = roon::RoonAdapter::new_configured_with_runtime(
             bus.clone(),
             String::new(), // No control URL: the phone never serves a web UI.
             knobs.clone(),
-            Some(Arc::new(roon::RoonRuntimeBridge::new(
-                ingress.clone(),
-                commands.clone(),
-            ))),
+            Some(Arc::new(bridge)),
         )
         .for_phone();
         if let Some(ip) = core {
@@ -380,6 +409,12 @@ impl StandaloneEngine {
             Some(Arc::new(settings)),
         )
         .with_reliable_commands(commands.clone());
+        // Native lists can exceed the conversation cache. Keep every selection
+        // usable for the provider session's lifetime, purging expired refs on mint.
+        state.mcp_refs = crate::mcp::refs::RefTable::with_capacity_and_ttl(
+            usize::MAX,
+            crate::mcp::refs::DEFAULT_TTL,
+        );
 
         // Finish fallible configuration before spawning any adapter. Only selected clients
         // participate in lifecycle, including on shutdown or rollback after a partial start.
@@ -615,12 +650,12 @@ impl StandaloneEngine {
     pub async fn roon_library_status(&self) -> &'static str {
         use roon::supplemental::RoonSupplementalObservation as Observation;
 
-        if !self
+        let library = self
             .state
             .app_settings()
             .capabilities
-            .roon_native_writes_enabled()
-        {
+            .roon_native_writes_enabled();
+        if !library && !self.state.roon.phone_direct().await {
             return "disabled";
         }
         if self.roon_issue.is_some() {
@@ -634,7 +669,7 @@ impl StandaloneEngine {
             Some(Observation::Ready {
                 writes_enabled: true,
                 ..
-            }) => "ready",
+            }) if library => "ready",
             Some(Observation::Ready { .. }) => "readOnly",
         }
     }
@@ -834,7 +869,7 @@ mod tests {
             "roonServerID": "c15245cb-7696-49de-be0a-af0a8f6c4f98",
             "roonCoreID": "6edc99cd-030f-43c0-9a12-ec3c6ffbbcb1"
         }))?;
-        assert!(config.supplemental(config.validate()?).is_err());
+        assert!(config.supplemental(config.validate()?, 9332).is_err());
         Ok(())
     }
 
@@ -852,7 +887,9 @@ mod tests {
             port: 9331,
         }];
         let found = roon_discovery::select(&servers, &config.roon_server_id)?;
-        assert!(config.supplemental(Some(found.host.into()))?.is_some());
+        assert!(config
+            .supplemental(Some(found.host.into()), 9332)?
+            .is_some());
         config.roon_host = "not an IP".into();
         assert!(config.validate().is_err());
         Ok(())
@@ -866,16 +903,18 @@ mod tests {
             ..Default::default()
         };
         let host = config.validate()?;
-        assert!(config.supplemental(host)?.is_none());
+        assert!(config.supplemental(host, 9332)?.is_none());
         config.roon_core_id = "c15245cb-7696-49de-be0a-af0a8f6c4f98".into();
-        assert!(config.supplemental(host)?.is_some());
-        assert!(config.supplemental(Some("203.0.113.1".parse()?)).is_err());
+        assert!(config.supplemental(host, 9332)?.is_some());
+        assert!(config
+            .supplemental(Some("203.0.113.1".parse()?), 9332)
+            .is_err());
         config.roon_broker_id = "ab".repeat(16);
-        assert!(config.supplemental(host).is_err());
+        assert!(config.supplemental(host, 9332).is_err());
         config.roon_core_id = "non-uuid".into();
-        assert!(config.supplemental(host)?.is_some());
+        assert!(config.supplemental(host, 9332)?.is_some());
         config.roon_broker_id.clear();
-        assert!(config.supplemental(host).is_err());
+        assert!(config.supplemental(host, 9332).is_err());
         Ok(())
     }
 

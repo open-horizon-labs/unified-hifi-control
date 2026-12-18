@@ -18,10 +18,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 mod collection;
+mod direct;
 mod history;
 mod hqp;
 pub(crate) mod memory;
 pub(crate) mod performance;
+pub use performance::ExpectedLineup;
 mod playing;
 mod volume;
 
@@ -65,6 +67,14 @@ pub enum Request {
         profile: String,
         id: String,
         enqueue: bool,
+        expected: Option<ExpectedLineup>,
+    },
+    FavoriteCurrent {
+        room: String,
+        #[serde(default)]
+        profile: String,
+        track: Value,
+        action: collection::Action,
     },
     Mark {
         room: String,
@@ -94,6 +104,7 @@ pub enum Request {
         room: String,
         id: String,
         enqueue: bool,
+        expected: Option<ExpectedLineup>,
     },
     Control {
         room: String,
@@ -198,8 +209,7 @@ async fn queue_page(state: &crate::api::AppState, room: &str, offset: u32) -> Re
     let args = json!({"zone_id":room, "offset":offset});
     // Only native Roon and LMS have paged MCP reads. Use the same registered
     // adapter for the other two, without changing the public tool contract.
-    let extension =
-        room.starts_with("roon:") && crate::music_actions::ready(state, room).await.is_none();
+    let extension = room.starts_with("roon:") && !state.roon.phone_direct().await;
     let data = if extension || room.starts_with("musicassistant:") {
         let provider = if extension { "roon" } else { "musicassistant" };
         state
@@ -302,6 +312,9 @@ async fn discovery(
         matches!(ZoneTarget::classify(room), ZoneTarget::Roon),
         "Choose a Roon room."
     );
+    if state.roon.phone_direct().await {
+        return direct::discovery(state, room, offset).await;
+    }
     let page = state
         .adapter_registry
         .library_content(
@@ -310,19 +323,54 @@ async fn discovery(
             &json!({"zone_id":room, "offset":offset}),
         )
         .await?;
+    let tracks = roon_selections(state, room, &page, true).await?;
+    Ok(json!({"offset":page["offset"],"total":page["total"],
+              "consumed":page["consumed"],"tracks":tracks}))
+}
+
+// Ungrouped artist hits carry an album count instead of a credit.
+fn roon_album_count(subtitle: &str) -> Option<u64> {
+    let (count, unit) = subtitle.trim().split_once(' ')?;
+    if unit.eq_ignore_ascii_case("album") || unit.eq_ignore_ascii_case("albums") {
+        count.parse().ok()
+    } else {
+        None
+    }
+}
+
+async fn roon_selections(
+    state: &crate::api::AppState,
+    room: &str,
+    page: &Value,
+    tracks_only: bool,
+) -> Result<Vec<Value>> {
     let session = page["session_key"]
         .as_str()
         .ok_or_else(|| anyhow!("Missing Roon session."))?;
+    let group = page["group"].as_str();
     let mut tracks = Vec::new();
     for hit in page["items"]
         .as_array()
         .ok_or_else(|| anyhow!("Missing Roon tracks."))?
     {
-        if hit["playable"] != true || hit["navigable"] != false {
+        if hit["playable"] != true || (tracks_only && hit["navigable"] != false) {
             continue;
         }
-        let (Some(key), Some(title)) = (hit["item_key"].as_str(), hit["title"].as_str()) else {
+        let key = hit["item_key"].as_str().filter(|key| !key.is_empty());
+        let (Some(key), Some(title)) = (key, hit["title"].as_str()) else {
             continue;
+        };
+        let albums = hit["subtitle"].as_str().and_then(roon_album_count);
+        let kind = match group {
+            _ if tracks_only => Some("track"),
+            Some("Artists") | None if albums == Some(0) => continue,
+            Some("Artists") => Some("artist"),
+            None if albums.is_some() => Some("artist"),
+            Some("Albums") => Some("album"),
+            _ if hit["navigable"] == true => Some("collection"),
+            Some("Tracks") => Some("track"),
+            Some(_) => Some("collection"),
+            None => None,
         };
         // A title-only re-walk could play a different version. On expiration
         // require a fresh selection instead of guessing which row it was.
@@ -338,12 +386,14 @@ async fn discovery(
                 title: title.into(),
             })
             .await;
-        let mut track = search_metadata(hit, title, Some("track"));
+        let mut track = search_metadata(hit, title, kind);
+        if kind == Some("artist") {
+            track["artist"] = "".into();
+        }
         track["id"] = format!("{room}|{token}").into();
         tracks.push(track);
     }
-    Ok(json!({"offset":page["offset"],"total":page["total"],
-              "consumed":page["consumed"],"tracks":tracks}))
+    Ok(tracks)
 }
 
 async fn search(state: &crate::api::AppState, room: &str, query: String) -> Result<Value> {
@@ -352,8 +402,27 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
     // them to a subtitle. Use the same mintability rules and play-ref handler.
     let mut rows = Vec::new();
     match ZoneTarget::classify(room) {
+        ZoneTarget::Roon if state.roon.phone_direct().await => {
+            return direct::search(state, room, &query).await;
+        }
+        ZoneTarget::Roon => {
+            let pages = state
+                .adapter_registry
+                .library_content(
+                    "roon",
+                    "library_matches",
+                    &json!({"zone_id":room,"query":query}),
+                )
+                .await?;
+            for page in pages
+                .as_array()
+                .ok_or_else(|| anyhow!("Missing Roon search results."))?
+            {
+                rows.extend(roon_selections(state, room, page, false).await?);
+            }
+        }
         ZoneTarget::Lms => {
-            for hit in state.lms.search(&query, Some(room), None).await? {
+            for hit in state.lms.search_for_player(&query, room).await? {
                 let Some(target) = LmsPlayTarget::mintable(&hit) else {
                     continue;
                 };
@@ -427,6 +496,10 @@ pub async fn companion_request(engine: &StandaloneEngine, request: Value) -> Res
         // A set nests several provider operations. Only pay for that large
         // future on a DJ request, not on every refresh, tap or artwork read.
         Some("cue") => Box::pin(performance::dispatch(engine, request)).await,
+        Some("useDirectRoon" | "directRoonListener") => {
+            engine.state().roon.direct_choice(request).await?;
+            Ok(json!({}))
+        }
         Some("journal" | "clearJournal" | "feedback" | "mix") => {
             ensure!(engine.journal_enabled, "Listening history is disabled.");
             memory::dispatch(engine, request).await
@@ -477,6 +550,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
         | Request::Queue { room, .. }
         | Request::Catalog { room, .. }
         | Request::PlayCatalog { room, .. }
+        | Request::FavoriteCurrent { room, .. }
         | Request::Mark { room, .. }
         | Request::Profiles { room }
         | Request::Albums { room, .. }
@@ -535,7 +609,25 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             profile,
             id,
             enqueue,
-        } => collection::play(state, &room, &profile, &id, enqueue).await,
+            expected,
+        } => {
+            if let Some(expected) = expected {
+                Box::pin(expected.check(engine, &room)).await?;
+            }
+            collection::play(state, &room, &profile, &id, enqueue).await
+        }
+        Request::FavoriteCurrent {
+            profile,
+            track,
+            action,
+            ..
+        } => {
+            playing::check_recording(&zone, Some(&track))?;
+            Box::pin(collection::favorite_current(
+                state, zone, profile, track, action,
+            ))
+            .await
+        }
         Request::Mark {
             room,
             profile,
@@ -545,7 +637,18 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
         } => collection::mark(state, &room, &profile, &id, shelf, action).await,
         Request::Search { room, query } => search(state, &room, query).await,
         Request::Discovery { room, offset } => discovery(state, &room, offset).await,
-        Request::Play { room, id, enqueue } => {
+        Request::Play {
+            room,
+            id,
+            enqueue,
+            expected,
+        } => {
+            if let Some(expected) = expected {
+                Box::pin(expected.check(engine, &room)).await?;
+            }
+            if room.starts_with("roon:") && state.roon.phone_direct().await {
+                return direct::play(state, &room, &id, enqueue).await;
+            }
             let token = id
                 .strip_prefix(&room)
                 .and_then(|id| id.strip_prefix('|'))
@@ -577,7 +680,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                     ("seek", Some(seconds))
                 }
             };
-            payload(
+            let data = payload(
                 transport::handle_control(
                     state,
                     transport::HifiControlTool {
@@ -590,7 +693,12 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                     },
                 )
                 .await,
-            )
+            )?;
+            ensure!(
+                !matches!(data["status"].as_str(), Some("submitted" | "accepted")),
+                "Roon did not confirm the command. Check the room before trying again."
+            );
+            Ok(data)
         }
         Request::Link { room, device } => {
             let args = serde_json::from_value(

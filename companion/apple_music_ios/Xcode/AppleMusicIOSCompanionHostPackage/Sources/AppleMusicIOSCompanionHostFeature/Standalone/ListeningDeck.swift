@@ -13,6 +13,7 @@ struct ListeningDeck: View {
     @State private var cover: UIImage?
     @State private var coverKey: String?
     @State private var scrub: Double?
+    @Environment(\.scenePhase) private var scenePhase
 
     private enum DeckPanel: String, Identifiable {
         case info, lyrics, queue
@@ -58,12 +59,11 @@ struct ListeningDeck: View {
                 }
                 HStack(spacing: 0) {
                     if room.current != nil {
-                        Menu {
-                            Button("Like", systemImage: "hand.thumbsup") { session.rate(.like) }
-                            Button("Dislike", systemImage: "hand.thumbsdown") { session.rate(.dislike) }
-                            Button("Mark as skipped", systemImage: "forward.end") { session.rate(.skip) }
-                        } label: { icon("DJ feedback", "hand.thumbsup", .title3) }
-                        .accessibilityHint("Saves feedback on this device. Doesn’t change your library.")
+                        favoriteButton
+                            .disabled(session.favoritePending)
+                            .task(id: scenePhase == .active ? session.favoriteTarget : nil) {
+                                if scenePhase == .active { await session.loadFavorite() }
+                            }
                     }
                     transport(.previous, "Previous", "backward.fill")
                     transport(room.playing ? .pause : .play, room.playing ? "Pause" : "Play",
@@ -112,6 +112,59 @@ struct ListeningDeck: View {
         }
         .onChange(of: room.current) { _, _ in scrub = nil }
         .task(id: room.current?.artworkKey) { await loadCover() }
+    }
+
+    @ViewBuilder private var feedback: some View {
+        Button("Dislike in DJ", systemImage: "hand.thumbsdown") { session.rate(.dislike, in: room) }
+        Button("Mark as skipped", systemImage: "forward.end") { session.rate(.skip, in: room) }
+    }
+
+    @ViewBuilder private var favoriteButton: some View {
+        switch session.favoriteStatus {
+        case .local:
+            Menu {
+                Button("Like in DJ", systemImage: "hand.thumbsup") { session.rate(.like, in: room) }
+                feedback
+            } label: { icon("DJ feedback", "hand.thumbsup", .title3) }
+            .accessibilityHint("Saves feedback on this device only.")
+        case .loading:
+            ProgressView().frame(maxWidth: .infinity, minHeight: 44).accessibilityLabel("Checking Favorites")
+        case .choose(let listeners):
+            Menu {
+                Section("Choose a Roon profile") {
+                    ForEach(listeners) { listener in
+                        Button(listener.name ?? listener.id) { session.chooseRoonListener(listener.id) }
+                    }
+                }
+                feedback
+            } label: { icon("Choose a Roon profile for Favorites", "person.crop.circle", .title3) }
+        case .unavailable(let reason):
+            Menu {
+                Section(reason) {
+                    Button("Check Favorites again", systemImage: "arrow.clockwise") { session.refreshFavorite() }
+                }
+                feedback
+            } label: { icon("Check Favorites again", "heart.slash", .title3) }
+        case .ready(let item):
+            if item.banned == true {
+                Menu {
+                    Section("Banned in Roon") { feedback }
+                } label: { icon("Banned in Roon", "heart.slash", .title3) }
+            } else if let target = session.favoriteTarget {
+                let title = item.favorite ? "Remove from \(target.player) Favorites" : "Add to \(target.player) Favorites"
+                Menu {
+                    Button(title, systemImage: item.favorite ? "heart.slash" : "heart") {
+                        Task { await session.toggleFavorite(item, for: target) }
+                    }
+                    feedback
+                } label: {
+                    icon(title, item.favorite ? "heart.fill" : "heart", .title3)
+                } primaryAction: {
+                    Task { await session.toggleFavorite(item, for: target) }
+                }
+                .accessibilityHint("Touch and hold for DJ feedback.")
+            }
+        }
     }
 
     private func panelContent(_ item: DeckPanel) -> some View {
@@ -324,7 +377,7 @@ struct TasteView: View {
             } footer: {
                 Text(session.modelAvailable
                      ? "The DJ uses these preferences unless you ask for something else."
-                     : "The DJ uses these preferences when Apple Intelligence is available. They don’t affect Mix or Search.")
+                     : "The DJ uses these preferences when a language model is available. They don’t affect Mix or Search.")
                 Text("To remove them, clear the text and tap Save.")
             }
         }

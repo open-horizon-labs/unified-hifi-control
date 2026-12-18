@@ -11,7 +11,28 @@
 #include <utility>
 
 namespace {
-constexpr const char *RoonIdentity[] = {"roonServerID", "roonCoreID", "roonBrokerID", "roonHost"};
+constexpr const char *RoonIdentity[] = {"roonCoreID", "roonBrokerID"};
+
+void retainFields(QVariantMap &config, const QVariantMap &saved,
+                  std::initializer_list<const char *> fields) {
+    for (const auto *field : fields) {
+        if (saved.contains(field))
+            config[field] = saved.value(field);
+        else
+            config.remove(field);
+    }
+}
+
+bool sameRoonAddress(const QVariantMap &a, const QVariantMap &b) {
+    const auto serverId = [](const QVariantMap &config) {
+        const auto id = config.value("roonServerID").toString();
+        return id.isEmpty() && config.value("roonHost").toString().isEmpty()
+            ? config.value("roonCoreID").toString() : id;
+    };
+    return a.value("roonHost").toString() == b.value("roonHost").toString()
+        && a.value("roonPort", 9330).toInt() == b.value("roonPort", 9330).toInt()
+        && serverId(a) == serverId(b);
+}
 } // namespace
 
 Companion::Companion(Embedded *engine, Music *music, QString directory, QObject *parent)
@@ -98,7 +119,7 @@ bool Companion::prepareHqpConfig(QVariantMap &config, const QVariantMap &saved) 
     const auto password = config.value("hqpPassword").toString();
     // Omitting a port means the stock port. A blank password may retain an
     // existing one only for the same native and web endpoints AND account.
-    const bool sameEndpoint = saved.value("hqplayer").toBool() &&
+    const bool sameEndpoint =
         config.value("hqpHost").toString().trimmed() == saved.value("hqpHost").toString().trimmed() &&
         config.value("hqpPort", 4321).toInt() == saved.value("hqpPort", 4321).toInt() &&
         config.value("hqpWebPort", 8088).toInt() == saved.value("hqpWebPort", 8088).toInt();
@@ -195,34 +216,50 @@ void Companion::connectLocal(QVariantMap config) {
     }
     if (!prepareHqpConfig(config, m_config))
         return finish(tr("Enter an HQPlayer web port between 1 and 65535."));
-    if (!config.value("roonLibrary").toBool()) {
-        config.remove("roonCoreID");
-        config.remove("roonBrokerID");
+    // A toggle pauses the provider; only explicit disconnect forgets the setup.
+    // For disabled providers retain saved fields, never an unfinished draft.
+    if (!config.value("roon").toBool())
+        retainFields(config, m_config, {"roonHost", "roonPort", "roonServerID", "roonCoreID",
+                                       "roonBrokerID", "roonLibrary"});
+    else if (!config.value("roonLibrary", !config.value("roonCoreID").toString().isEmpty()).toBool()) {
+        if (sameRoonAddress(config, m_config))
+            retainFields(config, m_config, {"roonCoreID", "roonBrokerID"});
+        else {
+            config.remove("roonCoreID");
+            config.remove("roonBrokerID");
+        }
     } else if (config.value("roonCoreID").toString().isEmpty()) {
         config["roonCoreID"] = config.value("roonServerID").toString();
     }
     // Never forward an old credential to a changed host, port, account or transport.
     auto retain = [&](const char *enabled, const char *key, const char *clear,
-                      std::initializer_list<const char *> fields) {
+                      std::initializer_list<std::pair<const char *, QVariant>> fields) {
         const bool forget = config.take(clear).toBool();
-        if (!config.value(enabled).toBool() || forget) {
+        if (!config.value(enabled).toBool()) {
+            for (const auto &field : fields)
+                retainFields(config, m_config, {field.first});
+            retainFields(config, m_config, {key});
+        } else if (forget) {
             config.remove(key);
         } else if (config.value(key).toString().isEmpty()) {
             config.remove(key);
-            if (m_config.value(enabled).toBool() && m_config.contains(key)
-                && std::all_of(fields.begin(), fields.end(), [&](const char *field) {
-                    return config.value(field) == m_config.value(field);
+            if (m_config.contains(key)
+                && std::all_of(fields.begin(), fields.end(), [&](const auto &field) {
+                    return config.value(field.first, field.second).toString()
+                        == m_config.value(field.first, field.second).toString();
                 }))
                 config[key] = m_config.value(key);
         }
     };
-    retain("lms", "lmsPassword", "clearLmsPassword", {"lmsHost", "lmsPort", "lmsUser"});
-    retain("musicAssistant", "maToken", "clearMaToken", {"maHost", "maPort", "maTLS"});
+    retain("lms", "lmsPassword", "clearLmsPassword",
+           {{"lmsHost", {}}, {"lmsPort", 9000}, {"lmsUser", {}}});
+    retain("musicAssistant", "maToken", "clearMaToken",
+           {{"maHost", {}}, {"maPort", 8095}, {"maTLS", true}});
+    if (!config.value("hqplayer").toBool())
+        retainFields(config, m_config, {"hqpHost", "hqpPort", "hqpWebPort", "hqpUsername", "hqpPassword"});
 
     config.remove("listener");
-    if (config.value("roon").toBool() && config.value("roonLibrary").toBool()
-        && m_config.contains("listener")
-        && config.value("roonPort", 9330) == m_config.value("roonPort", 9330)
+    if (m_config.contains("listener") && sameRoonAddress(config, m_config)
         && std::all_of(std::begin(RoonIdentity), std::end(RoonIdentity), [&](const char *key) {
             return config.value(key).toString() == m_config.value(key).toString();
         }))
@@ -283,6 +320,16 @@ void Companion::restart(QVariantMap config, bool save, QJsonObject server) {
 void Companion::start(QVariantMap config, bool save, quint64 id, QJsonObject server, QString rejected) {
     auto options = QJsonObject::fromVariantMap(config);
     options.insert("journal", true);
+    if (!config.value("roonLibrary", !config.value("roonCoreID").toString().isEmpty()).toBool()) {
+        options.remove("roonCoreID");
+        options.remove("roonBrokerID");
+    }
+    if (!config.value("lms").toBool())
+        options.remove("lmsPassword");
+    if (!config.value("musicAssistant").toBool())
+        options.remove("maToken");
+    if (!config.value("hqplayer").toBool())
+        options.remove("hqpPassword");
     if (!server.isEmpty()) {
         options["roonHost"] = server["host"];
         options["roonPort"] = server["port"];
@@ -384,6 +431,7 @@ void Companion::refresh() {
         return;
     if (local() && !running())
         return restore();
+    emit refreshFavorite();
     if (running() && m_config.value("roon").toBool()) {
         const auto id = begin();
         if (id != m_request)
@@ -404,13 +452,25 @@ void Companion::refresh() {
                         return;
                     if (!error.isEmpty())
                         return finish(error);
-                    const auto state = m_connection.value("state").toString();
-                    if (state == "authorizing" || state == "connected")
-                        return finish();
                     const auto servers = value.toArray();
                     for (const QJsonValue &server : servers) {
-                        if (server["id"] == serverID)
-                            return restart(m_config, false, server.toObject());
+                        if (server["id"] != serverID)
+                            continue;
+                        // The old endpoint can recover while discovery is running.
+                        m_engine->call({{"op", "roonConnection"}}, this,
+                                       [this, id, server](QJsonValue info, QString error) {
+                            if (id != m_request)
+                                return;
+                            if (!error.isEmpty())
+                                return finish(error);
+                            const auto state = info["state"].toString();
+                            if (state == "authorizing" || state == "connected") {
+                                updateStatus();
+                                return finish();
+                            }
+                            restart(m_config, false, server.toObject());
+                        });
+                        return;
                     }
                     finish(unavailable);
                 });
@@ -434,6 +494,16 @@ void Companion::retryApproval() {
             updateStatus();
         });
     }
+}
+
+void Companion::useDirectRoon(QString directID, bool enabled) {
+    if (!running() || busy() || m_connection.value("state") != "authorizing"
+        || directID.isEmpty() || m_connection.value("directID") != directID)
+        return;
+    QJsonObject request{{"op", "useDirectRoon"}, {"directID", directID}, {"enabled", enabled}};
+    if (enabled)
+        request["listener"] = m_config.value("listener").toString();
+    execute(std::move(request), [this](QJsonValue) { updateStatus(); });
 }
 
 void Companion::invalidateStatus() {

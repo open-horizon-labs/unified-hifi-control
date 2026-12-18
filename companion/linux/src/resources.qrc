@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file>DeckComboBox.qml</file>
         <file>NetworkPanel.qml</file>
         <file>HistoryPanel.qml</file>
         <file>DiagnosticsPanel.qml</file>

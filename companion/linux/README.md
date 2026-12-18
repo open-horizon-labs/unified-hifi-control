@@ -1,6 +1,10 @@
 # HiPhi DJ
 
-Pin a room and play music directly from Linux. No bridge or account is required. Use **Players & network** to connect Roon, Lyrion, Music Assistant, HQPlayer, OpenHome, UPnP or an amplifier. For Roon, select your server and enable **HiPhi DJ (Linux)** in **Roon → Settings → Extensions**. This is separate from your iPhone and NAS approvals. Enable **Roon library** and choose a listener to use Favorites and Listen Later, including played albums.
+Pin a room and play music directly from Linux. No bridge or account is required. Use **Players & network** to connect Roon, Lyrion, Music Assistant, HQPlayer, OpenHome, UPnP or an amplifier.
+
+For Roon, select your server. We recommend enabling **HiPhi DJ (Linux)** in **Roon → Settings → Extensions**. This is separate from your iPhone and NAS approvals. Once approved, DJ uses the extension wherever possible and connects directly only for features the extension doesn’t support.
+
+If **Use direct while waiting for approval** appears in **Players & network**, you can choose it for that server. **Stop direct connection** ends that access without disconnecting other players. DJ won’t remember the choice for a new approval request. Enable **Roon library** and choose a listener to use Favorites and Listen Later, including played albums.
 
 Search with **Ctrl+F**, or press **Ctrl+Enter** to preview a request without playing anything. Pick a recording, edit a mix, play now or add to the queue. **Surprise me** and **More like this** use your local players. A set stops steering if you pause or someone else changes the queue. **Ctrl+H** opens listening history. Clearing it removes this app’s listening journal, not your player’s own history.
 
@@ -32,7 +36,9 @@ When the queue runs low, the DJ checks the pinned room's playback and queue befo
 
 Drag the volume slider and release to set the room’s level, or tap − and + for fine adjustments. Rapid taps combine into one change. The range, ceiling and step come from the room or its linked amplifier. Only you control volume, not the DJ agent. On the web, tap the album cover for track details and the list icon for the queue. **Ask about this track** answers without changing playback. **Conversation** opens the full exchange. Use the three dots beside the title to change rooms, edit your listening profile, reload the app, or end a session.
 
-**Next** skips the current track. The heart saves or removes a like in DJ, not in your music service. DJ remembers the title, artist and album across rooms and can share likes with the model. On the web, open the queue to see what’s playing next or ask about the current track without changing playback, steering or your taste profile.
+The heart shows where **Like** and **Unlike** apply, on Linux and in the browser. With a direct connection, it shows the current track’s status in **Roon** Favorites (choose a profile in **Library**, Ctrl+L, if asked) or shared **LMS** Favorites for local tracks. A confirmed change also updates DJ. If the service can’t confirm a change, refresh before trying again.
+
+**DJ** means local feedback only. This includes bridge connections, Roon without a writable library, and LMS streams. DJ remembers the title, artist and album across rooms and can share likes with the model. **Next** skips the track. Skipping, disliking, clearing feedback and clearing history never remove a favorite from your music service.
 
 Say or type **“Move playback to hqp”** to take the current queue to another Roon room, or move between two Music Assistant rooms. Use the room’s name and pause any playback there first. The bridge must support queue transfer. DJ keeps the conversation and follows the set only after the first room stops playing and the same recording is playing in the new room. Choosing a room manually just changes which room you control.
 

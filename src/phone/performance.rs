@@ -85,6 +85,9 @@ struct State {
     sequence: u64,
     token: CancellationToken,
     busy: bool,
+    // One outstanding model request per engine. Passive observations don't supersede it.
+    guard: u64,
+    snapshot: Option<Lineup>,
     set: Option<Set>,
     pending: Option<Pending>,
 }
@@ -109,6 +112,7 @@ impl Default for Performance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Action {
+    Snapshot,
     Surprise,
     Similar,
     Reject,
@@ -138,6 +142,9 @@ struct Cue {
     /// Host issue order. A cue older than one that already took control is ignored.
     #[serde(default)]
     sequence: Option<u64>,
+    /// Opaque, single-use handle to the lineup before asynchronous model work.
+    guard: Option<u64>,
+    required_artist: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -161,17 +168,28 @@ fn interrupted(error: &anyhow::Error) -> bool {
     error.is::<Interrupted>()
 }
 
+/// Only a fully confirmed write can be presented as routine feedback. A partial
+/// write can return tracks too; never infer success from them or parse `notice`.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Receipt {
+    Playing,
+    Queued,
+    Finished,
+}
+
 #[derive(Default)]
 struct Outcome {
     notice: String,
     tracks: Option<Vec<Track>>,
+    receipt: Option<Receipt>,
 }
 
 impl Outcome {
     fn notice(text: impl Into<String>) -> Self {
         Self {
             notice: text.into(),
-            tracks: None,
+            ..Self::default()
         }
     }
 }
@@ -183,6 +201,7 @@ pub(crate) struct Turn<'a> {
     token: CancellationToken,
     /// Preview turns read only; they can never be admitted to write or commit.
     writes: bool,
+    expected: Option<Lineup>,
     trace: Mutex<Vec<Step>>,
     now: f64,
 }
@@ -321,15 +340,22 @@ impl Performance {
             revision,
             token,
             writes,
+            expected: None,
             trace: Mutex::new(Vec::new()),
             now,
         }
     }
 
     /// Cancel whatever is running and take control. None if a newer cue already has it.
-    fn takeover(&self, action: Action, sequence: Option<u64>, now: f64) -> Option<Takeover<'_>> {
+    fn takeover(&self, cue: &Cue, now: f64) -> Option<Takeover<'_>> {
         let mut state = self.lock();
-        if let Some(sequence) = sequence {
+        if cue
+            .guard
+            .is_some_and(|id| state.guard != id || state.snapshot.is_none())
+        {
+            return None;
+        }
+        if let Some(sequence) = cue.sequence {
             if sequence < state.sequence {
                 return None;
             }
@@ -339,10 +365,12 @@ impl Performance {
         state.token.cancel();
         state.token = CancellationToken::new();
         let was_busy = state.busy;
-        state.busy = action != Action::End;
+        state.busy = cue.action != Action::End;
         let previous = state.set.take();
         let pending = state.pending.take();
-        let turn = self.turn(state.revision, state.token.clone(), true, now);
+        let mut turn = self.turn(state.revision, state.token.clone(), true, now);
+        state.guard += 1;
+        turn.expected = state.snapshot.take().filter(|_| cue.guard.is_some());
         Some(Takeover {
             turn,
             previous,
@@ -403,10 +431,29 @@ impl Performance {
         );
         let now = unix_now();
         match cue.action {
+            Action::Snapshot => {
+                // Reserve before awaiting the player so an older read can never
+                // overwrite a newer snapshot, or restore one revoked by End.
+                let guard = {
+                    let mut state = self.lock();
+                    state.guard += 1;
+                    state.snapshot = None;
+                    state.guard
+                };
+                let turn = self.turn(0, CancellationToken::new(), false, now);
+                let snapshot = lineup::read(&turn, player, &room, None).await?;
+                ensure!(
+                    !snapshot.room.can_read_queue || snapshot.upcoming.is_some(),
+                    "I couldn’t check the queue. Refresh the room and try again."
+                );
+                let mut state = self.lock();
+                ensure!(state.guard == guard, Interrupted);
+                state.snapshot = Some(snapshot);
+                Ok(json!({"guard":guard}))
+            }
             Action::Preview => {
                 let turn = self.turn(0, CancellationToken::new(), false, now);
-                let query = cue.query.unwrap_or_default();
-                let result = turn.preview(player, &room, &query).await;
+                let result = turn.preview(player, &room, &cue).await;
                 Ok(self.reply(&room, &turn, result))
             }
             Action::Observe => {
@@ -419,7 +466,7 @@ impl Performance {
                 Ok(self.reply(&room, &turn, result))
             }
             action => {
-                let Some(claim) = self.takeover(action, cue.sequence, now) else {
+                let Some(claim) = self.takeover(&cue, now) else {
                     let turn = self.turn(0, CancellationToken::new(), false, now);
                     let mut reply = self.reply(&room, &turn, Ok(Outcome::default()));
                     reply["interrupted"] = true.into();
@@ -428,7 +475,6 @@ impl Performance {
                 };
                 self.idle().await;
                 let turn = &claim.turn;
-                let tracks = cue.tracks.unwrap_or_default();
                 let result = match action {
                     Action::End => {
                         let ended =
@@ -448,20 +494,16 @@ impl Performance {
                         }))
                     }
                     Action::Play | Action::Append | Action::AfterCurrent | Action::Accept => {
-                        turn.direct(player, &room, action, tracks, claim.pending)
-                            .await
-                    }
-                    _ => {
-                        turn.programme(
+                        turn.direct(
                             player,
                             &room,
                             action,
-                            cue.query,
-                            cue.profile,
-                            claim.previous,
+                            cue.tracks.unwrap_or_default(),
+                            claim.pending,
                         )
                         .await
                     }
+                    _ => turn.programme(player, &room, cue, claim.previous).await,
                 };
                 self.finish(turn, result.is_err());
                 Ok(self.reply(&room, turn, result))
@@ -501,6 +543,9 @@ impl Performance {
             body["confirmation"] = pending.prompt.clone().into();
         }
         drop(state);
+        if let Some(receipt) = outcome.receipt {
+            body["receipt"] = json!(receipt);
+        }
         if let Some(tracks) = outcome.tracks {
             body["tracks"] = json!(tracks);
         }
@@ -569,8 +614,25 @@ impl Player for EnginePlayer<'_> {
             room: room.into(),
             id: id.into(),
             enqueue,
+            expected: None,
         };
         Box::pin(super::dispatch(self.0, request)).await.map(drop)
+    }
+}
+
+/// The iOS director reads its own lineup. Revalidate it on the Rust side of
+/// the serial worker, where a command can have waited behind an earlier one.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct ExpectedLineup(Box<Lineup>);
+
+impl ExpectedLineup {
+    pub(super) async fn check(self, engine: &StandaloneEngine, room: &str) -> Result<()> {
+        let mut turn = engine
+            .performance
+            .turn(0, CancellationToken::new(), false, unix_now());
+        turn.expected = Some(*self.0);
+        turn.initial(&EnginePlayer(engine), room).await.map(drop)
     }
 }
 

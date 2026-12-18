@@ -6,10 +6,17 @@ To open an existing server, choose **Controls → Unified Hi-Fi Control**.
 
 Tap **Surprise me** to start a new set in the pinned room, even if music
 is already queued. In Roon, the DJ can pick a track from your library
-without Apple Intelligence. **Search**, **Mix from history** and playback
-controls also work without it.
+without a language model. **Search**, **Mix from history** and playback
+controls also work without one.
 
-With Apple Intelligence, type a request or tap the mic to dictate. Try
+Choose the language model in **Settings → Language model**: Apple
+Intelligence, or Gemma 4 on this iPhone. Gemma doesn’t need Apple
+Intelligence. Tap **Download Gemma 4** to fetch it (about 2.5 GB, over Wi‑Fi)
+from Hugging Face; HiPhi checks the file before using it. You can cancel,
+resume after an interruption, or delete it there. Gemma is recommended for
+iPhones with 6 GB of memory or more. HiPhi never switches models on its own.
+
+With a language model, type a request or tap the mic to dictate. Try
 “Lively rock instead of EDM,” then “More bluesy.” Send starts the music.
 Hold Send to preview instead. Questions about the track don’t change playback.
 
@@ -27,20 +34,37 @@ controller changes the queue, DJ won’t automatically take it back.
 with a UHC server. Neither is required for local players. AirPlay output,
 listening preferences and listening history are also in Settings.
 
-In the standalone **DJ** tab, choose **Connect local players → Roon → Connect**.
-Allow Local Network access. In Roon, select the same server, open
-**Settings → Extensions** and enable **HiPhi DJ (iOS)**. This is
-separate from **Unified Hi-Fi Control** on your NAS. If the entry is missing,
-keep DJ open, tap **Request approval again** and check Roon on another device.
-If several servers answer, choose yours. The app
-remembers the server, not its IP address. For a server outside the phone’s
-local IPv4 range or a network that blocks discovery, turn on **Enter address manually**.
+In the standalone **DJ** tab, open **Connect local players** and turn on **Roon**.
+The app looks for your server and saves valid player settings automatically.
+Tap **Done** to leave the settings. Allow Local Network access when prompted.
+If several servers answer, choose yours. The app remembers the server,
+not its IP address. For a server outside the phone’s local IPv4 range or a
+network that blocks discovery, turn on **Enter address manually**.
 
-Turn on **Roon library** for the separate native connection. Pin a Roon room,
-choose **Library**, then choose a Roon profile. Browse **Favorites**, **Listen Later**
+We recommend enabling **HiPhi DJ (iOS)** in **Roon → Settings → Extensions**
+on that server. It’s separate from **Unified Hi-Fi Control** on your NAS.
+If the entry is missing, keep DJ open, tap **Request approval again** and
+check Roon on another device.
+
+To start listening sooner, tap **Use direct while waiting for approval**
+if offered. This applies only to the current request on that server. Open
+**Local network settings** to check progress or tap **Stop direct connection**
+without disconnecting other players. Once you approve the extension, DJ uses
+the direct connection only for features the extension doesn’t support.
+If approval is revoked or a new request starts, you’ll need to opt in again.
+
+To keep using the library after approval, turn on **Roon library**. Pin a
+Roon room, open **Library**, then choose your Roon profile. This profile
+also guides DJ’s picks while connected directly. Browse **Favorites**, **Listen Later**
 (including played albums) or **Search**. Open an exact album or track to
 play, queue, add or remove a favorite. Albums can also be added to Listen Later,
-marked played or unplayed, and removed. DJ feedback is local, not a Roon favorite.
+marked played or unplayed, and removed.
+
+Tap the heart on Now Playing to add or remove the current track in **Roon Favorites**
+for your selected profile or in **LMS Favorites** for everyone on that server.
+The filled heart means the player confirmed the favorite. Touch and hold for DJ feedback.
+For players without writable Favorites, **Like in DJ** stays on this device.
+Dislike and skip never change Favorites or ban tracks.
 
 For HQPlayer, enter the server and control port in **Local network settings**.
 Pin the source room, then choose **Controls → Pair HQPlayer**. This adds a
@@ -51,13 +75,13 @@ control playback and volume directly. Mute sets the minimum volume; raise
 it explicitly to listen again. For saved profiles, add the HQPlayer Embedded
 web login on a trusted LAN. Loading a profile restarts HQPlayer.
 
-On devices with Apple Intelligence available, ask in the panel or mention
+With a language model available, ask in the panel or mention
 “HQPlayer” in a DJ request. The assistant can read the settings and propose
 a change. Tap the proposed action to apply it to that room. The panel
 checks the pairing and available choices again before sending the command.
 To use a different assistant, tap **Share** in HQPlayer. Choose where to
 send the settings and profile names, then paste its suggested JSON back
-into the same panel for review. This works without Apple Intelligence.
+into the same panel for review. This works without a language model.
 
 Tap the cover for recording details, **Lyrics** for available Roon lyrics,
 or **Queue** to see what the player reports. Tap or hold volume controls

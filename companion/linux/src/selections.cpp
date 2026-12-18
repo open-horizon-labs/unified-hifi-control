@@ -126,7 +126,7 @@ void Companion::loadProfiles() {
         QString selected;
         for (const auto &profile : std::as_const(m_profiles)) {
             const auto id = profile.toMap().value("id").toString();
-            if (m_profiles.size() == 1 || saved == id) {
+            if ((saved.isEmpty() && m_profiles.size() == 1) || saved == id) {
                 selected = id;
                 break;
             }
@@ -144,13 +144,23 @@ void Companion::selectProfile(QString id) {
     for (const auto &profile : std::as_const(m_profiles)) {
         if (profile.toMap().value("id") != id)
             continue;
-        m_profile = id;
-        m_config["listener"] = id;
-        resetLibrarySelection();
-        const bool saved = persist(m_config);
-        emit changed();
-        if (!saved)
-            emit message(tr("Couldn’t save the selected listener."));
+        const auto select = [this, id, scope = m_scope](QJsonValue) {
+            if (scope == m_scope && libraryReady()) {
+                m_profile = id;
+                resetLibrarySelection();
+            }
+            m_config["listener"] = id;
+            if (!persist(m_config))
+                emit message(tr("Couldn’t save the selected listener."));
+        };
+        const auto directID = m_connection.value("directID").toString();
+        if (m_connection.value("state") == "authorizing" && !directID.isEmpty()
+            && m_connection.value("direct") != "available") {
+            execute({{"op", "directRoonListener"}, {"directID", directID}, {"listener", id}}, select);
+        } else {
+            select({});
+            emit changed();
+        }
         return;
     }
 }
@@ -208,7 +218,8 @@ void Companion::mark(QString id, QString shelf, QString action) {
         return;
     callRoom({{"op", "mark"}, {"room", m_room}, {"profile", m_profile},
               {"id", id}, {"shelf", shelf}, {"action", action}},
-             [this, request, id](QJsonValue data, QString error) {
+             [this, request, id, favoriteEdit = shelf == "favorites" && action != "status"]
+             (QJsonValue data, QString error) {
         if (request != m_request)
             return;
         if (m_marks.value("id") == id) {
@@ -216,12 +227,18 @@ void Companion::mark(QString id, QString shelf, QString action) {
             m_marks["busy"] = false;
             m_marks["error"] = error;
         }
+        if (favoriteEdit && error.isEmpty())
+            emit refreshFavorite();
         finish(error);
     });
 }
 
+bool Companion::catalogPlayback() const {
+    return m_library == "ready" || (m_library == "readOnly" && m_connection.value("direct") == "ready");
+}
+
 void Companion::playCatalog(QString id, bool enqueue) {
-    if (busy() || !running() || m_library != "ready")
+    if (busy() || !running() || !catalogPlayback())
         return;
     if (m_nativeEnding || m_writeRequest)
         return emit message(tr("The previous DJ action is still stopping. Try again."));
@@ -239,7 +256,7 @@ void Companion::playCatalog(QString id, bool enqueue) {
             m_catalogPending = false;
             if (!error.isEmpty())
                 return finish(error);
-            if (m_library != "ready" || !currentAlbum(id))
+            if (!catalogPlayback() || !currentAlbum(id))
                 return finish(tr("Choose the item again for this room and listener."));
             m_writeRequest = request;
             callRoom({{"op", "playCatalog"}, {"room", m_room}, {"profile", m_profile},

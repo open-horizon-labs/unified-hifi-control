@@ -8,19 +8,33 @@ import HiPhiDJ
 final class PhoneMusic: DJSetPlayer {
     private static let roomID = "applemusic:iphone"
     private var player: SystemMusicPlayer { .shared }
+    private var enabled: Bool
+    private let authorization: @MainActor () -> MusicAuthorization.Status
+
+    init(enabled: Bool, authorization: @escaping @MainActor () -> MusicAuthorization.Status = { AppleMusicAuthorization.status }) {
+        self.enabled = enabled
+        self.authorization = authorization
+    }
 
     // Keep the exact MusicKit objects offered to the listener across DJ searches.
     // A title, a model suggestion or a now-playing observation isn't a play request.
     private var songs: [String: Song] = [:]
     func clearPreview() { songs.removeAll() }
 
-    var authorized: Bool { AppleMusicAuthorization.status == .authorized }
+    private var authorized: Bool { enabled && authorization() == .authorized }
 
-    func authorize() async throws {
-        if AppleMusicAuthorization.status == .notDetermined {
+    func enable() async throws {
+        if authorization() == .notDetermined {
             await AppleMusicAuthorization.request()
         }
+        try Task.checkCancellation()
         try requireAuthorization()
+        enabled = true
+    }
+
+    func disable() {
+        enabled = false
+        clearPreview()
     }
 
     func rooms() async throws -> [DJRoom] {
@@ -72,7 +86,7 @@ final class PhoneMusic: DJSetPlayer {
         return tracks
     }
 
-    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws {
+    func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
         try requireRoom(room)
         guard let song = songs[track.id] else {
             throw DJError("Search Apple Music again to select this song.")
@@ -116,11 +130,12 @@ final class PhoneMusic: DJSetPlayer {
     private func requireRoom(_ room: DJRoom) throws {
         try Task.checkCancellation()
         guard room.id == Self.roomID else { throw DJError("Pin “This device” to use Apple Music.") }
+        guard enabled else { throw DJError("Enable Apple Music in Settings → Music on this device.") }
         try requireAuthorization()
     }
 
     private func requireAuthorization() throws {
-        switch AppleMusicAuthorization.status {
+        switch authorization() {
         case .authorized: return
         case .denied: throw DJError("In Settings, allow HiPhi DJ to access Media & Apple Music.")
         case .restricted: throw DJError("Apple Music access is restricted on this device.")

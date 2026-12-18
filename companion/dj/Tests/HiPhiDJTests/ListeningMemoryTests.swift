@@ -19,6 +19,23 @@ final class ListeningMemoryTests: XCTestCase {
         XCTAssertEqual(memory.events[0].track.id, "")
     }
 
+    func testRemovingALikePreservesOtherRoomsEditionsSkipsAndLiveListeningTime() {
+        var memory = ListeningMemory()
+        let other = DJTrack(id: "", title: track.title, artist: track.artist, album: "Live")
+        memory.rate(.like, track: track, roomID: "one", at: start)
+        memory.rate(.like, track: track, roomID: "two", at: start)
+        memory.rate(.like, track: other, roomID: "one", at: start)
+        memory.rate(.skip, track: track, roomID: "one", at: start)
+        memory.observe([room("one")], at: start)
+        memory.observe([room("one")], at: start.addingTimeInterval(3))
+        memory.removeLike(track: track, roomID: "one")
+        memory.observe([room("one")], at: start.addingTimeInterval(7))
+        XCTAssertEqual(memory.matching(roomID: "one", album: "Record").compactMap(\.feedback), [.skip])
+        XCTAssertEqual(memory.matching(roomID: "two").compactMap(\.feedback), [.like])
+        XCTAssertEqual(memory.matching(album: "Live").compactMap(\.feedback), [.like])
+        XCTAssertEqual(memory.events.filter { $0.feedback == nil }.map(\.observedSeconds), [7])
+    }
+
     func testFeedbackSurvivesRestartAndFilteringWithoutPretendingItWasPlayed() throws {
         var memory = ListeningMemory()
         memory.rate(.like, track: track, roomID: "one", at: start)

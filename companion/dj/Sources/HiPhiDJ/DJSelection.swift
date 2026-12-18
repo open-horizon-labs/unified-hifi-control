@@ -46,11 +46,17 @@ struct DJSelection {
         return rows
     }
 
-    func prompt(preferences: String, excluding: [DJTrack], includeMemory: Bool = true) throws -> String {
+    var musicRows: [[String]] {
         var rows = [["direction", brief.summary]]
+        if let cue = brief.cue { rows += cue.rows }
         if !brief.exclusions.isEmpty { rows.append(["avoid"] + brief.exclusions) }
         if let anchor = brief.anchor { rows.append(["anchor", anchor.artist, anchor.title]) }
         if brief.discovery { rows.append(["discovery", "Choose unfamiliar artists"]) }
+        return rows
+    }
+
+    func prompt(preferences: String, excluding: [DJTrack], includeMemory: Bool = true) throws -> String {
+        var rows = musicRows
         if includeMemory {
             if !preferences.isEmpty && !excluded(preferences) { rows.append(["preferences", preferences]) }
             rows += inspiration
@@ -91,11 +97,11 @@ struct DJSelection {
         guard track.credits(recording.artist) else { return "Different artist" }
         guard !excluded(track) else { return "Excluded by request" }
         // A release can identify a different performance even with a bare title.
+        return wrongEdition(track.album ?? "", requested: recording.title) ? "Different edition" : nil
+    }
+
+    func wrongEdition(_ value: String, requested: String) -> Bool {
         let edition = #/\b(live|karaoke|remix|remixes|tribute|covers|instrumental|remastered|remaster|acoustic|demo)\b/#
-        if let variant = DJProgram.key(track.album ?? "").firstMatch(of: edition),
-           !DJProgram.contains(recording.title, String(variant.1)) {
-            return "Different edition"
-        }
-        return nil
+        return DJProgram.key(value).matches(of: edition).contains { !DJProgram.contains(requested, String($0.1)) }
     }
 }

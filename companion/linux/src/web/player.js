@@ -9,6 +9,7 @@ const panel = el("panel"),
   volumeDown = el("volumeDown"),
   volumeUp = el("volumeUp"),
   volumeError = el("volumeError"),
+  like = el("like"),
   queuePanel = el("queue"),
   queueItems = el("queueItems"),
   trackForm = el("trackQuestion"),
@@ -317,8 +318,23 @@ function renderTrackActions(s, busy) {
   const tracked = pinned(s) && !!s.trackRevision && !s.interviewMode,
     canAsk = tracked && ready(s);
   el("next").disabled = !online || !!pending || !tracked || !s.canNext;
-  el("like").disabled = !online || !!pending || !tracked || !s.canLike;
-  el("like").setAttribute("aria-pressed", String(!!s.liked));
+  const target = s.likeProvider || "DJ only";
+  like.disabled = !online || !!pending || !tracked || !s.canLike;
+  like.setAttribute("aria-pressed", String(!!s.liked));
+  like.setAttribute("aria-busy", String(!!s.likePending));
+  like.title = s.likePending
+    ? `Checking ${target}…`
+    : s.likeError
+      ? `${target} Favorites unavailable`
+      : `${s.liked ? "Unlike" : "Like"} in ${target === "LMS" ? "shared LMS Favorites" : target}`;
+  like.setAttribute("aria-label", like.title);
+  showText(el("likeTarget"), tracked ? target : "");
+  showText(
+    el("likeError"),
+    s.likeError === "Choose a Roon profile in Library."
+      ? "Choose a Roon profile in Library on Linux."
+      : s.likeError || "",
+  );
   el("toggleQueue").disabled =
     queuePanel.hidden && (!online || !pinned(s) || s.interviewMode);
   trackForm.hidden = !questionTrack || !ready(s) || s.interviewMode;
@@ -390,7 +406,22 @@ trackForm.onsubmit = async (event) => {
   }
 };
 el("next").onclick = () => request("next");
-el("like").onclick = () => request("like", !state.liked);
+let pressedLike;
+function captureLike() {
+  const { zoneId, trackRevision, likeRevision, liked } = state;
+  pressedLike = { zoneId, trackRevision, likeRevision, liked };
+}
+like.onpointerdown = captureLike;
+like.onpointercancel = () => (pressedLike = null);
+like.onkeydown = (event) => {
+  if (!event.repeat && (event.key === " " || event.key === "Enter"))
+    captureLike();
+};
+like.onclick = () => {
+  const track = pressedLike || state;
+  pressedLike = null;
+  request("like", !track.liked, "", track);
+};
 
 function controls() {
   if (!state) return;
@@ -544,10 +575,9 @@ el("draftSet").onclick = async () => {
 function render(s) {
   const old = state,
     t = s.track;
-  if (s.zoneId !== old?.zoneId) {
-    volumeError.textContent = "";
+  if (s.zoneId !== old?.zoneId) volumeError.textContent = "";
+  if (!sameTrack(old, s) || old?.likeRevision !== s.likeRevision)
     el("playerError").textContent = "";
-  }
   if (!queuePanel.hidden && !sameTrack(old, s)) {
     queueRefresh = true;
     el("queueError").textContent = "";
@@ -722,13 +752,21 @@ async function request(action, value = "", choice = "", track = state) {
       "The track changed. Check what’s playing and try again.";
     return false;
   }
+  if (action === "like" && track.likeRevision !== state.likeRevision) {
+    error.textContent = "Favorites changed. Check the heart and try again.";
+    return false;
+  }
   if (error) error.textContent = "";
   const id = ++generation;
   pending = action || "";
   controls();
   try {
     const payload = { action, value, zoneId: state?.zoneId };
-    if (trackBound) payload.trackRevision = track.trackRevision;
+    // The heart has its own opaque guard: a listener or destination change
+    // must not invalidate questions and transport on the same recording.
+    if (trackBound)
+      payload.trackRevision =
+        action === "like" ? track.likeRevision : track.trackRevision;
     if (action === "volume") payload.volumeRevision = state.volume.revision;
     if (action === "taste") {
       payload.tasteRevision = state.tasteStep.revision;

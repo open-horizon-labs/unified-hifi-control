@@ -20,6 +20,13 @@ firmware/version.json
 /crates/phone/android/.gradle/
 /crates/phone/android/build/
 /crates/phone/android/local.properties
+/companion/android/.gradle/
+/companion/android/.kotlin/
+/companion/android/local.properties
+/companion/android/build/
+/companion/android/app/build/
+/companion/android/endpoint/build/
+/companion/android/roonpackager/build/
 # Note: Cargo.lock is committed for reproducible binary builds
 dist/
 

@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Basic as Basic
-import QtQuick.Controls.Material as Styled
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -9,8 +8,7 @@ import QtQuick.Window
 //
 // The panel edits a draft of `backend.companion.settings` and sends the whole
 // configuration through `connectLocal`. Credentials are write-only: the engine never
-// returns them, so a secret key is sent only when the user typed one, asked to remove it,
-// or changed the endpoint it was saved for. Omitting a key keeps the saved secret.
+// returns them. Send a secret only on completion, and only for the endpoint it belongs to.
 Item {
     id: root
 
@@ -34,6 +32,7 @@ Item {
     }
     readonly property string extensionName: String(link.extensionName ?? link.extension ?? "") || "HiPhi DJ"
     readonly property string serverName: String(link.serverName ?? link.server ?? "")
+    readonly property string direct: link.state === "authorizing" && link.directID ? link.direct ?? "" : ""
     readonly property color onAccent: luminance(host.accent) > 0.45 ? "#06141f" : "#ffffff"
     readonly property color danger: host.color.hslLightness < 0.5 ? "#ff9a8f" : "#b3261e"
 
@@ -44,7 +43,10 @@ Item {
     property bool clearLmsPassword: false
     property bool clearHqpPassword: false
     property bool clearMaToken: false
-    property var fields: ({})
+    property string editingGroup: ""
+    property bool savePending: false
+    property string retryAction: ""
+    property bool selectingServer: false
 
     // Set before dispatch; busyChanged delivers the completion for this operation.
     property string phase: ""
@@ -56,14 +58,11 @@ Item {
     property var chosenServer: null
     property string chosenBroker: ""
     property string linkRoom: ""
-    property string discoveringFromRoom: ""
 
     readonly property bool dirty: JSON.stringify(draft) !== JSON.stringify(base)
         || lmsPassword.text !== "" || maToken.text !== "" || hqpPassword.text !== ""
-        || clearLmsPassword || clearMaToken || clearHqpPassword
+        || clearLmsPassword || clearMaToken || clearHqpPassword || chosenServer !== null
     readonly property var issues: problems(draft)
-    readonly property var order: ["roonHost", "roonPort", "roonCoreID", "roonBrokerID", "lmsHost", "lmsPort",
-        "maHost", "maPort", "hqpHost", "hqpPort", "hqpWebPort", "hqpUsername"]
 
     implicitHeight: Math.min(390, form.implicitHeight)
 
@@ -82,7 +81,7 @@ Item {
             manual: str(s.roonHost) !== "",
             roonHost: str(s.roonHost),
             roonPort: str(s.roonPort, "9330"),
-            roonServerID: str(s.roonServerID),
+            roonServerID: str(s.roonServerID) || (!str(s.roonHost) ? core : ""),
             roonCoreID: core,
             roonBrokerID: str(s.roonBrokerID),
             roonLibrary: s.roonLibrary !== undefined ? Boolean(s.roonLibrary) : core !== "" || !s.roon,
@@ -113,9 +112,9 @@ Item {
             chosenServer = null
             if (key === "manual") {
                 next.roonHost = value && base.manual ? base.roonHost : ""
-                next.roonServerID = value ? "" : base.roonServerID
+                next.roonServerID = value ? "" : base.roonServerID || base.roonCoreID
                 next.roonCoreID = value && base.manual ? base.roonCoreID : ""
-                next.roonBrokerID = value === base.manual ? base.roonBrokerID : ""
+                next.roonBrokerID = !value || base.manual ? base.roonBrokerID : ""
             }
         }
         draft = next
@@ -131,8 +130,45 @@ Item {
             clearHqpPassword = false
             hqpPassword.clear()
         }
+    }
+
+    function noteEdit() {
         failure = ""
         result = ""
+        retryAction = ""
+    }
+
+    function toggle(key, value) {
+        set(key, value)
+        noteEdit()
+        editingGroup = ""
+        queueSave()
+    }
+
+    function finishField(group, completed) {
+        // Tab between fields for one endpoint without restarting in the middle of
+        // entering its address and credentials. Enter explicitly completes it.
+        if (editingGroup !== group
+            || (!completed && root.Window.window?.activeFocusItem?.settingsGroup === group))
+            return
+        finishEdits()
+    }
+
+    function leavePanel() {
+        confirmingDisconnect = false
+        finishEdits()
+    }
+
+    function finishEdits() {
+        if (editingGroup === "" && !savePending)
+            return
+        editingGroup = ""
+        queueSave()
+    }
+
+    function queueSave() {
+        savePending = true
+        Qt.callLater(flushSave)
     }
 
     function validPort(value) {
@@ -140,13 +176,29 @@ Item {
     }
 
     function validIp(value) {
-        const v4 = /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/
-        const v6 = /^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$/
-        return v4.test(value) || v6.test(value)
+        const v4 = /^((25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)$/
+        if (v4.test(value))
+            return true
+        const groups = value.replace(/[^:]+$/, tail => v4.test(tail) ? "0:0" : tail).split("::")
+        if (groups.length > 2)
+            return false
+        let count = 0
+        for (const group of groups) {
+            if (group === "" && groups.length === 2)
+                continue
+            for (const word of group.split(":")) {
+                if (!/^[0-9a-fA-F]{1,4}$/.test(word))
+                    return false
+                ++count
+            }
+        }
+        return groups.length === 2 ? count < 8 : count === 8
     }
 
     function validName(value) {
-        return /^[A-Za-z0-9._-]+$/.test(value)
+        if (/^[0-9.]+$/.test(value))
+            return validIp(value)
+        return /^[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)*\.?$/.test(value)
             || (value.startsWith("[") && value.endsWith("]") && value.includes(":")
                 && validIp(value.slice(1, -1)))
     }
@@ -196,26 +248,33 @@ Item {
             p.hqpWebPort = portText
         if (d.hqplayer && hqpPassword.text !== "" && d.hqpUsername.trim() === "")
             p.hqpUsername = qsTr("Enter the username for this password.")
+        if (d.lms && applied.lmsPasswordSaved === true && lmsMoved() && lmsPassword.text === "")
+            p.lmsPassword = qsTr("Enter the password for this server, or restore the saved address and account.")
+        if (d.musicAssistant && applied.maTokenSaved === true && maMoved() && maToken.text === "")
+            p.maToken = qsTr("Enter the token for this server, or restore the saved connection settings.")
+        if (d.hqplayer && applied.hqpPasswordSaved === true && hqpMoved() && hqpPassword.text === "")
+            p.hqpPassword = qsTr("Enter the web password for this server, or restore the saved connection settings.")
         if (!d.roon && !d.lms && !d.musicAssistant && !d.openhome && !d.upnp && !d.hqplayer && !d.devices)
-            p.providers = qsTr("Turn on at least one player.")
+            p.providers = c.local ? qsTr("Use Disconnect local players to turn off the last player.")
+                : qsTr("Turn on at least one player.")
         return p
     }
 
     // A saved secret belongs to the endpoint it was saved for. Never forward it to another one.
     function lmsMoved() {
-        return !base.lms || base.lmsHost !== draft.lmsHost || base.lmsPort !== draft.lmsPort
+        return base.lmsHost.trim() !== draft.lmsHost.trim() || Number(base.lmsPort) !== Number(draft.lmsPort)
             || base.lmsUser !== draft.lmsUser
     }
 
     function maMoved() {
-        return !base.musicAssistant || base.maHost !== draft.maHost || base.maPort !== draft.maPort
+        return base.maHost.trim() !== draft.maHost.trim() || Number(base.maPort) !== Number(draft.maPort)
             || base.maTLS !== draft.maTLS
     }
 
     function hqpMoved() {
-        return !base.hqplayer || base.hqpHost !== draft.hqpHost || base.hqpPort !== draft.hqpPort
-            || (base.hqpWebPort || "8088") !== (draft.hqpWebPort || "8088")
-            || base.hqpUsername !== draft.hqpUsername
+        return base.hqpHost.trim() !== draft.hqpHost.trim() || Number(base.hqpPort) !== Number(draft.hqpPort)
+            || Number(base.hqpWebPort || "8088") !== Number(draft.hqpWebPort || "8088")
+            || base.hqpUsername !== draft.hqpUsername.trim()
     }
 
     function configuration(server) {
@@ -244,8 +303,6 @@ Item {
                     config.roonBrokerID = validCore(config.roonCoreID) ? "" : d.roonBrokerID.trim()
                 }
             }
-            if (config.roonCoreID !== "" && config.roonCoreID === applied.roonCoreID && applied.listener)
-                config.listener = applied.listener
         }
         if (d.lms) {
             config.lmsHost = d.lmsHost.trim()
@@ -299,55 +356,65 @@ Item {
         phase = kind
         failure = ""
         result = ""
+        retryAction = ""
     }
 
-    function discoverServers() {
+    function discoverServers(select) {
         if (busy || !draft.roon || draft.manual)
             return
         choices = []
         chosenServer = null
-        discoveringFromRoom = backend.zoneId
+        selectingServer = select
         begin("discover")
         c.discover()
     }
 
-    function submit() {
-        if (busy || confirmingDisconnect || (choices.length > 0 && chosenServer === null))
+    function flushSave() {
+        if (!savePending || busy || editingGroup !== "" || confirmingDisconnect)
             return
-        if (!dirty && c.local && c.running && chosenServer === null)
+        savePending = false
+        if ((!dirty && retryAction !== "save") || (choices.length > 0 && chosenServer === null))
             return
         attempted = true
-        const found = issues
-        for (const key of order) {
-            if (found[key] !== undefined) {
-                if (key === "roonBrokerID" && chosenServer)
-                    discoveredBroker.inputField.forceActiveFocus()
-                else
-                    fields[key]?.forceActiveFocus()
-                return
-            }
-        }
-        if (Object.keys(found).length > 0)
-            return
-        if (draft.roon && !draft.manual && draft.roonServerID === "" && chosenServer === null) {
-            discoverServers()
+        if (Object.keys(issues).length > 0) {
+            if (issues.roonBrokerID && chosenServer && root.visible)
+                discoveredBroker.inputField.forceActiveFocus()
             return
         }
-        begin("apply")
+        if (draft.roon && !draft.manual && chosenServer === null
+            && (!base.roon || base.manual || draft.roonServerID === "")) {
+            discoverServers(false)
+            return
+        }
+        begin("save")
         c.connectLocal(configuration(chosenServer))
+    }
+
+    function retry() {
+        if (retryAction === "discover")
+            discoverServers(selectingServer)
+        else if (retryAction === "save") {
+            editingGroup = ""
+            queueSave()
+        } else {
+            begin("refresh")
+            c.refresh()
+        }
     }
 
     function chooseServer(server) {
         if (server.id !== chosenServer?.id)
             chosenBroker = server.id === draft.roonServerID ? draft.roonBrokerID : ""
         chosenServer = server
-        submit()
+        editingGroup = ""
+        queueSave()
     }
 
     function cancelDiscovery() {
         choices = []
         chosenServer = null
         failure = ""
+        retryAction = ""
         findServer.forceActiveFocus()
     }
 
@@ -361,6 +428,8 @@ Item {
         if (!c.local || busy)
             return
         confirmingDisconnect = false
+        savePending = false
+        editingGroup = ""
         begin("disconnect")
         c.disconnectLocal()
     }
@@ -389,34 +458,29 @@ Item {
         phase = ""
         const notice = c.notice
         if (kind === "discover") {
-            if (discoveringFromRoom !== backend.zoneId && notice === "")
-                return
             const servers = c.servers
             if (servers.length === 0) {
                 failure = notice !== "" ? notice
                     : qsTr("No Roon Server found. Check your network, or enter the server's IP address.")
+                retryAction = "discover"
                 flick.contentY = 0
             } else {
                 choices = servers
-                Qt.callLater(focusDiscoveredServers)
+                if (!selectingServer && servers.length === 1
+                    && (draft.roonServerID === "" || draft.roonServerID === servers[0].id))
+                    chooseServer(servers[0])
+                else if (root.visible)
+                    Qt.callLater(focusDiscoveredServers)
             }
-        } else if (kind === "apply") {
-            flick.contentY = 0
+        } else if (kind === "save") {
             failure = notice
             if (notice === "" && c.local && c.running) {
-                result = qsTr("Local player settings applied.")
-                attempted = false
-                choices = []
-                chosenServer = null
-                clearLmsPassword = false
-                clearMaToken = false
-                clearHqpPassword = false
-                lmsPassword.clear()
-                maToken.clear()
-                hqpPassword.clear()
-                base = defaults(applied)
-                draft = base
+                result = qsTr("Local player settings saved.")
+                resetDraft()
                 devicesNeeded = amplifiers
+            } else {
+                retryAction = "save"
+                flick.contentY = 0
             }
         } else if (kind === "disconnect") {
             flick.contentY = 0
@@ -424,18 +488,8 @@ Item {
             if (!c.local) {
                 if (notice === "")
                     result = qsTr("Local players disconnected.")
-                base = defaults({})
-                draft = defaults({})
-                attempted = false
-                choices = []
-                chosenServer = null
+                resetDraft()
                 pendingDevice = null
-                clearLmsPassword = false
-                clearMaToken = false
-                clearHqpPassword = false
-                lmsPassword.clear()
-                maToken.clear()
-                hqpPassword.clear()
             }
         } else if (kind === "refresh" || (kind === "devices" && notice !== "")) {
             failure = notice
@@ -449,10 +503,27 @@ Item {
         }
     }
 
+    function resetDraft() {
+        base = defaults(applied)
+        draft = base
+        attempted = false
+        savePending = false
+        editingGroup = ""
+        choices = []
+        chosenServer = null
+        clearLmsPassword = false
+        clearMaToken = false
+        clearHqpPassword = false
+        lmsPassword.clear()
+        maToken.clear()
+        hqpPassword.clear()
+    }
+
     function libraryText(status) {
         switch (status) {
         case "pairing":
-            return qsTr("In Roon, open Settings → Extensions on this server and enable %1.").arg(extensionName)
+            return link.state === "authorizing" ? ""
+                : qsTr("In Roon, open Settings → Extensions on this server and enable %1.").arg(extensionName)
         case "connecting":
             return qsTr("Connecting to the Roon library…")
         case "unavailable":
@@ -512,10 +583,15 @@ Item {
         const next = defaults(applied)
         if (JSON.stringify(next) === JSON.stringify(base))
             return
-        const updateDraft = phase !== "apply" && !dirty
-        base = next
-        if (updateDraft)
-            draft = next
+        if (!c.local) {
+            resetDraft()
+            noteEdit()
+        } else {
+            const updateDraft = phase !== "save" && !dirty
+            base = next
+            if (updateDraft)
+                draft = next
+        }
     }
 
     function focusFirst() { flick.forceActiveFocus() }
@@ -534,6 +610,8 @@ Item {
         function onBusyChanged() {
             if (!root.c.busy) {
                 root.settle()
+                if (root.savePending)
+                    Qt.callLater(root.flushSave)
                 if (root.devicesNeeded)
                     Qt.callLater(root.loadDevices)
             }
@@ -652,6 +730,8 @@ Item {
     component Entry: ColumnLayout {
         id: entry
         property string key
+        property string group: key.startsWith("roon") ? "roon" : key.startsWith("lms") ? "lms"
+            : key.startsWith("ma") ? "ma" : key.startsWith("hqp") ? "hqp" : ""
         property string label
         property string error: ""
         property string hint: ""
@@ -665,11 +745,11 @@ Item {
         Layout.minimumWidth: 0
         spacing: 4
 
-        Component.onCompleted: if (key !== "") root.fields[key] = input
-
         Copy { text: entry.label }
         Basic.TextField {
             id: input
+            readonly property string settingsGroup: entry.group
+            objectName: entry.key
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             implicitHeight: 36
@@ -687,8 +767,15 @@ Item {
             Accessible.name: entry.label
             Accessible.description: entry.error !== "" ? entry.error : entry.hint
             Accessible.passwordEdit: entry.secret
-            onTextEdited: entry.edited(text)
-            onAccepted: root.submit()
+            onTextEdited: {
+                root.editingGroup = entry.group
+                root.noteEdit()
+                entry.edited(text)
+            }
+            onAccepted: root.finishField(entry.group, true)
+            onEditingFinished: Qt.callLater(root.finishField, entry.group, false)
+            onActiveFocusChanged: if (!activeFocus)
+                Qt.callLater(root.finishField, entry.group, false)
 
             background: Rectangle {
                 radius: root.host.corner
@@ -741,7 +828,7 @@ Item {
                 Copy {
                     visible: root.c.local
                     font.weight: Font.DemiBold
-                    text: !root.c.running ? qsTr("Local players are stopped. Apply to reconnect.")
+                    text: !root.c.running ? qsTr("Local players are stopped.")
                         : root.providers() !== "" ? qsTr("Local players enabled: %1").arg(root.providers())
                         : qsTr("Local players are running.")
                 }
@@ -751,7 +838,7 @@ Item {
                     text: root.phase === "discover" ? qsTr("Finding Roon Server…")
                         : root.phase === "disconnect" ? qsTr("Disconnecting…")
                         : root.phase === "link" || root.phase === "unlink" ? qsTr("Updating amplifier…")
-                        : root.phase === "apply" ? qsTr("Connecting…") : qsTr("Working…")
+                        : root.phase === "save" ? qsTr("Connecting…") : qsTr("Working…")
                     Accessible.role: Accessible.StatusBar
                 }
                 Copy {
@@ -759,6 +846,12 @@ Item {
                     text: root.failure
                     color: root.danger
                     Accessible.role: Accessible.AlertMessage
+                }
+                Btn {
+                    visible: root.retryAction !== "" || (root.c.local && !root.c.running)
+                    text: root.retryAction === "" ? qsTr("Reconnect") : qsTr("Try again")
+                    enabled: !root.busy && !root.confirmingDisconnect
+                    onClicked: root.retry()
                 }
                 Copy {
                     visible: root.result !== "" && root.failure === ""
@@ -781,15 +874,53 @@ Item {
                         visible: root.link.state === "authorizing"
                         spacing: 6
 
-                        Heading { text: qsTr("Authorize in Roon") }
+                        Heading {
+                            text: !root.direct ? qsTr("Authorize in Roon")
+                                : root.direct === "ready" ? qsTr("Connected directly to %1").arg(root.serverName)
+                                : root.direct === "connecting" ? qsTr("Connecting directly to %1…").arg(root.serverName)
+                                : root.direct === "unavailable" ? qsTr("Direct connection unavailable for %1").arg(root.serverName)
+                                : qsTr("Waiting for approval on %1").arg(root.serverName)
+                        }
                         Copy {
+                            visible: root.direct !== ""
+                            text: qsTr("We recommend enabling %1 in Roon → Settings → Extensions. DJ will use the direct connection only for features the extension doesn’t support.").arg(root.extensionName)
+                        }
+                        Copy {
+                            visible: !root.direct
                             text: root.serverName !== ""
                                 ? qsTr("In Roon on %1, open Settings → Extensions and tap Enable next to %2.")
                                     .arg(root.serverName).arg(root.extensionName)
                                 : qsTr("In Roon, open Settings → Extensions and tap Enable next to %1.").arg(root.extensionName)
                         }
-                        Muted { text: qsTr("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.") }
+                        Muted {
+                            visible: !root.direct
+                            text: qsTr("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
+                        }
                         Btn {
+                            readonly property bool start: root.direct === "available"
+                            property string pressedID: ""
+                            property bool pressedStart: false
+                            visible: root.direct !== ""
+                            enabled: !root.busy && root.c.running && !root.confirmingDisconnect
+                            text: start ? qsTr("Use direct while waiting for approval") : qsTr("Stop direct connection")
+                            Accessible.description: root.serverName
+                            onPressed: {
+                                pressedID = root.link.directID
+                                pressedStart = start
+                            }
+                            onCanceled: pressedID = ""
+                            onClicked: {
+                                // A new registration can arrive between press and release.
+                                const stale = pressedID && (pressedID !== root.link.directID || pressedStart !== start)
+                                pressedID = ""
+                                if (stale || !visible || !enabled)
+                                    return
+                                root.begin("refresh")
+                                root.c.useDirectRoon(root.link.directID, start)
+                            }
+                        }
+                        Btn {
+                            visible: !root.direct || root.direct === "available"
                             text: qsTr("Request approval again")
                             enabled: !root.busy && root.c.running
                             onClicked: {
@@ -1018,6 +1149,7 @@ Item {
                 }
                 Entry {
                     id: discoveredBroker
+                    group: "roon"
                     visible: root.chosenServer !== null && root.draft.roonLibrary
                         && !root.validCore(root.chosenServer?.id || "")
                     label: qsTr("Broker ID")
@@ -1029,20 +1161,19 @@ Item {
                     Layout.fillWidth: true
                     spacing: 8
                     Btn {
-                        visible: root.chosenServer !== null
-                        text: qsTr("Connect")
-                        primary: true
-                        enabled: !root.busy && Object.keys(root.issues).length === 0
-                        onClicked: root.submit()
-                    }
-                    Btn {
                         text: qsTr("Cancel")
+                        enabled: !root.busy
                         onClicked: root.cancelDiscovery()
                     }
                 }
             }
 
             Heading { text: qsTr("Local network") }
+            Copy {
+                visible: root.attempted && root.issues.providers !== undefined
+                text: root.issues.providers ?? ""
+                color: root.danger
+            }
 
             ColumnLayout {
                 Layout.fillWidth: true
@@ -1053,7 +1184,7 @@ Item {
                 Toggle {
                     text: qsTr("Roon")
                     checked: root.draft.roon
-                    onToggled: root.set("roon", checked)
+                    onToggled: root.toggle("roon", checked)
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -1064,7 +1195,7 @@ Item {
                     Toggle {
                         text: qsTr("Enter address manually")
                         checked: root.draft.manual
-                        onToggled: root.set("manual", checked)
+                        onToggled: root.toggle("manual", checked)
                     }
                     Muted {
                         visible: !root.draft.manual
@@ -1074,7 +1205,7 @@ Item {
                         id: findServer
                         visible: !root.draft.manual
                         text: qsTr("Find Roon Server")
-                        onClicked: root.discoverServers()
+                        onClicked: root.discoverServers(true)
                     }
                     RowLayout {
                         Layout.fillWidth: true
@@ -1101,7 +1232,7 @@ Item {
                     Toggle {
                         text: qsTr("Roon library")
                         checked: root.draft.roonLibrary
-                        onToggled: root.set("roonLibrary", checked)
+                        onToggled: root.toggle("roonLibrary", checked)
                     }
                     Muted {
                         visible: root.draft.roonLibrary
@@ -1137,7 +1268,7 @@ Item {
                 Toggle {
                     text: qsTr("Lyrion Music Server (LMS)")
                     checked: root.draft.lms
-                    onToggled: root.set("lms", checked)
+                    onToggled: root.toggle("lms", checked)
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -1167,12 +1298,15 @@ Item {
                         }
                     }
                     Entry {
+                        group: "lms"
                         label: qsTr("Username")
                         text: root.draft.lmsUser
                         onEdited: value => root.set("lmsUser", value)
                     }
                     Entry {
                         id: lmsPassword
+                        key: "lmsPassword"
+                        error: root.attempted ? (root.issues.lmsPassword ?? "") : ""
                         label: qsTr("Password")
                         secret: true
                         enabled: !root.clearLmsPassword
@@ -1181,13 +1315,16 @@ Item {
                             : qsTr("A password is saved. Leave blank to keep it.")
                     }
                     Toggle {
-                        visible: !root.lmsMoved() && root.applied.lmsPasswordSaved === true
+                        visible: root.applied.lmsPasswordSaved === true && !root.lmsMoved()
                         text: qsTr("Remove saved password")
                         checked: root.clearLmsPassword
                         onToggled: {
                             root.clearLmsPassword = checked
+                            root.noteEdit()
                             if (checked)
                                 lmsPassword.clear()
+                            root.editingGroup = ""
+                            root.queueSave()
                         }
                     }
                     Muted { text: qsTr("Lyrion sends credentials over HTTP. Only sign in on a trusted network.") }
@@ -1199,7 +1336,7 @@ Item {
                 Toggle {
                     text: qsTr("Music Assistant")
                     checked: root.draft.musicAssistant
-                    onToggled: root.set("musicAssistant", checked)
+                    onToggled: root.toggle("musicAssistant", checked)
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -1231,10 +1368,12 @@ Item {
                     Toggle {
                         text: qsTr("Use TLS")
                         checked: root.draft.maTLS
-                        onToggled: root.set("maTLS", checked)
+                        onToggled: root.toggle("maTLS", checked)
                     }
                     Entry {
                         id: maToken
+                        group: "ma"
+                        error: root.attempted ? (root.issues.maToken ?? "") : ""
                         label: qsTr("Access token")
                         secret: true
                         enabled: !root.clearMaToken
@@ -1243,13 +1382,16 @@ Item {
                             : qsTr("A token is saved. Leave blank to keep it.")
                     }
                     Toggle {
-                        visible: !root.maMoved() && root.applied.maTokenSaved === true
+                        visible: root.applied.maTokenSaved === true && !root.maMoved()
                         text: qsTr("Remove saved token")
                         checked: root.clearMaToken
                         onToggled: {
                             root.clearMaToken = checked
+                            root.noteEdit()
                             if (checked)
                                 maToken.clear()
+                            root.editingGroup = ""
+                            root.queueSave()
                         }
                     }
                     Copy {
@@ -1267,17 +1409,17 @@ Item {
                 Toggle {
                     text: qsTr("OpenHome")
                     checked: root.draft.openhome
-                    onToggled: root.set("openhome", checked)
+                    onToggled: root.toggle("openhome", checked)
                 }
                 Toggle {
                     text: qsTr("UPnP")
                     checked: root.draft.upnp
-                    onToggled: root.set("upnp", checked)
+                    onToggled: root.toggle("upnp", checked)
                 }
                 Toggle {
                     text: qsTr("Amplifiers")
                     checked: root.draft.devices
-                    onToggled: root.set("devices", checked)
+                    onToggled: root.toggle("devices", checked)
                 }
 
                 Rule {}
@@ -1286,7 +1428,7 @@ Item {
                 Toggle {
                     text: qsTr("HQPlayer")
                     checked: root.draft.hqplayer
-                    onToggled: root.set("hqplayer", checked)
+                    onToggled: root.toggle("hqplayer", checked)
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -1335,29 +1477,28 @@ Item {
                     }
                     Entry {
                         id: hqpPassword
+                        group: "hqp"
+                        error: root.attempted ? (root.issues.hqpPassword ?? "") : ""
                         label: qsTr("Web password")
                         secret: true
                         enabled: !root.clearHqpPassword
-                        hint: !root.hqpMoved() && root.applied.hqpPasswordSaved === true
+                        hint: root.applied.hqpPasswordSaved === true && !root.hqpMoved()
                             ? qsTr("Leave blank to keep the saved password.") : ""
                     }
-                    Styled.CheckBox {
-                        visible: !root.hqpMoved() && root.applied.hqpPasswordSaved === true
+                    Toggle {
+                        visible: root.applied.hqpPasswordSaved === true && !root.hqpMoved()
                         text: qsTr("Remove saved web password")
                         checked: root.clearHqpPassword
                         onToggled: {
                             root.clearHqpPassword = checked
+                            root.noteEdit()
                             if (checked)
                                 hqpPassword.clear()
+                            root.editingGroup = ""
+                            root.queueSave()
                         }
                     }
                 }
-            }
-
-            Copy {
-                visible: root.attempted && root.issues.providers !== undefined
-                text: root.issues.providers ?? ""
-                color: root.danger
             }
 
             Flow {
@@ -1365,29 +1506,12 @@ Item {
                 spacing: 8
 
                 Btn {
-                    text: root.c.local ? qsTr("Apply") : qsTr("Connect")
-                    primary: true
-                    enabled: !root.busy && !root.confirmingDisconnect && root.choices.length === 0
-                        && (root.dirty || !root.c.local || !root.c.running)
-                    onClicked: root.submit()
-                }
-                Btn {
                     text: qsTr("Revert edits")
                     visible: root.dirty
                     enabled: !root.busy
                     onClicked: {
-                        root.draft = root.defaults(root.applied)
-                        root.attempted = false
-                        root.clearLmsPassword = false
-                        root.clearMaToken = false
-                        root.clearHqpPassword = false
-                        lmsPassword.clear()
-                        maToken.clear()
-                        hqpPassword.clear()
-                        root.choices = []
-                        root.chosenServer = null
-                        root.failure = ""
-                        root.result = ""
+                        root.resetDraft()
+                        root.noteEdit()
                     }
                 }
                 Btn {
@@ -1423,7 +1547,7 @@ Item {
                     Btn {
                         id: disconnectCancel
                         text: qsTr("Cancel")
-                        onClicked: root.confirmingDisconnect = false
+                        onClicked: root.leavePanel()
                     }
                 }
             }

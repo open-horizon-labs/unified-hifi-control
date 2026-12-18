@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Basic as Basic
-import QtQuick.Controls.Material as Styled
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -451,8 +450,9 @@ Item {
         Binding { target: combo; property: "currentIndex"; value: pick.value }
 
         Copy { text: pick.label }
-        Styled.ComboBox {
+        DeckComboBox {
             id: combo
+            host: root.host
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             implicitHeight: 36
@@ -776,7 +776,7 @@ Item {
 
                     Heading { text: qsTr("Clear this device's history and feedback?") }
                     Copy {
-                        text: qsTr("This ends the DJ set and clears all listens, likes, dislikes and skips saved here, even those hidden by filters. Your players keep their own history. It can reappear when you reconnect.")
+                        text: qsTr("This ends the DJ set and clears this journal, including hidden entries and feedback. It keeps your DJ likes and your players’ favorites and history.")
                     }
                     Flow {
                         Layout.fillWidth: true

@@ -17,7 +17,7 @@ pub(crate) trait Player: Sync {
     async fn play(&self, room: &str, id: &str, enqueue: bool) -> Result<()>;
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(crate) struct Lineup {
     pub room: Room,
     /// The rows after the current recording. None means the queue can't be established;
@@ -264,12 +264,18 @@ impl Lineup {
         // Once dispatched, a write runs to completion: a newer request waits for it.
         let dispatched = player.play(&self.room.id, &track.id, enqueue).await;
         drop(gate);
+        // Roon can return another list after actually invoking the action.
+        // Keep the reply for diagnostics; only a newly observed effect counts.
+        let uncertain = dispatched.is_err();
         if let Err(error) = dispatched {
-            turn.record("Send failed", error.to_string());
-            bail!(
-                "{error} Check {name} before trying {} again.",
-                track.label()
-            );
+            if !self.room.roon() || track.kind() != Kind::Recording {
+                turn.record("Send failed", error.to_string());
+                bail!(
+                    "{error} Check {name} before trying {} again.",
+                    track.label()
+                );
+            }
+            turn.record("Checking Roon", error.to_string());
         }
         let deadline = tokio::time::Instant::now() + turn.timing().confirm;
         let mut previous: Option<Lineup> = None;
@@ -282,7 +288,23 @@ impl Lineup {
                     track.label()
                 ),
             };
-            match self.verify(&now, previous.as_ref(), track, enqueue, own) {
+            let verdict = self.verify(&now, previous.as_ref(), track, enqueue, own);
+            let verdict = if uncertain {
+                match verdict {
+                    Verdict::Unverifiable => break Wait::Unreadable,
+                    // An unchanged player or an ordinary advance to the requested
+                    // song is not evidence that our command started it.
+                    Verdict::Confirmed | Verdict::Waiting(Wait::Tail)
+                        if (!enqueue && self.same_player(&now.room)) || now.continues(self) =>
+                    {
+                        Verdict::Waiting(Wait::Absent)
+                    }
+                    other => other,
+                }
+            } else {
+                verdict
+            };
+            match verdict {
                 Verdict::Confirmed => {
                     turn.record(
                         if enqueue {

@@ -40,6 +40,11 @@ public:
     QString confirmation() const { return m_confirmation; }
     QString libraryStatus() const { return m_library; }
     QString profile() const { return m_profile; }
+    // Library loads profiles lazily. Before it opens, the engine can validate
+    // the listener saved for this server without guessing from a display name.
+    QString favoriteProfile() const {
+        return m_profiles.isEmpty() ? m_config.value("listener").toString() : m_profile;
+    }
     QVariantMap settings() const;
     bool hasHqpWebLogin() const;
     QVariantMap connection() const { return m_connection; }
@@ -68,6 +73,7 @@ public:
     Q_INVOKABLE void disconnectLocal();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void retryApproval();
+    Q_INVOKABLE void useDirectRoon(QString directID, bool enabled);
     Q_INVOKABLE void loadDevices();
     Q_INVOKABLE void link(QString deviceID);
     Q_INVOKABLE void loadHistory(QVariantMap filters);
@@ -90,6 +96,7 @@ signals:
     void runningChanged();
     void message(QString text);
     void modeChanged(bool local);
+    void refreshFavorite();
     void steering();
 
 private:
@@ -128,6 +135,7 @@ private:
     void resetSelections();
     void resetLibrarySelection();
     bool libraryReady() const;
+    bool catalogPlayback() const;
     bool currentAlbum(const QString &id) const;
     bool currentPreview(const QVariantList &tracks) const;
     void callRoom(QJsonObject request, Embedded::Reply callback);

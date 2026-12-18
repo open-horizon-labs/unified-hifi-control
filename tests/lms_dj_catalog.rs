@@ -30,6 +30,15 @@ use unified_hifi_control::{
 const PLAYER: &str = "02:00:00:00:00:01";
 const ZONE: &str = "lms:02:00:00:00:00:01";
 
+fn scratch_config() {
+    static SCRATCH: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("UHC_CONFIG_DIR", dir.path());
+        dir
+    });
+    LazyLock::force(&SCRATCH);
+}
+
 #[derive(Clone, Default)]
 struct Replay {
     calls: Arc<Mutex<Vec<Value>>>,
@@ -100,10 +109,68 @@ async fn reply(State(mock): State<Replay>, Json(request): Json<Value>) -> Json<V
     };
     let tags = tag("tags").unwrap_or_default();
     let verb = cmd[0].as_str().unwrap();
-    if verb != "playlistcontrol" {
-        assert_eq!(args[0], "", "catalog commands must be server-scoped");
-    }
+    let scope = match verb {
+        "globalsearch" | "status" | "playlist" | "playlistcontrol" => PLAYER,
+        _ => "",
+    };
+    assert_eq!(args[0], scope, "wrong scope for {cmd:?}");
     let data = match verb {
+        "players" => json!({"count":1, "players_loop":[
+            {"playerid":PLAYER,"name":"Study","model":"squeezelite","connected":1,"power":1}
+        ]}),
+        "status" => json!({"mode":"stop","power":1,"mixer volume":40,"playlist_tracks":0}),
+        "syncgroups" => json!({}),
+        "globalsearch" => {
+            assert_eq!(cmd[1], "items", "search must not mutate playback");
+            let offset = cmd[2].as_u64().unwrap();
+            assert!((1..=50).contains(&cmd[3].as_u64().unwrap()));
+            match (tag("search"), tag("item_id")) {
+                (Some("Ocean"), None) => match offset {
+                    0 => json!({"count":"2","loop_loop":[{"id":"badbabe0.0","name":"Info"}]}),
+                    1 => json!({"count":"2","loop_loop":[
+                        {"id":"abcd1234.1","name":"Streaming","hasitems":"1"}
+                    ]}),
+                    _ => panic!("unexpected provider offset {offset}"),
+                },
+                (Some("Ocean"), Some("abcd1234.1")) => match offset {
+                    0 => json!({"count":2,"items_loop":[
+                        {"id":"abcd1234.1.0","name":"Artists","hasitems":1}
+                    ]}),
+                    1 => json!({"count":2,"items_loop":[
+                        {"id":"abcd1234.1.1","name":"Songs","hasitems":1}
+                    ]}),
+                    _ => panic!("unexpected category offset {offset}"),
+                },
+                (Some("Ocean"), Some("abcd1234.1.1")) => {
+                    assert_eq!(tag("want_url"), Some("1"));
+                    let rows: Vec<_> = (offset..61.min(offset + 13))
+                        .map(|n| {
+                            let mut row = json!({
+                                "id":format!("abcd1234.1.1.{n}"),
+                                "name":"Ocean","artist":format!("Performer {n}"),"isaudio":"1",
+                            });
+                            // Positional-only LMS refs are intentionally not selectable.
+                            if n != 4 {
+                                row["url"] = json!(format!("https://example.test/track/{n}"));
+                            }
+                            row
+                        })
+                        .collect();
+                    json!({"count":61,"loop_loop":rows})
+                }
+                (Some("Blue"), None) => json!({"count":1,"loop_loop":[
+                    {"id":"abcd1234.0","name":"A breadcrumb is not a playback ref","isaudio":1}
+                ]}),
+                (Some("Repeating"), None) => {
+                    assert!(offset <= 1, "repeated page should have been rejected");
+                    json!({"count":2,"loop_loop":[
+                        {"id":format!("{:08x}.0", offset + 1),"name":"Same provider"}
+                    ]})
+                }
+                (_, None) => json!({}),
+                (_, Some(id)) => panic!("unexpected search path {id}"),
+            }
+        }
         "albums" => {
             let mut entries = vec![
                 (11, "Kind of Blue", "Another Artist", 8),
@@ -181,8 +248,36 @@ async fn reply(State(mock): State<Replay>, Json(request): Json<Value>) -> Json<V
         }
         "genres" if cmd[1] == 200 => json!({}), // Missing mandatory count, not an empty catalog.
         "genres" => page(cmd, "genres_loop", vec![json!({"id":3,"genre":"Jazz"})]),
-        "search" => json!({"tracks_loop":[{"track_id":501,"track":"So What"}]}),
-        "playlistcontrol" => json!({"count":1}),
+        "search" if tag("term") == Some("Blue") => {
+            let offset = cmd[1].as_u64().unwrap();
+            let take = cmd[2].as_u64().unwrap().min(17); // backend page ceiling
+            let tracks: Vec<_> = (offset..514.min(offset + take))
+                .map(|n| {
+                    json!({
+                        "track_id":(1000 + n).to_string(),
+                        "track":if n == 513 && mock.rescanned.load(Ordering::Relaxed) {
+                            "Blue (renamed)"
+                        } else {
+                            "Blue"
+                        },
+                        "artist":format!("Performer {n}")
+                    })
+                })
+                .collect();
+            let mut result = json!({
+                "count":517,"tracks_count":"514","tracks_loop":tracks,"albums_count":2
+            });
+            if offset < 2 {
+                result["albums_loop"] = json!([{"album_id":42+offset,"album":"Blue"}]);
+            }
+            if offset == 0 {
+                result["contributors_count"] = json!(1);
+                result["contributors_loop"] = json!([{"contributor_id":7,"contributor":"Blue"}]);
+            }
+            result
+        }
+        "search" => json!({"tracks_count":1,"tracks_loop":[{"track_id":501,"track":"So What"}]}),
+        "playlist" | "playlistcontrol" => json!({"count":1}),
         _ => panic!("Unexpected Lyrion request: {request}"),
     };
     Json(json!({"result":data}))
@@ -197,12 +292,7 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        static SCRATCH: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
-            let dir = tempfile::tempdir().unwrap();
-            std::env::set_var("UHC_CONFIG_DIR", dir.path());
-            dir
-        });
-        LazyLock::force(&SCRATCH);
+        scratch_config();
         let replay = Replay::default();
         let app = Router::new()
             .route("/jsonrpc.js", post(reply))
@@ -474,4 +564,94 @@ async fn refusal_outcomes_distinguish_empty_library_invalid_input_and_backend_fa
         "invalid"
     );
     assert_eq!(h.replay.calls.lock().unwrap().len(), count);
+}
+
+#[cfg(feature = "standalone")]
+#[tokio::test]
+async fn native_search_selects_exact_late_matches_across_lms_pages() {
+    use unified_hifi_control::{
+        phone::{dispatch, Request},
+        standalone::{StandaloneConfig, StandaloneEngine},
+    };
+
+    let h = Harness::new().await;
+    let port = h.state.lms.get_status().await.port;
+    let engine = StandaloneEngine::start(StandaloneConfig {
+        lms: true,
+        lms_host: "127.0.0.1".into(),
+        lms_port: port,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !engine.rooms().await.iter().any(|room| room.zone_id == ZONE) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let search = |query: &str| Request::Search {
+        room: ZONE.into(),
+        query: query.into(),
+    };
+    let play = |row: &Value| {
+        serde_json::from_value::<Request>(json!({
+            "op":"play","room":ZONE,"id":row["id"],"enqueue":true,
+        }))
+        .unwrap()
+    };
+
+    let streaming = dispatch(&engine, search("Ocean")).await.unwrap();
+    let streaming = streaming.as_array().unwrap();
+    assert!(!streaming.iter().any(|hit| hit["artist"] == "Performer 4"));
+    let hit = streaming
+        .iter()
+        .find(|hit| hit["artist"] == "Performer 60")
+        .unwrap();
+    dispatch(&engine, play(hit)).await.unwrap();
+
+    let library = dispatch(&engine, search("Blue")).await.unwrap();
+    let library = library.as_array().unwrap();
+    assert_eq!(
+        library.iter().filter(|hit| hit["kind"] == "album").count(),
+        2
+    );
+    assert!(library.iter().any(|hit| hit["kind"] == "artist"));
+    assert_eq!(
+        library
+            .iter()
+            .filter(|hit| hit["artist"] == "Performer 16")
+            .count(),
+        1,
+        "paging one typed loop must not duplicate another loop's overlapping rows"
+    );
+    let hit = library
+        .iter()
+        .find(|hit| hit["artist"] == "Performer 513")
+        .unwrap();
+    dispatch(&engine, play(hit)).await.unwrap();
+    h.replay.rescanned.store(true, Ordering::Relaxed);
+    assert!(dispatch(&engine, play(hit)).await.is_err());
+
+    let failure = dispatch(&engine, search("Repeating")).await.unwrap_err();
+    assert!(failure.to_string().contains("did not advance"), "{failure}");
+    let writes: Vec<_> = h
+        .replay
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| matches!(c[1][0].as_str(), Some("playlist" | "playlistcontrol")))
+        .cloned()
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            json!([PLAYER, ["playlist", "add", "https://example.test/track/60"]]),
+            json!([PLAYER, ["playlistcontrol", "cmd:add", "track_id:1513"]]),
+        ],
+    );
+    engine.shutdown().await;
 }

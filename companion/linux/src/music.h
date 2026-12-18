@@ -46,6 +46,7 @@ public:
     // Leaves the bridge and follows the shared in-process engine while it runs.
     void useEmbedded(Embedded *engine);
     bool local() const { return m_local; }
+    const QJsonObject &recording() const { return m_recording; }
     Q_INVOKABLE void selectZone(QString id);
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void details();

@@ -1,13 +1,16 @@
 //! Profile-bound native library selections. These are not extension search/play IDs.
 use super::{payload, Shelf};
 use crate::{
+    adapters::roon::native::{playback, Request as NativeRequest},
     api::AppState,
+    bus::{runtime::CommandDeadlines, Zone},
     mcp::tools::library,
     music_actions::{self, domains},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -48,7 +51,7 @@ fn scope(room: &str, profile: &str) -> Result<()> {
 // The shared music layer authenticates the opaque token against the room and
 // checks the session and object type. Also reject stale UI selections locally
 // after switching rooms or listeners, even on the same Core.
-fn selection<'a>(room: &str, profile: &str, id: &'a str) -> Result<(&'a str, &'a str)> {
+pub(super) fn selection<'a>(room: &str, profile: &str, id: &'a str) -> Result<(&'a str, &'a str)> {
     scope(room, profile)?;
     id.strip_prefix(room)
         .and_then(|id| id.strip_prefix('|'))
@@ -92,7 +95,13 @@ fn text(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty())
 }
 
-fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Result<Value> {
+pub(super) fn media(
+    room: &str,
+    profile: &str,
+    kind: &str,
+    row: &Value,
+    album: &Value,
+) -> Result<Value> {
     let token = text(&row["item_ref"]).context("Roon did not return an exact item reference.")?;
     let title = text(&row["Title"])
         .or_else(|| text(&row["title"]))
@@ -105,6 +114,15 @@ fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Re
     static CREDIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\[\[\d+\|([^\]]*)\]\]").expect("valid Roon credit pattern")
     });
+    Ok(json!({
+        "id":format!("{room}|{profile}|{kind}|{token}"), "kind":kind,
+        "title":title, "artist":CREDIT.replace_all(artist, "$1"),
+        "album":text(&album["Title"]).or_else(|| text(&album["title"])),
+    }))
+}
+
+fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Result<Value> {
+    let mut item = media(room, profile, kind, row, album)?;
     let version = text(&row["Version"])
         .or_else(|| text(&album["Version"]))
         .or_else(|| {
@@ -120,14 +138,21 @@ fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Re
                 _ => None,
             }
         });
-    Ok(json!({
-        "id":format!("{room}|{profile}|{kind}|{token}"), "kind":kind,
-        "title":title, "artist":CREDIT.replace_all(artist, "$1"),
-        "album":text(&album["Title"]).or_else(|| text(&album["title"])), "version":version,
-    }))
+    item["version"] = json!(version);
+    Ok(item)
 }
 
 pub(super) async fn catalog(
+    state: &AppState,
+    room: &str,
+    profile: &str,
+    query: &str,
+) -> Result<Value> {
+    let data = catalog_data(state, room, profile, query).await?;
+    catalog_page(&data, room, profile)
+}
+
+pub(super) async fn catalog_data(
     state: &AppState,
     room: &str,
     profile: &str,
@@ -137,7 +162,7 @@ pub(super) async fn catalog(
     ensure!(!query.trim().is_empty(), "Enter a search term.");
     // UnifiedSearch has no offset. Request its full supported count per group,
     // rather than the smaller default used for conversational search.
-    let data = payload(
+    payload(
         music_actions::native(
             state,
             "hifi_search",
@@ -147,8 +172,7 @@ pub(super) async fn catalog(
             json!({"profile_id":profile, "terms":query, "count":50}),
         )
         .await,
-    )?;
-    catalog_page(&data, room, profile)
+    )
 }
 
 fn page(items: Vec<Value>, next: Option<u64>) -> Value {
@@ -157,7 +181,17 @@ fn page(items: Vec<Value>, next: Option<u64>) -> Value {
     result
 }
 
-fn catalog_page<'a>(data: &'a Value, room: &str, profile: &str) -> Result<Value> {
+fn catalog_page(data: &Value, room: &str, profile: &str) -> Result<Value> {
+    let items = catalog_items(data, |kind, row| {
+        item(room, profile, kind, row, &row["Album"])
+    })?;
+    Ok(page(items, None))
+}
+
+pub(super) fn catalog_items<'a>(
+    data: &'a Value,
+    project: impl Fn(&str, &Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     for (kind, key, id, tops, fields) in [
         (
@@ -184,7 +218,7 @@ fn catalog_page<'a>(data: &'a Value, room: &str, profile: &str) -> Result<Value>
                     return Ok(());
                 }
             }
-            items.push(item(room, profile, kind, row, &row["Album"])?);
+            items.push(project(kind, row)?);
             Ok(())
         };
         let groups = data[key]
@@ -216,7 +250,7 @@ fn catalog_page<'a>(data: &'a Value, room: &str, profile: &str) -> Result<Value>
             }
         }
     }
-    Ok(page(items, None))
+    Ok(items)
 }
 
 enum Operation<'a> {
@@ -344,6 +378,79 @@ fn album_page(data: &Value, room: &str, profile: &str, shelf: Shelf, offset: u32
     }
     // Advance by provider rows, including other kinds such as performers.
     Ok(page(items, (end < total).then_some(end)))
+}
+
+/// Current-track Favorites never take a search hit or provider URL from the host.
+pub(super) async fn favorite_current(
+    state: &AppState,
+    zone: Zone,
+    profile: String,
+    track: Value,
+    action: Action,
+) -> Result<Value> {
+    let enabled = match action {
+        Action::Status => None,
+        Action::Add => Some(true),
+        Action::Remove => Some(false),
+        Action::Played => bail!("Favorites cannot be marked played."),
+    };
+    let room = &zone.zone_id;
+    let (data, listener) = if let Some(id) = room.strip_prefix("roon:") {
+        let gateway = state
+            .reliable_commands
+            .as_ref()
+            .context("Connect the Roon library first.")?;
+        let now = Instant::now();
+        let response = gateway
+            .request_roon_native(
+                &state.aggregator,
+                NativeRequest::Playback(playback::Action::CurrentFavorite {
+                    zone_id: id.into(),
+                    profile_id: profile.clone(),
+                    expected: Box::new(zone.now_playing.context("No track in this room.")?),
+                    enabled,
+                }),
+                CommandDeadlines {
+                    dispatch_by: now + Duration::from_secs(2),
+                    confirm_by: now + Duration::from_secs(20),
+                },
+            )
+            .await?;
+        (response.data, profile)
+    } else if room.starts_with("lms:") {
+        ensure!(
+            profile.is_empty() || profile == "server",
+            "LMS uses shared Favorites."
+        );
+        let data = state
+            .adapter_registry
+            .library_content(
+                "lms",
+                "current_favorite",
+                &json!({"zone_id":room, "track":track, "enabled":enabled}),
+            )
+            .await?;
+        (data, "server".to_owned())
+    } else {
+        bail!("This player doesn’t support Favorites.");
+    };
+    let owner = text(&data["profile_id"]).context("No Favorites profile was returned.")?;
+    ensure!(
+        listener.is_empty() || listener == owner,
+        "The Favorites profile changed."
+    );
+    let required = if enabled.is_some() {
+        "confirmed"
+    } else {
+        "observed"
+    };
+    ensure!(
+        data["status"] == required
+            && data["favorite"].is_boolean()
+            && enabled.is_none_or(|want| data["favorite"] == want && data["banned"] != true),
+        "Check Favorites in the player. I couldn’t confirm the change."
+    );
+    Ok(json!({"profile":owner, "favorite":data["favorite"], "banned":data["banned"]}))
 }
 
 pub(super) async fn mark(
