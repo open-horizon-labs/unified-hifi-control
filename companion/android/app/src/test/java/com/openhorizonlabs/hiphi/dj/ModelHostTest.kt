@@ -1,5 +1,6 @@
 package com.openhorizonlabs.hiphi.dj
 
+import com.google.mlkit.genai.common.GenAiException
 import com.google.mlkit.genai.prompt.Candidate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -101,6 +102,18 @@ class ModelHostTest {
         assertFalse(gemma.available)
         assertFalse(readiness(ModelChoice.Gemma, NanoState.Ready, GemmaState.Verifying, false, true, true, Endpoint.OPENAI).available)
         assertTrue(readiness(ModelChoice.Gemma, NanoState.Unsupported, GemmaState.Installed, true, false, false, Endpoint.OPENAI).available)
+    }
+
+    @Test
+    fun unsupportedNanoIsDistinctFromRecoverableSetupErrors() {
+        for (code in listOf(GenAiException.ErrorCode.NOT_AVAILABLE, GenAiException.ErrorCode.NOT_SUPPORTED,
+            GenAiException.ErrorCode.FEATURE_NOT_FOUND)) {
+            assertEquals(NanoState.Unsupported, nanoFailure(code))
+        }
+        for (code in listOf(GenAiException.ErrorCode.BUSY, GenAiException.ErrorCode.NOT_ENOUGH_DISK_SPACE,
+            GenAiException.ErrorCode.NEEDS_SYSTEM_UPDATE)) {
+            assertTrue(nanoFailure(code) is NanoState.Problem)
+        }
     }
 
     @Test

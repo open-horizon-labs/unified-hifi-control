@@ -990,8 +990,11 @@ ApplicationWindow {
                     wrapMode: Text.NoWrap
                 }
 
-                ComboBox {
+                DeckComboBox {
                     id: zonePicker
+                    host: win
+                    menuWidth: Math.max(width, Math.min(244, win.width - 2 * deck.anchors.margins))
+                    menuTopMargin: deck.anchors.margins + parent.y + y + height + 4
                     visible: win.stageView || win.panel === "settings"
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: Math.min(214, win.width * 0.36)
@@ -1015,7 +1018,7 @@ ApplicationWindow {
                     background: Rectangle {
                         radius: win.corner
                         color: zonePicker.hovered || zonePicker.down ? win.hoverSurface : win.surface
-                        border.color: zonePicker.visualFocus || (zonePicker.count > 0 && win.zoneIndex < 0)
+                        border.color: zonePicker.down || zonePicker.visualFocus || (zonePicker.count > 0 && win.zoneIndex < 0)
                             ? win.accent : win.rule
                     }
                     contentItem: RowLayout {
@@ -1043,7 +1046,7 @@ ApplicationWindow {
                     indicator: Glyph {
                         x: zonePicker.mirrored ? 5 : zonePicker.width - width - 5
                         y: Math.round((zonePicker.height - height) / 2)
-                        drawing: "M4.5 6.5 L8 10 L11.5 6.5"
+                        drawing: zonePicker.down ? "M4.5 10 L8 6.5 L11.5 10" : "M4.5 6.5 L8 10 L11.5 6.5"
                     }
                 }
 
@@ -1544,6 +1547,11 @@ ApplicationWindow {
                         Menu {
                             id: feedbackMenu
                             y: feedbackButton.height
+                            background: Rectangle {
+                                color: win.color
+                                border.color: win.rule
+                                radius: win.smallCorner
+                            }
                             property string revision: ""
                             function rate(vote) {
                                 if (win.canRate && revision === win.trackRevision)

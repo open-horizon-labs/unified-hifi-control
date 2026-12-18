@@ -40,12 +40,13 @@ class ModelFailure(message: String) : Exception(message)
 
 sealed interface NanoState {
     data object Checking : NanoState
-    data object Unsupported : NanoState
+    sealed interface Failure : NanoState { val text: String }
+    data object Unsupported : Failure { override val text = "Gemini Nano isn’t available on this phone." }
     data object Downloadable : NanoState
     data object AndroidDownloading : NanoState
     data class Downloading(val done: Long, val total: Long) : NanoState
     data object Ready : NanoState
-    data class Problem(val text: String) : NanoState
+    data class Problem(override val text: String) : Failure
 }
 
 sealed interface GemmaState {
@@ -73,11 +74,10 @@ fun readiness(
     ModelChoice.Nano -> when (nano) {
         NanoState.Ready -> Readiness(true, "Gemini Nano runs on this phone.")
         NanoState.Checking -> Readiness(false, "Checking Gemini Nano…")
-        NanoState.Unsupported -> Readiness(false, "Gemini Nano isn’t available on this phone. Choose Gemma 4 or an OpenAI model.")
         NanoState.Downloadable -> Readiness(false, "Gemini Nano needs a one-time download.")
         NanoState.AndroidDownloading -> Readiness(false, "Android is downloading Gemini Nano…")
         is NanoState.Downloading -> Readiness(false, "Downloading Gemini Nano…" + percent(nano.done, nano.total))
-        is NanoState.Problem -> Readiness(false, nano.text)
+        is NanoState.Failure -> Readiness(false, nano.text)
     }
     ModelChoice.Gemma -> when (gemma) {
         GemmaState.Installed -> Readiness(true, if (gemmaLoading) "Loading Gemma 4…" else "Gemma 4 is downloaded for on-device use.")
@@ -229,19 +229,22 @@ internal fun nanoAnswer(text: String?, finishReason: Int?): String {
     return text?.trim().orEmpty().ifEmpty { throw ModelFailure("Gemini Nano returned no answer.") }
 }
 
-/** Plain messages for ML Kit GenAI error codes. */
-fun nanoProblem(code: Int): String = when (code) {
-    GenAiException.ErrorCode.REQUEST_TOO_LARGE -> "This request is too long for Gemini Nano. Try a shorter one."
-    GenAiException.ErrorCode.BUSY, GenAiException.ErrorCode.PER_APP_BATTERY_USE_QUOTA_EXCEEDED ->
-        "Gemini Nano is busy. Try again in a moment."
-    GenAiException.ErrorCode.BACKGROUND_USE_BLOCKED -> "Gemini Nano works only while HiPhi is open."
-    GenAiException.ErrorCode.NOT_ENOUGH_DISK_SPACE -> "Free some storage so Android can download Gemini Nano."
-    GenAiException.ErrorCode.NEEDS_SYSTEM_UPDATE, GenAiException.ErrorCode.AICORE_INCOMPATIBLE ->
-        "Update Android and Google AICore to use Gemini Nano."
-    GenAiException.ErrorCode.NOT_AVAILABLE, GenAiException.ErrorCode.NOT_SUPPORTED,
-    GenAiException.ErrorCode.FEATURE_NOT_FOUND -> "Gemini Nano isn’t available on this phone."
-    GenAiException.ErrorCode.CANCELLED -> "Gemini Nano stopped. Try again."
-    else -> "Gemini Nano couldn’t answer. Try again."
+/** Only unsupported devices lose the option. Recoverable failures keep their retry action. */
+internal fun nanoFailure(code: Int): NanoState.Failure {
+    val message = when (code) {
+        GenAiException.ErrorCode.NOT_AVAILABLE, GenAiException.ErrorCode.NOT_SUPPORTED,
+        GenAiException.ErrorCode.FEATURE_NOT_FOUND -> return NanoState.Unsupported
+        GenAiException.ErrorCode.REQUEST_TOO_LARGE -> "This request is too long for Gemini Nano. Try a shorter one."
+        GenAiException.ErrorCode.BUSY, GenAiException.ErrorCode.PER_APP_BATTERY_USE_QUOTA_EXCEEDED ->
+            "Gemini Nano is busy. Try again in a moment."
+        GenAiException.ErrorCode.BACKGROUND_USE_BLOCKED -> "Gemini Nano works only while HiPhi is open."
+        GenAiException.ErrorCode.NOT_ENOUGH_DISK_SPACE -> "Free some storage so Android can download Gemini Nano."
+        GenAiException.ErrorCode.NEEDS_SYSTEM_UPDATE, GenAiException.ErrorCode.AICORE_INCOMPATIBLE ->
+            "Update Android and Google AICore to use Gemini Nano."
+        GenAiException.ErrorCode.CANCELLED -> "Gemini Nano stopped. Try again."
+        else -> "Gemini Nano couldn’t answer. Try again."
+    }
+    return NanoState.Problem(message)
 }
 
 /** Main-confined ownership of every request, including its credential lookup and reply delivery. */

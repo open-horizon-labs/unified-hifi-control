@@ -9,7 +9,6 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.mlkit.genai.common.DownloadStatus
-import com.google.mlkit.genai.common.GenAiException
 import com.google.mlkit.genai.prompt.Generation
 import com.google.mlkit.genai.prompt.GenerativeModel
 import com.google.mlkit.genai.prompt.TextPart
@@ -44,11 +43,7 @@ internal class NanoRunner {
     fun download(): Flow<DownloadStatus> = client.value.download()
 
     suspend fun generate(prompt: String): String {
-        val reply = try {
-            client.value.generateContent(generateContentRequest(TextPart(prompt)) { temperature = 0.2f })
-        } catch (e: GenAiException) {
-            throw ModelFailure(nanoProblem(e.errorCode))
-        }
+        val reply = client.value.generateContent(generateContentRequest(TextPart(prompt)) { temperature = 0.2f })
         val candidate = reply.candidates.firstOrNull()
         return nanoAnswer(candidate?.text, candidate?.finishReason)
     }
@@ -84,8 +79,6 @@ internal class GemmaRunner(context: Context) {
             throw e
         } catch (e: CancellationException) {
             throw e
-        } catch (_: LinkageError) {
-            throw ModelFailure("Gemma 4’s runtime isn’t available on this phone. Choose another model.")
         } catch (e: Exception) {
             // LiteRT reports context exhaustion as text, which may also quote the prompt.
             if (gemmaContextOverflow(e.message)) throw ModelFailure("This request is too long for Gemma 4. Try a shorter one.")

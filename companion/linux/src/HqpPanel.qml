@@ -110,8 +110,9 @@ Item {
         Accessible.role: Accessible.Heading
     }
 
-    component Editor: ComboBox {
+    component Editor: DeckComboBox {
         id: editor
+        host: root.host
         property string label
         property string lease: ""
         Layout.fillWidth: true
@@ -132,21 +133,6 @@ Item {
                 root.openChoice = editor
             }
             function onClosed() { if (root.openChoice === editor) root.openChoice = null }
-        }
-        // Profile/filter names come from the player, not from trusted UI copy.
-        delegate: ItemDelegate {
-            id: row
-            required property int index
-            required property string modelData
-            width: editor.width
-            highlighted: editor.highlightedIndex === index
-            Accessible.name: modelData
-            contentItem: Label {
-                text: row.modelData
-                textFormat: Text.PlainText
-                color: root.host.ink
-                elide: Text.ElideRight
-            }
         }
     }
 

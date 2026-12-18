@@ -1345,6 +1345,81 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QTRY_VERIFY_WITH_TIMEOUT(!local->running(), 5000);
     }
 
+    void roomPickerCoversTheTrackAndLeavesTheHeaderAlone() {
+        QTemporaryDir dir;
+        Translator translator(dir.filePath("language"));
+        Theme theme(dir.path());
+        Backend backend(dir.path());
+        QVariantList rooms;
+        for (int i = 0; i < 18; ++i)
+            rooms << QVariantMap{{"id", QString("roon:%1").arg(i)}, {"name", QString("Room %1").arg(i)}};
+        backend.setProperty("zones", rooms);
+        backend.setProperty("zoneId", "roon:0");
+        backend.setProperty("track", QVariantMap{{"title", "The Köln Concert, Part I"}, {"artist", "Keith Jarrett"}});
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(win && QTest::qWaitForWindowExposed(win));
+        auto *context = qmlContext(win);
+        auto *picker = qobject_cast<QQuickItem *>(context->objectForName("zonePicker"));
+        auto *stage = qobject_cast<QQuickItem *>(context->objectForName("stageHost"));
+        auto *reveal = context->objectForName("reveal");
+        QVERIFY(picker && stage && reveal);
+        // Compare against a visible track, not the first frame of the entrance animation.
+        QTRY_VERIFY(!reveal->property("running").toBool());
+        QCOMPARE(stage->opacity(), 1.0);
+        auto *popup = picker->property("popup").value<QObject *>();
+        QVERIFY(popup);
+        auto *list = popup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(list);
+        const auto shots = qEnvironmentVariable("DJ_ROOM_SHOTS");
+        for (int width : {560, 340}) {
+            win->setWidth(width);
+            QTRY_COMPARE(win->width(), width);
+            // The deck fits its height on the next event loop after a breakpoint change.
+            QTRY_COMPARE(win->height(), win->property("deckHeight").toInt());
+            QSignalSpy frame(win, &QQuickWindow::frameSwapped);
+            win->update();
+            QVERIFY(frame.wait());
+            QTRY_COMPARE(win->height(), win->property("deckHeight").toInt());
+            const auto closed = win->grabWindow();
+            if (!shots.isEmpty())
+                QVERIFY(closed.save(shots + QString("/closed-%1.png").arg(width)));
+            const auto point = picker->mapToScene(picker->boundingRect().center()).toPoint();
+            QTest::mouseClick(win, Qt::LeftButton, {}, point);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            QVERIFY(list->mapToScene({0, 0}).y() >= picker->mapToScene({0, picker->height()}).y());
+            const auto open = win->grabWindow();
+            if (!shots.isEmpty())
+                QVERIFY(open.save(shots + QString("/rooms-%1.png").arg(width)));
+            const qreal scale = open.devicePixelRatio();
+            const int corner = qRound(44 * scale);
+            QCOMPARE(open.copy(0, 0, corner, corner), closed.copy(0, 0, corner, corner));
+            // Changing what's behind the list must not change a pixel of the menu.
+            const auto bounds = list->mapRectToScene(list->boundingRect()).intersected(
+                stage->mapRectToScene(stage->boundingRect())).adjusted(4, 4, -4, -4);
+            QVERIFY(!bounds.isEmpty());
+            const auto overlap = QTransform::fromScale(scale, scale).mapRect(bounds).toAlignedRect();
+            stage->setOpacity(0);
+            QCOMPARE(win->grabWindow().copy(overlap), open.copy(overlap));
+            stage->setOpacity(1);
+            QTest::keyClick(win, Qt::Key_End);
+            QTest::keyClick(win, Qt::Key_Escape);
+            QTRY_VERIFY(!popup->property("visible").toBool());
+            QVERIFY(win->isVisible());
+            QCOMPARE(backend.property("zoneId").toString(), "roon:0");
+        }
+        QTest::keyClick(win, Qt::Key_Space);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTest::keyClick(win, Qt::Key_End);
+        QTest::keyClick(win, Qt::Key_Return);
+        QTRY_COMPARE(backend.property("zoneId").toString(), "roon:17");
+    }
+
     void windowLoadsAndAnswersTheKeyboard() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;

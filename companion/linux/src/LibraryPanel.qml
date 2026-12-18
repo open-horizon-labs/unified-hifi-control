@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Basic as Basic
-import QtQuick.Controls.Material as Styled
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -328,8 +327,9 @@ Item {
                     text: qsTr("Roon profile")
                     font.weight: Font.DemiBold
                 }
-                Styled.ComboBox {
+                DeckComboBox {
                     id: profiles
+                    host: root.host
                     visible: root.c.profiles.length > 0
                     enabled: !root.pending
                     Layout.fillWidth: true

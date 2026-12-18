@@ -55,6 +55,16 @@ class StandaloneTest {
         shot.recycle()
     }
 
+    @Test fun unsupportedNanoIsNotAChoice() {
+        ui.runOnIdle { dj.open(Page.Models) }
+        await { !it.models.savingSettings && it.models.nanoState != NanoState.Checking }
+        assumeTrue(ui.runOnIdle { dj.models.nanoState == NanoState.Unsupported })
+        ui.onNodeWithText("Gemini Nano").assertIsNotEnabled().assertIsNotSelected()
+            .assert(hasText("Unavailable on this phone"))
+        ui.onNode(hasText("Gemma 4") and isSelectable()).assertIsEnabled()
+        capture("models")
+    }
+
     @Test fun discoveryApprovalPinAndPause() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
         ui.waitForIdle()
