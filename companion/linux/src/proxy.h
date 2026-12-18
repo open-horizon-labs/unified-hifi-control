@@ -52,6 +52,7 @@ struct Snapshot {
     QString title;       // normalized title
     QStringList queue;   // normalized title + artist per item, in order
     QString revision;   // provider's snapshot revision, when available
+    QJsonValue queueIdentity;  // provider's active queue handle, when available
     bool truncated = false;
     bool queueKnown = true;
 };

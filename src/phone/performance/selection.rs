@@ -112,7 +112,6 @@ impl Selection<'_> {
 
     /// Repeat avoidance and votes (`DJSelection.allows` with nothing named).
     pub fn allows(&self, track: &Track) -> bool {
-        let wanted = track.recording_key();
         if key(&track.artist).is_empty() || key(&track.title).is_empty() || self.excluded(track) {
             return false;
         }
@@ -120,7 +119,7 @@ impl Selection<'_> {
             .room
             .current
             .as_ref()
-            .is_some_and(|c| c.recording_key() == wanted || c.same_song(track))
+            .is_some_and(|c| c.same_song(track))
         {
             return false;
         }
@@ -135,7 +134,7 @@ impl Selection<'_> {
                     }
                 }
             }
-            if event.track().recording_key() != wanted {
+            if !heard(event, track) {
                 continue;
             }
             if self.excluded(&event.track()) {
@@ -154,7 +153,7 @@ impl Selection<'_> {
                 }
             }
         }
-        if newest.is_some_and(|n| n.track().recording_key() == wanted) {
+        if newest.is_some_and(|n| heard(n, track)) {
             return false;
         }
         !matches!(
@@ -173,6 +172,19 @@ impl Selection<'_> {
                 .as_ref()
                 .is_some_and(|c| track.same_song(c))
             && !excluding.iter().any(|t| track.same_song(t))
+    }
+
+    fn preference(&self, track: &Track) -> u8 {
+        let artist = self
+            .taste
+            .artists
+            .iter()
+            .any(|a| track.credits(a) || credited(&track.artist, a));
+        let style = track
+            .genre
+            .as_deref()
+            .is_some_and(|genre| self.taste.styles.iter().any(|style| contains(genre, style)));
+        u8::from(artist) + u8::from(style)
     }
 
     /// Browse the whole Roon library from a random row, one page at a time, wrapping once.
@@ -211,13 +223,13 @@ impl Selection<'_> {
                 }
                 let prior: Vec<&&Event> = observed.iter().filter(|e| heard(e, track)).collect();
                 if prior.is_empty() {
-                    fresh.push(track);
+                    fresh.push((track, self.preference(track)));
                 } else if !observed.first().is_some_and(|e| heard(e, track))
                     && !prior.iter().any(|e| self.excluded(&e.track()))
                 {
                     let vote = prior.iter().find_map(|e| e.feedback);
                     if !matches!(vote, Some(Feedback::Skip | Feedback::Dislike)) {
-                        familiar.push(track);
+                        familiar.push((track, self.preference(track)));
                     }
                 }
             }
@@ -230,9 +242,10 @@ impl Selection<'_> {
                     page.tracks.len() - fresh.len() - familiar.len()
                 ),
             );
-            let pool = if fresh.is_empty() { familiar } else { fresh };
-            if !pool.is_empty() {
-                let pick = pool[turn.random(pool.len())].clone();
+            let mut pool = if fresh.is_empty() { familiar } else { fresh };
+            if let Some(best) = pool.iter().map(|(_, score)| *score).max() {
+                pool.retain(|(_, score)| *score == best);
+                let pick = pool[turn.random(pool.len())].0.clone();
                 turn.record("Library pick", format!("{} — {}", pick.title, pick.artist));
                 return Ok(Some(pick));
             }
@@ -266,8 +279,18 @@ impl Selection<'_> {
             format!("Mix · {}", self.room.label()),
             format!("{shown} · candidates: {}", tracks.len()),
         );
+        // Artist searches may also return unrelated title matches, and memory
+        // may rank those ahead of the artist we were asked to follow.
+        let anchor = self
+            .brief
+            .anchor
+            .as_ref()
+            .filter(|anchor| key(query) == key(&anchor.artist));
         for track in tracks {
-            if self.eligible(&track, excluding) && self.allows(&track) {
+            if anchor.is_none_or(|a| track.credits(&a.artist) || credited(&track.artist, &a.artist))
+                && self.eligible(&track, excluding)
+                && self.allows(&track)
+            {
                 turn.record("Mix pick", format!("{} — {}", track.title, track.artist));
                 return Ok(Some(track));
             }

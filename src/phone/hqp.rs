@@ -186,7 +186,12 @@ pub(super) async fn run(engine: &StandaloneEngine, request: Request) -> Result<V
             )
             .await,
         ),
-        Request::HqpControl { action, value, .. } => {
+        Request::HqpControl {
+            action,
+            value,
+            track,
+            ..
+        } => {
             let action = match action.as_str() {
                 "volume_up" | "volume_down" => {
                     ensure!(
@@ -196,7 +201,10 @@ pub(super) async fn run(engine: &StandaloneEngine, request: Request) -> Result<V
                     action.as_str()
                 }
                 "volume_set" => "volume",
-                "seek" => "seek",
+                "seek" => {
+                    super::playing::check_recording(&direct, track.as_ref())?;
+                    "seek"
+                }
                 "play" | "pause" | "play_pause" | "stop" | "previous" | "next" | "mute" => {
                     ensure!(value.is_none(), "This control takes no value.");
                     action.as_str()

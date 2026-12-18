@@ -52,8 +52,10 @@ impl Default for Timing {
 enum Source {
     /// Random rows from the whole Roon library, one per transition.
     Library,
-    /// A listening-memory mix searched again for every refill; empty means history seeds.
+    /// A literal request, searched again for every refill.
     Mix(String),
+    /// Use the current taste profile, or let listening memory supply the seeds.
+    TasteMix,
 }
 
 /// The programme for one room. Only a lease (the last observed lineup) authorizes refills.
@@ -370,9 +372,15 @@ impl Performance {
         ))
     }
 
-    fn finish(&self, turn: &Turn<'_>) {
+    fn finish(&self, turn: &Turn<'_>, failed: bool) {
         let mut state = self.lock();
         if state.revision == turn.revision {
+            // Revoke a failed lease before making the room available to an observer.
+            if failed {
+                if let Some(set) = &mut state.set {
+                    set.lease = None;
+                }
+            }
             state.busy = false;
         }
     }
@@ -399,21 +407,21 @@ impl Performance {
                 let turn = self.turn(0, CancellationToken::new(), false, now);
                 let query = cue.query.unwrap_or_default();
                 let result = turn.preview(player, &room, &query).await;
-                Ok(self.reply(&room, &turn, result, false))
+                Ok(self.reply(&room, &turn, result))
             }
             Action::Observe => {
                 let Some((turn, set)) = self.observing(&room, cue.sequence, now) else {
                     let turn = self.turn(0, CancellationToken::new(), false, now);
-                    return Ok(self.reply(&room, &turn, Ok(Outcome::default()), false));
+                    return Ok(self.reply(&room, &turn, Ok(Outcome::default())));
                 };
                 let result = turn.observe(player, set, cue.profile).await;
-                self.finish(&turn);
-                Ok(self.reply(&room, &turn, result, true))
+                self.finish(&turn, result.is_err());
+                Ok(self.reply(&room, &turn, result))
             }
             action => {
                 let Some(claim) = self.takeover(action, cue.sequence, now) else {
                     let turn = self.turn(0, CancellationToken::new(), false, now);
-                    let mut reply = self.reply(&room, &turn, Ok(Outcome::default()), false);
+                    let mut reply = self.reply(&room, &turn, Ok(Outcome::default()));
                     reply["interrupted"] = true.into();
                     reply["stale"] = true.into();
                     return Ok(reply);
@@ -455,13 +463,13 @@ impl Performance {
                         .await
                     }
                 };
-                self.finish(turn);
-                Ok(self.reply(&room, turn, result, true))
+                self.finish(turn, result.is_err());
+                Ok(self.reply(&room, turn, result))
             }
         }
     }
 
-    fn reply(&self, room: &str, turn: &Turn<'_>, result: Result<Outcome>, mutating: bool) -> Value {
+    fn reply(&self, room: &str, turn: &Turn<'_>, result: Result<Outcome>) -> Value {
         let stopped = turn.token.is_cancelled() || result.as_ref().err().is_some_and(interrupted);
         let outcome = match result {
             Ok(outcome) if !stopped => outcome,
@@ -470,14 +478,6 @@ impl Performance {
             Err(error) => {
                 let message = error.to_string();
                 turn.record("Stopped", message.clone());
-                // A failed turn never keeps authority over the queue.
-                if mutating {
-                    drop(turn.commit(|state| {
-                        if let Some(set) = state.set.as_mut().filter(|set| set.room == room) {
-                            set.lease = None;
-                        }
-                    }));
-                }
                 Outcome::notice(message)
             }
         };

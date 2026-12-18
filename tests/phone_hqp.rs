@@ -105,6 +105,7 @@ async fn phone_hqp_requires_a_live_exact_pair_and_observes_native_readback() -> 
     model.external_change(|s| {
         s.playback = 2;
         s.track = 3;
+        s.track_id = "edition-1".into();
         s.position = 42;
         s.length = 215;
         s.metadata = Some(Metadata::sample());
@@ -189,8 +190,25 @@ async fn phone_hqp_requires_a_live_exact_pair_and_observes_native_readback() -> 
     assert_eq!(model.state().playback, 1);
     call(&engine, control("play_pause", Value::Null)).await?;
     assert_eq!(model.state().playback, 2);
-    call(&engine, control("seek", json!(61))).await?;
+    // Same title and running time, but a different recording. Neither the
+    // ordinary deck nor the paired panel may seek across this change.
+    let current = &observed["room"]["current"];
+    assert!(current["artworkKey"].is_string());
+    let mut stale = current.clone();
+    stale["artworkKey"] = json!("another-edition");
+    let mut seek = control("seek", json!(61));
+    seek["track"] = stale.clone();
+    let ordinary = |track: &Value| json!({"op":"control", "room":target, "action":{"seek":{"seconds":62,"track":track}}});
+    for request in [seek.clone(), ordinary(&stale)] {
+        let error = call(&engine, request).await.unwrap_err();
+        assert!(error.to_string().contains("track changed"), "{error}");
+    }
+    assert_eq!(model.request_count("Seek"), 0);
+    seek["track"] = current.clone();
+    call(&engine, seek).await?;
     assert_eq!(model.state().position, 61);
+    call(&engine, ordinary(current)).await?;
+    assert_eq!(model.state().position, 62);
     assert!(call(&engine, control("volume_set", Value::Null))
         .await
         .is_err());

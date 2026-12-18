@@ -38,6 +38,28 @@ fn requested_image<'a>(zone: &'a Zone, token: &str) -> Option<&'a str> {
     image_key(zone).filter(|key| artwork_token(zone, key) == token)
 }
 
+/// Compare the room sample the user saw, not later catalog enrichment. For
+/// HQPlayer the cover key also incorporates the daemon's track ID.
+pub(super) fn check_recording(zone: &Zone, expected: Option<&Value>) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    ensure!(
+        zone.now_playing.as_ref().is_some_and(|song| {
+            expected["title"] == song.title
+                && expected["artist"] == song.artist
+                && expected["album"] == song.album
+                && expected["duration"].as_f64() == song.duration
+                && expected["artworkKey"].as_str()
+                    == image_key(zone)
+                        .map(|key| artwork_token(zone, key))
+                        .as_deref()
+        }),
+        "The track changed. Check what’s playing and try again."
+    );
+    Ok(())
+}
+
 pub(super) async fn artwork(state: &AppState, zone: &Zone, key: &str) -> Result<Value> {
     let Some(source) = requested_image(zone, key) else {
         return Ok(Value::Null);

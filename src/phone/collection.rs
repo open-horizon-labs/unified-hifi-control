@@ -110,8 +110,9 @@ fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Re
         .or_else(|| {
             match row["ContentSource"]
                 .as_u64()
-                .or_else(|| album["ContentSource"].as_u64())
                 .or_else(|| row["content_source"].as_u64())
+                .or_else(|| album["ContentSource"].as_u64())
+                .or_else(|| album["content_source"].as_u64())
             {
                 Some(1) => Some("Library"),
                 Some(128) => Some("TIDAL"),
@@ -435,7 +436,8 @@ mod tests {
         let data = json!({"profile_id":"aa", "offset":100, "count":104, "items":[
             {"type":"Performer", "artist":{"name":"One", "item_ref":"artist"}},
             {"type":"Track", "track":{"title":"Blue", "item_ref":"track"},
-             "album":{"title":"Blue", "artist":"Joni Mitchell", "item_ref":"not-the-track"}},
+             "album":{"title":"Blue", "artist":"Joni Mitchell", "item_ref":"not-the-track",
+                      "content_source":256}},
             {"type":"Album", "album":{"title":"Blue", "artist":"Joni Mitchell", "item_ref":"album"}}
         ]});
         let page = album_page(&data, ROOM, "aa", Shelf::ListenLater, 100)?;
@@ -445,6 +447,7 @@ mod tests {
         assert_eq!(rows[0]["kind"], "track");
         assert_eq!(rows[0]["album"], "Blue");
         assert_eq!(rows[0]["artist"], "Joni Mitchell");
+        assert_eq!(rows[0]["version"], "Qobuz");
         let id = rows[0]["id"].as_str().unwrap();
         assert_eq!(selection(ROOM, "aa", id)?, ("track", "track"));
         assert!(selection(ROOM, "bb", id).is_err());

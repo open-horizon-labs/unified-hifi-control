@@ -86,10 +86,10 @@ struct AggregateState {
 }
 
 impl AggregateState {
-    /// A committed zone's broadcast events are compatibility hints. They can
-    /// arrive several songs late; replaying them would manufacture extra plays.
+    /// A committed zone's broadcast events are compatibility hints. Applying
+    /// them again can roll back a newer snapshot while the subscriber catches up.
     fn projected(&self, id: &str) -> bool {
-        self.projection_entries.contains_key(&format!("zone:{id}"))
+        has_zone_projection(&self.projection_entries, id)
     }
 
     /// The zone as every surface should see it: the provider's zone, with `volume_control`
@@ -145,6 +145,40 @@ impl AggregateState {
             );
         }
     }
+}
+
+fn has_zone_projection(entries: &BTreeMap<String, (u64, ProjectionPayload)>, id: &str) -> bool {
+    entries.contains_key(&format!("zone:{id}"))
+}
+
+#[cfg(feature = "standalone")]
+fn companion_room_facts(zone: &Zone) -> impl PartialEq + '_ {
+    // Hosts interpolate seek position. Reliable adapters publish complete snapshots
+    // even for a seek tick, so compare room facts rather than the bus event kind.
+    (
+        &zone.zone_name,
+        zone.state,
+        &zone.volume_control,
+        zone.now_playing.as_ref().map(|track| {
+            (
+                &track.title,
+                &track.artist,
+                &track.album,
+                &track.image_key,
+                track.duration,
+                &track.metadata,
+                track.repeat_mode,
+                track.shuffle,
+            )
+        }),
+        &zone.source,
+        zone.is_controllable,
+        zone.is_seekable,
+        zone.is_play_allowed,
+        zone.is_pause_allowed,
+        zone.is_next_allowed,
+        zone.is_previous_allowed,
+    )
 }
 
 /// The device facts a linked zone surfaces. Two observations that agree on these need not be
@@ -272,13 +306,25 @@ impl ZoneAggregator {
                     break;
                 }
             };
+            #[cfg(feature = "standalone")]
+            let room_changed = matches!(
+                &event,
+                BusEvent::ZoneDiscovered { .. }
+                    | BusEvent::ZoneUpdated { .. }
+                    | BusEvent::ZoneRemoved { .. }
+                    | BusEvent::NowPlayingChanged { .. }
+                    | BusEvent::PlaybackModesChanged { .. }
+                    | BusEvent::VolumeChanged { .. }
+                    | BusEvent::VolumeCapabilityChanged { .. }
+            );
             match event {
                 BusEvent::ZoneDiscovered { zone } => {
                     debug!("Zone discovered: {}", zone.zone_id);
                     let mut aggregate = self.state.write().await;
-                    if !aggregate.projected(&zone.zone_id) {
-                        self.observed_playback.record_zone(&zone, observation_now());
+                    if aggregate.projected(&zone.zone_id) {
+                        continue;
                     }
+                    self.observed_playback.record_zone(&zone, observation_now());
                     aggregate
                         .volume_capabilities
                         .insert(zone.zone_id.clone(), zone.volume_control.is_some());
@@ -292,26 +338,31 @@ impl ZoneAggregator {
                 } => {
                     debug!("Zone updated: {}", zone_id);
                     let mut aggregate = self.state.write().await;
-                    let projected = aggregate.projected(zone_id.as_str());
+                    if aggregate.projected(zone_id.as_str()) {
+                        continue;
+                    }
                     if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
                         zone.zone_name = display_name;
                         zone.state = state.as_str().into();
-                        if !projected {
-                            // State and metadata arrive separately. On a new Play
-                            // the existing title can still be the stopped track.
-                            self.observed_playback.record_state(
-                                zone_id.as_str(),
-                                zone.state,
-                                observation_now(),
-                            );
-                        }
+                        // State and metadata arrive separately. On a new Play
+                        // the existing title can still be the stopped track.
+                        self.observed_playback.record_state(
+                            zone_id.as_str(),
+                            zone.state,
+                            observation_now(),
+                        );
                     }
                 }
 
                 BusEvent::ZoneRemoved { zone_id } => {
                     debug!("Zone removed: {}", zone_id);
                     let mut aggregate = self.state.write().await;
-                    if !aggregate.projected(zone_id.as_str()) {
+                    if aggregate.projected(zone_id.as_str()) {
+                        // HQPlayer also explicitly withdraws its old zone on endpoint reconfiguration.
+                        if zone_id.source() != "hqplayer" {
+                            continue;
+                        }
+                    } else {
                         self.observed_playback
                             .remove_zone(zone_id.as_str(), observation_now());
                     }
@@ -352,7 +403,9 @@ impl ZoneAggregator {
                 } => {
                     debug!("Now playing changed: {}", zone_id);
                     let mut aggregate = self.state.write().await;
-                    let projected = aggregate.projected(zone_id.as_str());
+                    if aggregate.projected(zone_id.as_str()) {
+                        continue;
+                    }
                     if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
                         // All fields absent is the explicit clear sentinel emitted by
                         // adapters whose complete snapshot reports no current track. Do
@@ -398,9 +451,7 @@ impl ZoneAggregator {
                                 shuffle,
                             });
                         }
-                        if !projected {
-                            self.observed_playback.record_zone(zone, observation_now());
-                        }
+                        self.observed_playback.record_zone(zone, observation_now());
                     }
                 }
 
@@ -434,13 +485,25 @@ impl ZoneAggregator {
                     // Every match, not the first (#775): several zones may legitimately share one
                     // output, and stopping early left the rest reporting a stale level.
                     let mut aggregate = self.state.write().await;
-                    for zone in aggregate.zones.values_mut() {
+                    let AggregateState {
+                        zones,
+                        projection_entries,
+                        ..
+                    } = &mut *aggregate;
+                    let mut applied = false;
+                    for zone in zones.values_mut() {
                         if let Some(vc) = zone.volume_control.as_mut() {
-                            if vc.output_id.as_deref() == Some(output_id.as_str()) {
+                            if vc.output_id.as_deref() == Some(output_id.as_str())
+                                && !has_zone_projection(projection_entries, &zone.zone_id)
+                            {
                                 vc.value = value;
                                 vc.is_muted = is_muted;
+                                applied = true;
                             }
                         }
+                    }
+                    if !applied {
+                        continue;
                     }
                 }
 
@@ -532,13 +595,13 @@ impl ZoneAggregator {
                 BusEvent::SeekPositionChanged { zone_id, position } => {
                     debug!("Seek position changed: {} = {}", zone_id, position);
                     let mut aggregate = self.state.write().await;
-                    let projected = aggregate.projected(zone_id.as_str());
+                    if aggregate.projected(zone_id.as_str()) {
+                        continue;
+                    }
                     if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
                         if let Some(np) = &mut zone.now_playing {
                             np.seek_position = Some(position as f64);
-                            if !projected {
-                                self.observed_playback.record_zone(zone, observation_now());
-                            }
+                            self.observed_playback.record_zone(zone, observation_now());
                         }
                     }
                 }
@@ -583,6 +646,10 @@ impl ZoneAggregator {
                 _ => {
                     // Ignore other events
                 }
+            }
+            #[cfg(feature = "standalone")]
+            if room_changed {
+                self.notify_companion();
             }
         }
 
@@ -962,7 +1029,7 @@ impl ZoneAggregator {
         let mut changed_zones = Vec::new();
         let mut removed_zones = Vec::new();
         #[cfg(feature = "standalone")]
-        let mut supplemental_changed = false;
+        let mut companion_changed = false;
         for ProjectionEntry { key, payload } in update.entries {
             match &payload {
                 ProjectionPayload::RoonHistory(_) => {
@@ -974,7 +1041,15 @@ impl ZoneAggregator {
                     continue;
                 }
                 ProjectionPayload::Zone(zone) => {
+                    #[cfg(feature = "standalone")]
+                    if self.companion_updates.is_some() {
+                        companion_changed |=
+                            aggregate.zones.get(&zone.zone_id).is_none_or(|previous| {
+                                companion_room_facts(previous) != companion_room_facts(zone)
+                            });
+                    }
                     self.observed_playback.record_zone(zone, observation_now());
+                    aggregate.volume_capabilities.remove(&zone.zone_id);
                     aggregate
                         .zones
                         .insert(zone.zone_id.clone(), (**zone).clone());
@@ -983,7 +1058,12 @@ impl ZoneAggregator {
                 ProjectionPayload::ZoneRemoved { zone_id } => {
                     self.observed_playback
                         .remove_zone(zone_id.as_str(), observation_now());
-                    if aggregate.zones.remove(&zone_id.to_string()).is_some() {
+                    aggregate.volume_capabilities.remove(zone_id.as_str());
+                    if aggregate.zones.remove(zone_id.as_str()).is_some() {
+                        #[cfg(feature = "standalone")]
+                        {
+                            companion_changed = true;
+                        }
                         removed_zones.push(zone_id.clone());
                     }
                 }
@@ -996,6 +1076,12 @@ impl ZoneAggregator {
                         })
                     {
                         let previous = snapshots.get(&observation.instance_name);
+                        #[cfg(feature = "standalone")]
+                        {
+                            companion_changed |= previous.is_none_or(|snapshot| {
+                                snapshot.presence != HqpSnapshotPresence::Live
+                            });
+                        }
                         let snapshot_revision =
                             previous.map_or(1, |current| current.revision.saturating_add(1));
                         let same_native_session = previous.is_some_and(|current| {
@@ -1062,6 +1148,10 @@ impl ZoneAggregator {
                     observed_at,
                 } => {
                     if let Some(current) = aggregate.hqplayer_snapshots.get_mut(instance_name) {
+                        #[cfg(feature = "standalone")]
+                        {
+                            companion_changed |= current.presence == HqpSnapshotPresence::Live;
+                        }
                         current.presence = HqpSnapshotPresence::LastKnown;
                         current.revision = current.revision.saturating_add(1);
                         current.last_failure_at = Some(*observed_at);
@@ -1154,7 +1244,7 @@ impl ZoneAggregator {
                 }
                 #[cfg(feature = "standalone")]
                 ProjectionPayload::RoonSupplemental(_) if key == PROJECTION_KEY => {
-                    supplemental_changed |= aggregate
+                    companion_changed |= aggregate
                         .projection_entries
                         .get(PROJECTION_KEY)
                         .is_none_or(|(_, previous)| previous != &payload);
@@ -1167,13 +1257,13 @@ impl ZoneAggregator {
         }
         drop(aggregate);
         #[cfg(feature = "standalone")]
-        if supplemental_changed {
+        if companion_changed {
             self.notify_companion();
         }
         // Reliable projection is the canonical mutation lane. Existing in-app bus consumers still
         // receive notifications, but only after the aggregator has committed the complete state
-        // they subsequently re-read. Its own subscriber sees idempotent partial updates; it is
-        // never asked to reconstruct canonical state from these compatibility hints.
+        // they subsequently re-read. Its own subscriber ignores compatibility hints for
+        // runtime-owned zone state rather than applying the same observation twice.
         for zone in changed_zones {
             let Some(zone_id) = PrefixedZoneId::parse(&zone.zone_id) else {
                 tracing::error!(zone_id = %zone.zone_id, "reliable projection contained an invalid zone id");
@@ -1691,6 +1781,72 @@ mod tests {
         );
         ProjectionCommitter::commit_projection(&aggregator, removed).await;
         assert!(aggregator.get_hqplayer_outputs("main").await.is_none());
+    }
+
+    #[cfg(feature = "standalone")]
+    #[tokio::test(start_paused = true)]
+    async fn companion_rereads_authoritative_room_changes_but_not_compatibility_echoes(
+    ) -> anyhow::Result<()> {
+        let engine = crate::standalone::StandaloneEngine::start(Default::default()).await?;
+        let aggregator = &engine.state().aggregator;
+        let bus = &engine.state().bus;
+        let id = "lms:study";
+
+        // Raw legacy events aren't readable until the aggregator applies them.
+        let gate = aggregator.state.write().await;
+        bus.publish(BusEvent::ZoneDiscovered {
+            zone: projected_zone("musicassistant:desk"),
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), engine.changes())
+                .await
+                .is_err()
+        );
+        drop(gate);
+        assert!(engine.changes().await?);
+        assert!(aggregator.get_zone("musicassistant:desk").await.is_some());
+
+        let mut zone = projected_zone(id);
+        zone.source = "lms".into();
+        zone.now_playing = Some(NowPlaying {
+            title: "The song".into(),
+            artist: String::new(),
+            album: String::new(),
+            image_key: None,
+            seek_position: Some(1.25),
+            duration: Some(120.0),
+            metadata: None,
+            repeat_mode: None,
+            shuffle: None,
+        });
+        let update = |sequence, zone: Zone| {
+            projection(
+                source(1),
+                sequence,
+                ProjectionKind::Snapshot,
+                vec![ProjectionEntry {
+                    key: format!("zone:{id}"),
+                    payload: ProjectionPayload::Zone(Box::new(zone)),
+                }],
+            )
+        };
+        aggregator
+            .commit_reliable_projection(update(1, zone.clone()))
+            .await;
+        assert!(engine.changes().await?);
+        let old = zone.clone();
+        zone.last_updated = 10;
+        zone.now_playing.as_mut().unwrap().seek_position = Some(2.75);
+        aggregator.commit_reliable_projection(update(2, zone)).await;
+        bus.publish(BusEvent::ZoneDiscovered { zone: old });
+        assert!(
+            !engine.changes().await?,
+            "a seek tick and a queued echo are not room changes"
+        );
+        let track = aggregator.get_now_playing(id).await.unwrap();
+        assert_eq!(track.seek_position, Some(2.75));
+        engine.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

@@ -178,6 +178,12 @@ impl Store {
         Vec::new()
     }
 
+    /// An explicit clear authorizes erasure even when we can't decode the old file.
+    /// Call under the writer lane, with a snapshot taken after the clear.
+    pub(super) fn allow_replacement_after_clear(&self) {
+        self.locked.store(false, Ordering::Relaxed);
+    }
+
     /// Returns whether this write advanced durability (`false`: already superseded or saved).
     pub(super) fn write<'a>(
         &self,

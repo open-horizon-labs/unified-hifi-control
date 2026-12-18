@@ -38,6 +38,7 @@ public struct HQPlayerProposal: Equatable, Sendable {
     public let roomID: String
     public let target: String
     public let action: HQPlayerAction
+    fileprivate let recording: DJTrack?
 }
 
 public enum HQPlayerTool: Equatable, Sendable, RawRepresentable, Codable {
@@ -244,13 +245,23 @@ public struct HQPlayerTools: Sendable {
             default: throw DJError("Check the value for this HQPlayer control.")
             }
         }
-        return HQPlayerProposal(roomID: roomID, target: target, action: action)
+        let recording: DJTrack?
+        if case .control(.seek, _) = action { recording = snapshot.room.current }
+        else { recording = nil }
+        return HQPlayerProposal(roomID: roomID, target: target, action: action, recording: recording)
     }
 
     /// Recheck against fresh tools when the listener confirms, not just when planning.
     public func validate(_ proposal: HQPlayerProposal) throws -> HQPlayerAction {
         guard proposal.roomID.utf8.elementsEqual(roomID.utf8), proposal.target.utf8.elementsEqual(target.utf8) else {
             throw DJError("The room or paired HQPlayer changed. Make a new request.")
+        }
+        if case .control(.seek, _) = proposal.action {
+            guard let recording = proposal.recording, let current = snapshot.room.current,
+                  recording.sameRecording(as: current), recording.artworkKey == current.artworkKey,
+                  recording.duration == current.duration else {
+                throw DJError("The recording changed. Choose a position in the new track.")
+            }
         }
         return try propose(proposal.action).action
     }

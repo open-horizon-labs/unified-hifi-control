@@ -9,6 +9,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 #include <cmath>
+#include <functional>
 #include <limits>
 
 #include "backend.h"
@@ -221,7 +222,7 @@ class BackendTests : public QObject {
     void eachModeKeepsItsOwnRoom() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("listener.json"),
-                      "{\"version\":1,\"zone\":\"roon:bridge\",\"localZone\":\"roon:local\",\"url\":\"http://nas.local:8088\"}"));
+                      "{\"version\":1,\"zone\":\"roon:bridge\",\"localZone\":\"roon:local\",\"url\":\"http://127.0.0.1:9\"}"));
         Backend dj(dir.path());
         auto *companion = dj.companion();
         // Leaving a bridge that was never entered changes nothing.
@@ -239,7 +240,7 @@ class BackendTests : public QObject {
         QCOMPARE(dj.property("zoneId").toString(), "roon:local");
         emit companion->modeChanged(false);
         QCOMPARE(dj.property("zoneId").toString(), "roon:bridge");
-        QCOMPARE(dj.property("url").toString(), "http://nas.local:8088");
+        QCOMPARE(dj.property("url").toString(), "http://127.0.0.1:9");
         QCOMPARE(stored(dir)["localZone"].toString(), "roon:local");
     }
 
@@ -259,15 +260,29 @@ class BackendTests : public QObject {
         QVERIFY(dj.property("trackRevision").toString().isEmpty());
     }
 
-    void startupRestoresPlaybackWithoutLoginAndInvalidatesALostRoom() {
+    void signedOutPlaybackRestoresEachPinAndControlsLocalLyrion() {
         QTemporaryDir dir;
         const auto oldPath = qgetenv("PATH");
-        const auto restore = qScopeGuard([oldPath] { qputenv("PATH", oldPath); });
+        const auto oldConfig = qgetenv("UHC_CONFIG_DIR");
+        const auto restore = qScopeGuard([oldPath, oldConfig] {
+            qputenv("PATH", oldPath);
+            if (oldConfig.isNull())
+                qunsetenv("UHC_CONFIG_DIR");
+            else
+                qputenv("UHC_CONFIG_DIR", oldConfig);
+        });
         qputenv("PATH", dir.path().toUtf8());
+        qputenv("UHC_CONFIG_DIR", dir.path().toUtf8());
 
         bool available = true;
+        double level = 35, position = 61;
+        int seeks = 0;
+        QList<int> volumeWrites;
+        std::function<void()> finishVolume;
+        // Keep the LMS adapter's companion CLI connection away from localhost's usual 9090.
+        const QHostAddress fixtureHost(QStringLiteral("127.0.0.2"));
         QTcpServer bridge;
-        QVERIFY(bridge.listen(QHostAddress::LocalHost));
+        QVERIFY(bridge.listen(fixtureHost));
         connect(&bridge, &QTcpServer::newConnection, &bridge, [&] {
             auto *socket = bridge.nextPendingConnection();
             connect(socket, &QTcpSocket::readyRead, socket, [&, socket, wire = QByteArray()]() mutable {
@@ -275,8 +290,50 @@ class BackendTests : public QObject {
                 const auto headers = wire.indexOf("\r\n\r\n");
                 if (headers < 0 || wire.startsWith("GET /events "))
                     return;
+                const auto send = [socket](const QJsonObject &response) {
+                    const auto body = QJsonDocument(response).toJson(QJsonDocument::Compact);
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                                  + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                    socket->disconnectFromHost();
+                };
                 QJsonObject response;
-                if (wire.startsWith("GET /zones ")) {
+                if (wire.startsWith("POST /jsonrpc.js ")) {
+                    const auto rpc = QJsonDocument::fromJson(wire.mid(headers + 4)).object();
+                    if (rpc.isEmpty())
+                        return;
+                    const auto command = rpc["params"].toArray().at(1).toArray();
+                    QJsonObject result;
+                    if (command.at(0) == "players") {
+                        result = {{"count", 1}, {"players_loop", QJsonArray{QJsonObject{
+                            {"playerid", "aa:bb:cc:dd:ee:ff"}, {"name", "Study"},
+                            {"model", "squeezeplay"}, {"power", 1}, {"connected", 1}}}}};
+                    } else if (command.at(0) == "status") {
+                        result = {{"mode", "pause"}, {"power", 1}, {"mixer volume", level},
+                                  {"time", position}, {"duration", 562}, {"can_seek", 1},
+                                  {"playlist_tracks", 1}, {"playlist_cur_index", 0},
+                                  {"playlist_loop", QJsonArray{QJsonObject{{"title", "So What"},
+                                      {"artist", "Miles Davis"}, {"album", "Kind of Blue"}, {"duration", 562}}}}};
+                    } else if (command.at(0) == "time") {
+                        position = command.at(1).toDouble();
+                        ++seeks;
+                    } else if (command.at(0) == "mixer" && command.at(1) == "volume" &&
+                               command.at(2).toString().startsWith('+')) {
+                        const auto delta = command.at(2).toString().toInt();
+                        volumeWrites.append(delta);
+                        if (volumeWrites.size() == 1) {
+                            finishVolume = [&, delta, send, id = rpc["id"]] {
+                                level += delta;
+                                send({{"id", id}, {"result", QJsonObject{}}});
+                            };
+                            return;
+                        }
+                        level += delta;
+                    } else if (command.at(0) == "search") {
+                        result = {{"albums_count", 1}, {"albums_loop", QJsonArray{QJsonObject{
+                            {"album_id", 101}, {"album", "Kind of Blue"}, {"artist", "Miles Davis"}}}}};
+                    }
+                    response = {{"id", rpc["id"]}, {"result", result}};
+                } else if (wire.startsWith("GET /zones ")) {
                     QJsonArray zones;
                     if (available)
                         zones.append(QJsonObject{{"zone_id", "roon:a"}, {"zone_name", "Office"}});
@@ -291,14 +348,12 @@ class BackendTests : public QObject {
                     const QJsonObject result{{"structuredContent", QJsonObject{{"data", data}}}};
                     response = {{"jsonrpc", "2.0"}, {"id", rpc["id"]}, {"result", result}};
                 }
-                const auto body = QJsonDocument(response).toJson(QJsonDocument::Compact);
-                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
-                              + QByteArray::number(body.size()) + "\r\n\r\n" + body);
-                socket->disconnectFromHost();
+                send(response);
             });
         });
-        const QJsonObject stored{{"version", 1}, {"zone", "roon:a"},
-                                 {"url", QString("http://127.0.0.1:%1").arg(bridge.serverPort())}};
+        const QString lyrion = "lms:aa:bb:cc:dd:ee:ff";
+        const QJsonObject stored{{"version", 1}, {"zone", "roon:a"}, {"localZone", lyrion},
+                                 {"url", QString("http://%1:%2").arg(fixtureHost.toString()).arg(bridge.serverPort())}};
         QVERIFY(write(dir.filePath("listener.json"), QJsonDocument(stored).toJson()));
         Backend dj(dir.path());
         dj.start();
@@ -319,6 +374,43 @@ class BackendTests : public QObject {
         QTRY_COMPARE_WITH_TIMEOUT(dj.transportAction(), "pause", 3000);
         QVERIFY(dj.property("trackRevision").toString() != oldRevision);
         QVERIFY(!dj.setLiked(true, oldRevision));
+
+        auto *local = dj.companion();
+        local->connectLocal({{"lms", true}, {"lmsHost", fixtureHost.toString()}, {"lmsPort", bridge.serverPort()}});
+        QTRY_COMPARE(dj.property("track").toMap().value("title").toString(), "So What");
+        QCOMPARE(dj.property("zoneId").toString(), lyrion);
+        QVERIFY(!dj.property("signedIn").toBool());
+        const auto revision = dj.property("trackRevision").toString();
+        QVERIFY(!dj.seek(90, oldRevision));
+        QVERIFY(dj.seek(90, revision));
+        QTRY_COMPARE(seeks, 1);
+        QCOMPARE(position, 90.0);
+
+        // LMS advertises 2.5% steps but rounds a relative write to an integer.
+        QTRY_COMPARE(dj.volume()["value"].toDouble(), 35.0);
+        QVERIFY(dj.setVolume(37.5, dj.volume()["revision"].toString()));
+        QTRY_VERIFY(finishVolume);
+        QVERIFY(dj.setVolume(42.5, dj.volume()["revision"].toString()));
+        QCOMPARE(volumeWrites.size(), 1);
+        finishVolume();
+        QTRY_COMPARE(volumeWrites.size(), 2);
+        QTRY_VERIFY(!dj.volume()["pending"].toBool());
+        QCOMPARE(dj.volume()["value"].toDouble(), 43.0);
+
+        local->search("Miles Davis", false);
+        QTRY_VERIFY(!local->preview().isEmpty());
+        const auto preview = local->preview();
+        local->clearHistory();
+        QTRY_VERIFY(!local->busy());
+        QVERIFY2(local->notice().isEmpty(), qPrintable(local->notice()));
+        QVERIFY(local->preview().isEmpty());
+        local->cue("append", preview);
+        QVERIFY(!local->steeringPending());
+
+        local->disconnectLocal();
+        QTRY_COMPARE(dj.property("track").toMap().value("title").toString(), "Night Game");
+        QCOMPARE(dj.property("zoneId").toString(), "roon:a");
+        QVERIFY(!dj.seek(100, revision));
     }
 
     void manualPlaybackNeedsNoAccountAndNoCodex() {

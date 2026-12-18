@@ -71,8 +71,33 @@ void Companion::loadHistory(QVariantMap filters) {
 }
 
 void Companion::clearHistory() {
-    if (!busy())
-        execute({{"op", "clearJournal"}}, [this](QJsonValue) { m_history.clear(); });
+    if (!running() || m_switching || (busy() && !m_roomRequest))
+        return;
+    // End before invalidating the room work: the native end must follow a
+    // dispatched refill, while queued searches and their previews go stale.
+    drainNative();
+    if (m_roomCancelled)
+        std::exchange(m_roomCancelled, {})->store(true);
+    ++m_scope;
+    m_performing = m_previewing = m_observing = m_observeAgain = m_catalogPending = false;
+    m_preview.clear();
+    m_marks.clear();
+    const auto id = begin();
+    if (id != m_request)
+        return;
+    afterDrain([this, id](QString error) {
+        if (id != m_request)
+            return;
+        if (!error.isEmpty())
+            return finish(error);
+        m_engine->call({{"op", "clearJournal"}}, this, [this, id](QJsonValue, QString clearError) {
+            if (id != m_request)
+                return;
+            if (clearError.isEmpty())
+                m_history.clear();
+            finish(std::move(clearError));
+        });
+    });
 }
 
 void Companion::feedback(QString vote, QVariantMap track) {
@@ -482,8 +507,7 @@ void Companion::cue(QString action, QVariantList tracks, QString query) {
         request["tracks"] = QJsonArray::fromVariantList(tracks);
     if (!query.isEmpty())
         request["query"] = query;
-    if (!m_preferences.isEmpty())
-        request["profile"] = m_preferences;
+    request["profile"] = m_preferences;
     auto perform = [this, request = std::move(request), confirmation, scope, id, observe, preview]() mutable {
         if (!confirmation.isEmpty() && confirmation != m_confirmation) {
             m_performing = false;

@@ -72,10 +72,11 @@ impl Taste {
     }
 
     /// Literal mix search terms: chosen artists first, then styles.
-    pub fn seeds(&self) -> String {
+    pub fn seeds(&self, rejected: &[String]) -> String {
         self.artists
             .iter()
             .chain(&self.styles)
+            .filter(|seed| !rejected.iter().any(|artist| key(artist) == key(seed)))
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(";")
@@ -135,7 +136,8 @@ mod tests {
         );
         assert_eq!(taste.styles, ["Jazz", "Soul"]);
         assert_eq!(taste.artists, ["Nina Simone"]);
-        assert_eq!(taste.seeds(), "Nina Simone;Jazz;Soul");
+        assert_eq!(taste.seeds(&[]), "Nina Simone;Jazz;Soul");
+        assert_eq!(taste.seeds(&["nina simone".into()]), "Jazz;Soul");
         assert_eq!(
             taste.avoid,
             [

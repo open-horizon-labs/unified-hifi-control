@@ -490,13 +490,13 @@ Item {
 
                 Muted {
                     text: !root.available
-                        ? qsTr("Listening history is kept for local players. Connect them in Network to see it here.")
+                        ? qsTr("Connect local players to see listening history here.")
                         : qsTr("HiPhi DJ saves listening time and feedback on this device. It also shows history from your players.")
                 }
                 Btn {
                     id: networkButton
                     visible: !root.available
-                    text: qsTr("Open Network")
+                    text: qsTr("Players & network")
                     onClicked: root.host.openPanel("network")
                 }
                 Copy {
@@ -657,8 +657,8 @@ Item {
 
                 Muted {
                     visible: root.available && root.rows.length > 0
-                    text: qsTr("%1 tracks · %2 liked · %3 disliked · %4 skipped")
-                        .arg(root.shown.length).arg(root.counts.like).arg(root.counts.dislike).arg(root.counts.skip)
+                    text: qsTr("%n tracks · %1 liked · %2 disliked · %3 skipped", "", root.shown.length)
+                        .arg(root.counts.like).arg(root.counts.dislike).arg(root.counts.skip)
                     Accessible.role: Accessible.StatusBar
                 }
                 Muted {
@@ -750,7 +750,7 @@ Item {
                 id: tail
                 width: Math.max(0, parent.width - 10)
                 spacing: 6
-                visible: root.available && (root.rows.length > 0 || root.loaded)
+                visible: root.available && root.loaded && (root.rows.length > 0 || root.appliedFilters)
 
                 Rectangle {
                     Layout.fillWidth: true
@@ -776,7 +776,7 @@ Item {
 
                     Heading { text: qsTr("Clear this device's history and feedback?") }
                     Copy {
-                        text: qsTr("This removes every listening entry and every like, dislike and skip saved on this device, not only the entries shown. Your players keep their history. It can reappear when you reconnect.")
+                        text: qsTr("This ends the DJ set and clears all listens, likes, dislikes and skips saved here, even those hidden by filters. Your players keep their own history. It can reappear when you reconnect.")
                     }
                     Flow {
                         Layout.fillWidth: true

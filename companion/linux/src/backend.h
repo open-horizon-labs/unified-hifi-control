@@ -128,13 +128,15 @@ class Backend : public QObject {
     bool audioCurrent() const;
     void stopAudio();
     void stopWriter();
-    void afterModel(std::function<void()> done);
+    bool writerDraining() const;
+    void afterWriter(std::function<void(QString)> done);
     // Stops this app's model turn, voice and pending moves. Native sets end too unless the
     // caller is replacing them (a direct cue already took control) or only the account changed.
     void halt(bool native);
     void endModel();
     bool switchMode(bool local);
     void enterMode(bool local);
+    void resetMode(bool local);
     void syncPin();
     void syncHqp();
     void handoffHqp(const QString &revision, Hqp::WriteReady ready);

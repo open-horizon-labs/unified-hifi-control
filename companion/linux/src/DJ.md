@@ -73,7 +73,7 @@ For playback, resolve the track, album, playlist, or station with `hifi_search` 
 
 Don't confuse recommendations with verified playable results. Trust the structured outcome over upbeat text: an accepted but unconfirmed write isn't confirmed playback. Don't switch providers, silently restart playback, or retry an uncertain write. Observe with `hifi_now_playing` or `hifi_queue` if supported, then say what is known.
 
-Some older bridges report `play_by_ref` as not implemented even while returning usable `ref` values. An exact matching search hit with a `ref` and an available `hifi_play_ref` tool is stronger evidence than that static flag. Always use that exact ref for play or queue; do not re-search by title to perform the write. For a queue append, verify the addition by reading the queue without changing transport. If a write is refused, explain the reason and don't retry automatically.
+Some older bridges report `play_by_ref` as not implemented even while returning usable `ref` values. An exact matching search hit with a `ref` and an available `hifi_play_ref` tool is stronger evidence than that static flag. Always use that exact ref for play or queue; do not re-search by title to perform the write. The app needs a verifiable queue in this room before appending, then checks that the addition landed without changing playback. If it can't verify the queue or the addition, say what couldn't be confirmed. Don't retry or use play as a substitute.
 
 ## Interactive turns
 

@@ -31,11 +31,11 @@ Item {
     readonly property string profileName: hasProfile ? (c.profiles[profileIndex].name || c.profile) : ""
     readonly property string reason: {
         if (!c.local)
-            return qsTr("Favorites and Listen Later need the local Roon library. Set up local playback in network settings.")
+            return qsTr("Connect to Roon directly to use Favorites and Listen Later.")
         if (!c.running)
-            return qsTr("Local players are stopped. Reconnect in network settings.")
+            return qsTr("Reconnect your local players to browse Roon.")
         switch (status) {
-        case "disabled": return qsTr("Turn on Roon library in the local network settings for Favorites and Listen Later.")
+        case "disabled": return qsTr("Turn on Roon library to use Favorites and Listen Later.")
         case "pairing": return qsTr("In Roon, open Settings → Extensions and enable %1.")
                 .arg(c.connection.extensionName || "HiPhi DJ")
         case "connecting": return qsTr("Connecting to the Roon library…")
@@ -303,7 +303,7 @@ Item {
                 spacing: 8
                 Btn {
                     id: settings
-                    text: qsTr("Local network settings")
+                    text: qsTr("Players & network")
                     onClicked: root.host.openPanel("network")
                 }
                 Btn {

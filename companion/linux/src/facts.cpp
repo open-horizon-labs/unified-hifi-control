@@ -290,6 +290,7 @@ namespace Facts {
 QString native(const QJsonObject &item)
 {
     QStringList lines;
+    const auto track = item.value("track").toObject();
     const auto year = item.value("year");
     const auto yearNumber = year.toInteger();
     appendUnique(lines, withLabel(QObject::tr("Year"),
@@ -298,9 +299,14 @@ QString native(const QJsonObject &item)
 
     QStringList genres;
     addNames(genres, item.value("genres"));
+    if (genres.isEmpty())
+        addNames(genres, track.value("genre"));
     appendUnique(lines, withLabel(QObject::tr("Genres"), QLocale().createSeparatedList(genres)));
-    appendUnique(lines, withLabel(QObject::tr("Duration"), clockTime(item.value("duration_seconds").toDouble())));
+    appendUnique(lines, withLabel(QObject::tr("Duration"),
+                                  clockTime(item.value("duration_seconds").toDouble(track.value("duration").toDouble()))));
 
+    const auto composer = text(track.value("composer"));
+    bool creditedComposer = false;
     QStringList credits;
     const auto entries = item.value("credits").toArray();
     for (const auto &entry : entries) {
@@ -310,9 +316,28 @@ QString native(const QJsonObject &item)
             continue;
         // Roon's composer role is known; an unknown numeric role is not a credit label.
         const auto role = credit.value("role");
-        appendUnique(credits, reference(name, role.toInteger() == 1 ? QObject::tr("Composer") : text(role)));
+        const bool composerRole = role.toInteger() == 1 || text(role).compare("Composer", Qt::CaseInsensitive) == 0;
+        creditedComposer |= composerRole && name.compare(composer, Qt::CaseInsensitive) == 0;
+        appendUnique(credits, reference(name, composerRole ? QObject::tr("Composer") : text(role)));
     }
+    if (!creditedComposer)
+        appendUnique(lines, withLabel(QObject::tr("Composer"), composer));
     appendUnique(lines, withLabel(QObject::tr("Credits"), QLocale().createSeparatedList(credits)));
+
+    if (!track.isEmpty()) {
+        const auto locale = ungroupedLocale();
+        const auto number = [&](const char *field) {
+            const auto value = track.value(field).toInteger();
+            return value > 0 ? locale.toString(value) : QString();
+        };
+        appendUnique(lines, withLabel(QObject::tr("Disc"), number("discNumber")));
+        appendUnique(lines, withLabel(QObject::tr("Track"), number("trackNumber")));
+        appendUnique(lines, withLabel(QObject::tr("Format"), text(track.value("format"))));
+        if (const auto rate = number("sampleRate"); !rate.isEmpty())
+            appendUnique(lines, withLabel(QObject::tr("Sample rate"), QObject::tr("%1 Hz").arg(rate)));
+        if (const auto bits = number("bitDepth"); !bits.isEmpty())
+            appendUnique(lines, withLabel(QObject::tr("Bit depth"), QObject::tr("%1 bit").arg(bits)));
+    }
     return lines.join(u'\n');
 }
 

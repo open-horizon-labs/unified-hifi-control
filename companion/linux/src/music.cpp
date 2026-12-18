@@ -371,6 +371,11 @@ Music::Music(QObject *parent)
     });
 }
 
+Music::~Music() {
+    if (m_roomWriteCancelled)
+        m_roomWriteCancelled->store(true);
+}
+
 void Music::drop(Lane &lane) {
     ++lane.serial;
     lane.local = false;
@@ -580,10 +585,14 @@ void Music::engineCall(Lane &lane, int timeoutMs, std::function<void(Reply)> sen
     send(std::move(settle));
 }
 
-void Music::op(Lane &lane, QJsonObject request, int timeoutMs, Reply finished) {
+void Music::op(Lane &lane, QJsonObject request, int timeoutMs, Reply finished, bool roomWrite) {
+    if (roomWrite && !m_roomWriteCancelled)
+        m_roomWriteCancelled = std::make_shared<std::atomic_bool>(false);
     engineCall(lane, timeoutMs,
-               [this, request = std::move(request)](Reply reply) { m_engine->call(request, this, std::move(reply)); },
-               std::move(finished));
+               [this, roomWrite, request = std::move(request)](Reply reply) mutable {
+                   m_engine->submit(std::move(request), this, std::move(reply),
+                                    roomWrite ? m_roomWriteCancelled : nullptr);
+               }, std::move(finished));
 }
 
 void Music::call(Lane &lane, const QString &tool, QJsonObject arguments, int timeoutMs, ToolResult finished) {
@@ -694,12 +703,15 @@ bool Music::seek(double seconds) {
 void Music::control(QJsonValue action, bool skips, bool seeking) {
     // Manual transport doesn't wait for model, metadata or queue reads.
     const auto done = [this, skips, seeking](const QString &error) {
+        if (seeking) {
+            // A pre-seek snapshot must not restore the old position or absorb
+            // a small seek into the usual interpolation drift allowance.
+            m_positionSample.reset();
+            drop(m_zoneReply);
+        }
         if (!error.isEmpty()) {
-            if (seeking) {
-                // Replace the deck's optimistic position with the next room sample.
-                m_positionSample.reset();
+            if (seeking)
                 loadPlayback();
-            }
             emit failed(error);
             return;
         }
@@ -710,8 +722,8 @@ void Music::control(QJsonValue action, bool skips, bool seeking) {
             emit queueChanged();
     };
     if (m_local) {
-        op(m_transportReply, {{"op", "control"}, {"room", m_zone}, {"action", std::move(action)}}, readTimeoutMs,
-           [done](QJsonValue, QString error) { done(error); });
+        op(m_transportReply, {{"op", "control"}, {"room", m_zone}, {"action", std::move(action)}}, 0,
+           [done](QJsonValue, QString error) { done(error); }, true);
         return;
     }
     call(m_transportReply, "hifi_control", {{"zone_id", m_zone}, {"action", std::move(action)}}, readTimeoutMs,
@@ -719,6 +731,7 @@ void Music::control(QJsonValue action, bool skips, bool seeking) {
 }
 
 void Music::cancelMove() {
+    ++m_moveGeneration;
     m_moveCheck.stop();
     drop(m_moveReply);
     m_move = {};
@@ -746,6 +759,8 @@ void Music::endMove(QString error) {
 void Music::movePlayback(const QString &room, const QString &action, bool replace) {
     if (!m_move.target.isEmpty())
         return;
+    if (m_moveWrite)
+        return endMove(tr("The previous queue change is still stopping. Try again."));
     const auto provider = m_zone.section(':', 0, 0);
     if (action != "transfer" && (provider != "lms" || (action != "copy" && action != "swap")))
         return endMove(tr("Copy and swap require two Lyrion rooms."));
@@ -898,13 +913,26 @@ void Music::submitMove() {
     args.insert("action", m_move.action);
     args.insert("zone_id", m_zone);
     args.insert("target_zone_id", m_move.target);
-    call(m_moveReply, "hifi_queue", std::move(args), 25000, [this](QJsonValue value, QString error, QString code) {
-        if (!error.isEmpty() && !code.isEmpty())
-            return endMove(tr("The bridge refused the queue change. %1").arg(error));
-        if (!error.isEmpty() || (m_zone.startsWith("lms:") && value.toObject().value("status") != "confirmed"))
-            return endMove(tr("Queue change not confirmed. Check both rooms before trying again."));
-        m_move.observations = 1;
-        checkMove();
+    // Cancelling the observation cannot recall a submitted write. Let it answer
+    // before the next writer takes over, even if its original room is gone.
+    call(m_moveWrite, "hifi_queue", std::move(args), m_local ? 0 : 25000,
+         [this, generation = m_moveGeneration, lms = m_zone.startsWith("lms:")]
+         (QJsonValue value, QString error, QString code) {
+        const bool refused = !error.isEmpty() && !code.isEmpty();
+        QString uncertainty;
+        if (!refused && (!error.isEmpty() || (lms && value.toObject().value("status") != "confirmed")))
+            uncertainty = tr("Queue change not confirmed. Check both rooms before trying again.");
+        if (generation == m_moveGeneration) {
+            if (refused)
+                endMove(tr("The bridge refused the queue change. %1").arg(error));
+            else if (!uncertainty.isEmpty())
+                endMove(uncertainty);
+            else {
+                m_move.observations = 1;
+                checkMove();
+            }
+        }
+        emit handoffDrained(std::move(uncertainty));
     });
     if (m_move.action != "copy")
         emit handoffSubmitted();
@@ -1284,10 +1312,15 @@ void Music::observeVolume(QJsonObject control, bool readback) {
     }
     const double level = control.value("value").toDouble();
     const double step = control.value("step").toDouble();
-    const bool confirmed = m_sent && !m_volumeReply &&
-        (m_local ? readback && std::abs(m_volumeExpected - level) <= step * 0.001
-                 : m_sent == m_target &&
-                   (std::abs(*m_sent - level) < step / 2 || (readback && !m_volumeReadback.isActive())));
+    bool confirmed = false;
+    if (m_sent && !m_volumeReply) {
+        if (m_local && readback) {
+            const double delta = std::abs(m_volumeExpected - level);
+            confirmed = delta <= step * 0.001 || (level != m_volumeFrom && delta < step / 2);
+        } else if (!m_local && m_sent == m_target) {
+            confirmed = std::abs(*m_sent - level) < step / 2 || (readback && !m_volumeReadback.isActive());
+        }
+    }
     if (control == m_control && !confirmed)
         return;
     const auto previous = m_target.value_or(m_control.value("value").toDouble());
@@ -1372,6 +1405,10 @@ void Music::sendVolume() {
         }
         if (steps < std::numeric_limits<qint32>::min() || steps > std::numeric_limits<qint32>::max())
             return failedWrite(tr("The requested volume change is outside the player’s range."));
+        // Some players quantize the native write differently from the UI step
+        // (LMS rounds a 2.5% delta to an integer). Accept the changed level
+        // within half a step, then use that actual level for any queued press.
+        m_volumeFrom = observed;
         m_volumeExpected = std::clamp(observed + steps * step, low, high);
         m_sent = m_target;
         QJsonObject request{{"op", "volume"}, {"room", m_zone}, {"steps", qint64(steps)}, {"expectedVolume", observed}};
@@ -1383,7 +1420,7 @@ void Music::sendVolume() {
             m_volumeSettlesAt = m_roomsRequested + 1;
             m_volumeReadback.start(readTimeoutMs);
             loadZones();
-        });
+        }, true);
         return;
     }
     m_sent = m_target;
@@ -1456,7 +1493,7 @@ void Music::applyPlayback(const QJsonObject &item, const QString &state, std::op
     const bool hadQueue = newItem && resetQueue();
     const bool hadDetails = newItem && clearDetails();
     const bool clearArt =
-        (musicChanged || keyChanged || (learnedKey && imageKey->isEmpty())) &&
+        ((musicChanged && !imageKey) || keyChanged || (learnedKey && imageKey->isEmpty())) &&
         !m_track.value("art").toString().isEmpty();
     if (clearArt)
         m_track.insert("art", QString());
@@ -1564,11 +1601,7 @@ void Music::details() {
                if (!expected.contains("duration"))
                    expected.insert("duration", identity.value("duration"));
                if (error.isEmpty() && !identity.isEmpty() && identity == expected) {
-                   const auto facts = Facts::native({{"year", view.value("year")},
-                                                     {"label", view.value("label")},
-                                                     {"genres", view.value("genres")},
-                                                     {"credits", view.value("credits")},
-                                                     {"duration_seconds", track.value("duration")}});
+                   const auto facts = Facts::native(view);
                    if (!facts.isEmpty())
                        m_nativeDetails = facts;
                    const auto words = view.value("lyrics").toObject();
@@ -1665,6 +1698,8 @@ void Music::publishDetails() {
 }
 
 void Music::clearPlayback() {
+    if (m_roomWriteCancelled)
+        std::exchange(m_roomWriteCancelled, {})->store(true);
     const bool hadMove = !m_move.target.isEmpty();
     cancelMove();
     const bool hadQueue = resetQueue();

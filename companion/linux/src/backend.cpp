@@ -73,7 +73,7 @@ Backend::Backend(QString directory, QObject *parent)
     agent.setHqp(&hqp_);
     hqp_.setAssistant([this](QString prompt, bool allowProposal) {
         if (!modeLocal || !embedded.running() || !signedIn || !codexFound ||
-            checking || busy || guide || turn != Turn::None || agent.draining()) {
+            checking || busy || guide || turn != Turn::None || writerDraining()) {
             hqp_.finishAssistant(!signedIn ? tr("Sign in to ask here, or copy the settings to another assistant.")
                                           : tr("The DJ is busy. Try again in a moment."), true);
             return false;
@@ -94,8 +94,8 @@ Backend::Backend(QString directory, QObject *parent)
         hqp_.finishAssistant(std::move(error), true);
     });
     companion_->setSteeringGate([this](std::function<void(bool)> done) {
-        afterModel([this, ticket = authority, done = std::move(done)] {
-            done(ticket == authority && pinned());
+        afterWriter([this, ticket = authority, done = std::move(done)](QString error) {
+            done(error.isEmpty() && ticket == authority && pinned());
         });
     });
 
@@ -291,10 +291,13 @@ Backend::Backend(QString directory, QObject *parent)
                 return;
             }
             show(tr("Checking %1…").arg(room));
-            afterModel([this, room, action, replace = !request.captured(2).isEmpty(), ticket = turnGeneration] {
+            afterWriter([this, room, action, replace = !request.captured(2).isEmpty(), ticket = turnGeneration]
+                        (QString error) {
                 if (ticket != turnGeneration || turn != Turn::Move || !pinned())
                     return;
-                if (turnRevision != trackRevision)
+                if (!error.isEmpty())
+                    finishMove({}, error);
+                else if (turnRevision != trackRevision)
                     finishMove({}, tr("The track changed. Ask again to move the current music."));
                 else
                     music.movePlayback(room, action, replace);
@@ -421,10 +424,17 @@ void Backend::setTrack(QVariantMap item) {
         else if (turn != Turn::Request)
             agent.releaseLease();
     }
+    const auto ticket = authority;
     emit changed();
-    // Only a new recording or a play/pause edge can need a refill. Progress and artwork cannot.
-    if ((newRecording || stateChanged) && !recordingIdentity.isEmpty() && pinned())
+    if (ticket != authority || !pinned())
+        return;
+    if (stateChanged && (state == "paused" || state == "stopped") && companion_->active()) {
+        // Observing later can miss a quick pause/resume, or a stop that clears
+        // the recording entirely. Release a running set on the observed edge.
+        companion_->endCue();
+    } else if ((newRecording || stateChanged) && !recordingIdentity.isEmpty()) {
         companion_->observe();
+    }
 }
 
 bool Backend::nextTrack(const QString &revision) {
@@ -437,7 +447,7 @@ bool Backend::previousTrack(const QString &revision) {
 
 bool Backend::seek(double seconds, const QString &revision) {
     if (!pinned() || guide || revision.isEmpty() || revision != trackRevision || turn == Turn::Move ||
-        agent.draining() ||
+        writerDraining() ||
         !std::isfinite(seconds) || seconds < 0 || !track.value("canSeek").toBool())
         return false;
     const double duration = track.value("duration").toDouble();
@@ -561,15 +571,29 @@ bool Backend::readOnly(Turn mode) {
 
 bool Backend::canSteer() const {
     return turn != Turn::Move && turn != Turn::ConfirmMove && active && signedIn && pinned() &&
-           !companion_->steeringPending() && !agent.draining() && !hqp_.assistantBusy() &&
+           !companion_->steeringPending() && !writerDraining() && !hqp_.assistantBusy() &&
            track.value("state").toString().compare(QStringLiteral("playing"), Qt::CaseInsensitive) == 0;
 }
 
-void Backend::afterModel(std::function<void()> done) {
-    if (agent.draining())
-        connect(&agent, &Agent::drained, this, std::move(done), Qt::SingleShotConnection);
-    else
-        done();
+bool Backend::writerDraining() const {
+    return agent.draining() || music.handoffDraining();
+}
+
+void Backend::afterWriter(std::function<void(QString)> done) {
+    if (music.handoffDraining()) {
+        connect(&music, &Music::handoffDrained, this, [this, done = std::move(done)](QString error) mutable {
+            if (error.isEmpty())
+                afterWriter(std::move(done));
+            else
+                done(std::move(error));
+        }, Qt::SingleShotConnection);
+    } else if (agent.draining()) {
+        connect(&agent, &Agent::drained, this, [this, done = std::move(done)]() mutable {
+            afterWriter(std::move(done));
+        }, Qt::SingleShotConnection);
+    } else {
+        done({});
+    }
 }
 
 void Backend::syncHqp() {
@@ -611,7 +635,11 @@ void Backend::handoffHqp(const QString &revision, Hqp::WriteReady ready) {
             ready(std::move(error), {});
             return;
         }
-        afterModel([this, revision, ticket, ready = std::move(ready)] {
+        afterWriter([this, revision, ticket, ready = std::move(ready)](QString drainError) {
+            if (!drainError.isEmpty()) {
+                ready(std::move(drainError), {});
+                return;
+            }
             const auto current = [this, revision, ticket] {
                 return ticket == authority && revision == hqp_.revision() && pinned();
             };
@@ -649,21 +677,19 @@ void Backend::enterMode(bool local) {
     // Leaving a bridge that is already left, for example after connectBridge, changes nothing.
     if (!local && !modeLocal)
         return;
-    const bool moved = switchMode(local);
-    // The previous session belongs to the other engine, or to one that restarted. Nothing
-    // of it may resume beside the new one.
+    resetMode(local);
+    if (!local && !url.isEmpty())
+        music.connectBridge(url, token);
+}
+
+void Backend::resetMode(bool local) {
+    // The saved room of this mode is repinned only once its own room list
+    // arrives, even when the old backend advertised the same room ID.
+    if (switchMode(local))
+        zones.clear();
     endSession();
     setTrack({});
-    if (moved) {
-        // The saved room of this mode is repinned only once its room list arrives.
-        zones.clear();
-        companion_->pin({});
-        music.selectZone({});
-        pinnedInCompanion.clear();
-        syncHqp();
-    } else {
-        syncPin();
-    }
+    syncPin();
     emit changed();
 }
 
@@ -760,18 +786,11 @@ void Backend::connectBridge(QString address, QString secret) {
         show(tr("Enter the bridge URL, for example http://nas.local:8088"));
         return;
     }
-    endSession();
-    // A bridge replaces the local engine, with the room this bridge last used. Always ask:
-    // a local start can still be pending while local() is false, and must not land later.
+    // Switch before stopping local players: their modeChanged(false) should
+    // not reconnect an old bridge when the listener just chose another one.
+    resetMode(false);
+    // A start can still be pending while local() is false.
     companion_->leaveLocal();
-    if (switchMode(false)) {
-        zones.clear();
-        setTrack({});
-        pinnedInCompanion.clear();
-        companion_->pin({});
-        music.selectZone({});
-        syncHqp();
-    }
     const bool newBridge = base != url;
     if (newBridge) {
         zoneId.clear();
@@ -980,10 +999,17 @@ void Backend::run(QString prompt, Turn mode) {
             show(std::move(error));
             return;
         }
-        afterModel([this, ticket, mode, prompt = std::move(prompt), endpoint = std::move(endpoint),
-                    bearer = std::move(bearer)]() mutable {
-            if (ticket == turnGeneration && turn == mode && pinned())
-                launchTurn(std::move(prompt), mode, std::move(endpoint), std::move(bearer));
+        afterWriter([this, ticket, mode, prompt = std::move(prompt), endpoint = std::move(endpoint),
+                    bearer = std::move(bearer)](QString drainError) mutable {
+            if (ticket != turnGeneration || turn != mode || !pinned())
+                return;
+            if (!drainError.isEmpty()) {
+                turn = Turn::None;
+                busy = false;
+                show(std::move(drainError));
+                return;
+            }
+            launchTurn(std::move(prompt), mode, std::move(endpoint), std::move(bearer));
         });
     };
     // Only a write turn takes ownership. Wait for the native/bridge queue writer to
@@ -992,7 +1018,7 @@ void Backend::run(QString prompt, Turn mode) {
         companion_->endCue(std::move(launch));
     else
         launch({});
-    if (turn == mode && (agent.draining() || (mode == Turn::Request && companion_->steeringPending())))
+    if (turn == mode && (writerDraining() || (mode == Turn::Request && companion_->steeringPending())))
         show(tr("Waiting for the current queue change…"));
 }
 
@@ -1201,7 +1227,7 @@ bool Backend::manualTransport(QString action, QString revision) {
             return false;
         return music.transport(action);
     };
-    if (!companion_->steeringPending() && !agent.draining())
+    if (!companion_->steeringPending() && !writerDraining())
         return send();
     companion_->endCue([this, send, ticket](QString error) {
         if (ticket != authority)
@@ -1210,8 +1236,12 @@ bool Backend::manualTransport(QString action, QString revision) {
             show(std::move(error));
             return;
         }
-        afterModel([this, send, ticket] {
-            if (ticket == authority && !send())
+        afterWriter([this, send, ticket](QString drainError) {
+            if (ticket != authority)
+                return;
+            if (!drainError.isEmpty())
+                show(std::move(drainError));
+            else if (!send())
                 show(tr("Playback changed before the control could run. Try again."));
         });
     });

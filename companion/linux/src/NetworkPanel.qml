@@ -1176,7 +1176,7 @@ Item {
                         label: qsTr("Password")
                         secret: true
                         enabled: !root.clearLmsPassword
-                        hint: root.applied.lmsPasswordSaved !== true ? qsTr("Only needed if your server requires one.")
+                        hint: root.applied.lmsPasswordSaved !== true ? ""
                             : root.lmsMoved() ? qsTr("Enter the password again. Saved passwords stay with the server they were saved for.")
                             : qsTr("A password is saved. Leave blank to keep it.")
                     }
@@ -1190,7 +1190,7 @@ Item {
                                 lmsPassword.clear()
                         }
                     }
-                    Muted { text: qsTr("Enter a username and password only if your server requires them. Use a trusted network.") }
+                    Muted { text: qsTr("Lyrion sends credentials over HTTP. Only sign in on a trusted network.") }
                 }
 
                 Rule {}

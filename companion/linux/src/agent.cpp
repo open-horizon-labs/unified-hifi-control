@@ -532,10 +532,11 @@ std::unique_ptr<Agent::Job> Agent::prepare(Operation operation, QString profile)
     auto job = std::make_unique<Job>(operation, std::move(profile), this);
     job->program = program;
     job->setWorkingDirectory(codexHome);
-    auto environment = codexEnvironment(operation == Operation::Run);
+    const bool turn = operation == Operation::Run || operation == Operation::Hqp;
+    auto environment = codexEnvironment(turn);
     environment.insert(u"CODEX_HOME"_s, codexHome);
     job->setProcessEnvironment(environment);
-    if (operation == Operation::Run || operation == Operation::Hqp) {
+    if (turn) {
         // QTemporaryDir creates the directory 0700: it holds the turn's socket, schema and reply.
         job->workspace = std::make_unique<QTemporaryDir>(QDir::temp().filePath(u"hiphidj-XXXXXX"_s));
         if (!job->workspace->isValid()) {

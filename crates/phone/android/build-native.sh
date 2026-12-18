@@ -37,5 +37,6 @@ case $profile in
   *) echo 'Expected debug or release' >&2; exit 2 ;;
 esac
 cargo build --locked --target-dir "$out" -p uhc-phone --target "$target" "${flags[@]}"
-install -Dm755 "$out/$target/$profile/libuhc_phone.so" \
-  "${2:-$out/android-jni}/arm64-v8a/libuhc_phone.so"
+dest=${2:-$out/android-jni}/arm64-v8a
+mkdir -p "$dest"
+install -m755 "$out/$target/$profile/libuhc_phone.so" "$dest/libuhc_phone.so"

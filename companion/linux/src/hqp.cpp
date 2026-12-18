@@ -370,6 +370,9 @@ std::optional<Hqp::Change> Hqp::validate(QJsonObject command, const QJsonObject 
         if (!room.value("canSeek").toBool() || !std::isfinite(duration) || duration <= 0 ||
             change.recording.isEmpty() || !value.isDouble() || !std::isfinite(amount) || amount < 0 || amount > duration)
             return {};
+        // The native request may wait behind another operation. Carry the approved recording
+        // to the engine so the final dispatch checks it again against the direct player's state.
+        change.command.insert("track", room.value("current"));
         change.summary = tr("Seek to %1 seconds").arg(amount);
     } else if (action == "volume_up" || action == "volume_down" || action == "volume_set" || action == "mute") {
         const auto native = gain(snapshot);

@@ -211,6 +211,15 @@ async fn check_playback(
         .unwrap_err()
         .to_string()
         .contains("changed"));
+    let mut edition = den["current"].clone();
+    edition["duration"] = json!(241);
+    let different_duration = request(json!({"op":"control","room":"roon:zone_fake_1",
+        "action":{"seek":{"seconds":60,"track":edition}}}));
+    assert!(dispatch(engine, different_duration)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("track changed"));
     let key = den["current"]["artworkKey"].as_str().unwrap();
     let image = dispatch(
         engine,

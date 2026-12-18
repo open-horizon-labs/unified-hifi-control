@@ -502,6 +502,27 @@ impl Room {
     fn events(&self) -> impl Iterator<Item = &Arc<Event>> {
         self.plays.iter().chain(self.votes.values())
     }
+
+    /// Metadata can disappear on refresh. Reuse a more complete vote identity only
+    /// when it identifies one edition; never guess which of two known albums to clear.
+    fn vote_key(&self, recording: &Recording) -> RecordingKey {
+        let key = recording.key();
+        if !key.artist.is_empty() && !key.album.is_empty() {
+            return key;
+        }
+        let mut more_complete = self.votes.keys().filter(|other| {
+            *other != &key
+                && other.title == key.title
+                && (key.artist.is_empty() || other.artist == key.artist)
+                && (key.album.is_empty() || other.album == key.album)
+        });
+        if let Some(candidate) = more_complete.next() {
+            if more_complete.next().is_none() {
+                return candidate.clone();
+            }
+        }
+        key
+    }
 }
 
 /// Local, persisted evidence plus the in-flight samples that produce it.
@@ -563,9 +584,10 @@ impl Journal {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&mut self, now: f64) {
         self.active.clear();
         self.rooms.clear();
+        self.last_tick = Some(self.last_tick.map_or(now, |last| last.max(now)));
         // Even if no rows were understood in memory, erase the on-disk journal.
         self.revision += 1;
     }
@@ -662,23 +684,29 @@ impl Journal {
         feedback: Feedback,
         at: i64,
     ) -> Event {
-        let votes = &mut self.rooms.entry(room.to_owned()).or_default().votes;
-        let key = recording.key();
+        let journal = self.rooms.entry(room.to_owned()).or_default();
+        let key = journal.vote_key(recording);
+        let votes = &mut journal.votes;
         let mut removed_partial = false;
         key.with_partial_keys(|old| {
             if old != &key {
                 removed_partial |= votes.remove(old).is_some();
             }
         });
-        if let Some(event) = votes.get(&key).filter(|e| e.feedback == Some(feedback)) {
+        let previous = votes.get(&key);
+        if let Some(previous) = previous.filter(|vote| vote.feedback == Some(feedback)) {
             self.revision += u64::from(removed_partial);
-            return (**event).clone();
+            return (**previous).clone();
+        }
+        let mut recording = recording.clone();
+        if let Some(previous) = previous {
+            enrich(&mut recording, &previous.recording);
         }
         // Wall-clock changes must not leave an earlier vote on the same song active.
         let event = Event {
             room: room.to_owned(),
             started_at: Some(at),
-            recording: recording.clone(),
+            recording,
             feedback: Some(feedback),
             observed: 0,
             source: Source::Local,
@@ -693,7 +721,7 @@ impl Journal {
         let Some(journal) = self.rooms.get_mut(room) else {
             return false;
         };
-        let key = recording.key();
+        let key = journal.vote_key(recording);
         // The provider may have since filled in artist/album metadata. An older
         // partial vote on this recording must not survive the clear.
         let mut changed = false;
@@ -1050,6 +1078,40 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].recording, live);
         assert_eq!(rows[0].feedback, Some(Feedback::Skip));
+    }
+
+    #[test]
+    fn feedback_follows_a_unique_recording_when_provider_metadata_disappears() {
+        let mut journal = Journal::default();
+        let studio = rec("Song", "Player");
+        let partial = Recording::new("Song", "Player", None, None).unwrap();
+        journal.rate("one", &studio, Feedback::Dislike, 100);
+        journal.rate("one", &partial, Feedback::Like, 101);
+        let rows = journal.snapshot(Some("one"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].recording, studio);
+        assert_eq!(rows[0].feedback, Some(Feedback::Like));
+        assert!(journal.clear_votes("one", &partial));
+        assert!(journal.snapshot(Some("one")).is_empty());
+
+        let live = Recording::new("Song", "Player", Some("Live"), None).unwrap();
+        journal.rate("one", &studio, Feedback::Dislike, 103);
+        journal.rate("one", &live, Feedback::Skip, 104);
+        assert!(!journal.clear_votes("one", &partial));
+        assert_eq!(journal.snapshot(Some("one")).len(), 2);
+    }
+
+    #[test]
+    fn clearing_listens_rejects_a_late_poll_captured_before_the_clear() {
+        let mut journal = Journal::default();
+        journal.observe(&[room("one", true, None)], tick(0.0));
+        journal.observe(&[room("one", true, None)], tick(4.0));
+        journal.clear(8.0);
+        journal.observe(&[room("one", true, None)], tick(7.0));
+        journal.observe(&[room("one", true, None)], tick(9.0));
+        assert!(seconds(&journal).is_empty());
+        journal.observe(&[room("one", true, None)], tick(11.0));
+        assert_eq!(seconds(&journal), [2]);
     }
 
     #[test]

@@ -1228,6 +1228,7 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         // the agent or starting playback.
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
+        QVERIFY(QCoreApplication::installTranslator(&translator));
         Theme theme(dir.path());
         Backend backend(dir.path());
         qputenv("UHC_CONFIG_DIR", dir.path().toUtf8());
@@ -1244,8 +1245,9 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
             } else if (command == "status") {
                 result = {{"mode", "pause"}, {"power", 1}, {"mixer volume", 35},
                           {"time", 61}, {"duration", 562}, {"playlist_tracks", 1},
-                          {"playlist_cur_index", 0}, {"playlist_loop", QJsonArray{QJsonObject{
-                              {"title", "So What"}, {"artist", "Miles Davis"},
+                          {"playlist_cur_index", 0}, {"playlist_timestamp", 123},
+                          {"playlist_loop", QJsonArray{QJsonObject{
+                              {"playlist index", 0}, {"title", "So What"}, {"artist", "Miles Davis"},
                               {"album", "Kind of Blue"}, {"duration", 562}}}}};
             } else if (command == "search") {
                 result = {{"albums_count", 1}, {"albums_loop", QJsonArray{QJsonObject{
@@ -1320,6 +1322,13 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         for (const char *name : {"network", "queue", "diagnostics", "history", "library", "details", "search"}) {
             QVERIFY(QMetaObject::invokeMethod(win, "openPanel", Q_ARG(QString, QString::fromLatin1(name))));
             QTRY_VERIFY2(loader->isVisible(), qPrintable(warnings.join('\n')));
+            if (QByteArrayView(name) == "queue") {
+                QTRY_COMPARE(backend.property("queue").toMap().value("status").toString(), QString("ready"));
+                const auto rows = backend.property("queue").toMap().value("items").toList();
+                QCOMPARE(rows.size(), 1);
+                QCOMPARE(rows.first().toMap().value("title").toString(), QString("So What"));
+                QVERIFY(rows.first().toMap().value("current").toBool());
+            }
             win->resize(360, 480);
             QTRY_VERIFY(loader->height() > 0);
             QTRY_VERIFY(loader->mapToScene(QPointF(loader->width(), loader->height())).y() <= win->height());

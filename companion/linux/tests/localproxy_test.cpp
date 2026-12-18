@@ -20,6 +20,8 @@ struct Room final : mcp::Upstream {
     int listings = 0;
     bool appends = false;  // an accepted queue write adds a track at the end
     bool readableQueue = true;
+    bool refuseControl = false;
+    QJsonObject queueFields;
     mcp::Reply pendingWrite;
 
     static QJsonObject data(const QJsonObject &payload, const char *outcome = "ok") {
@@ -38,11 +40,26 @@ struct Room final : mcp::Upstream {
     void call(const QString &name, const QJsonObject &arguments, QObject *context, mcp::Reply reply) override {
         calls.append({name, arguments});
         auto result = data({{"message", "Request accepted"}}, "accepted");
-        if (name == u"hifi_now_playing")
-            result = data(playing);
-        else if (name == u"hifi_queue" && arguments.value("action") == "read")
-            result = readableQueue ? data({{"items", queue}}) : QJsonObject{{"isError", true}};
-        else if (pendingWrite) {
+        if (name == u"hifi_now_playing") {
+            auto fields = playing;
+            fields.insert("zone_id", arguments.value("zone_id"));
+            result = data(fields);
+        } else if (name == u"hifi_queue" && arguments.value("action") == "read") {
+            auto fields = queueFields;
+            const auto zone = arguments.value("zone_id").toString();
+            const bool musicAssistant = zone.startsWith(u"musicassistant:");
+            if (!musicAssistant && !fields.contains("zone_id"))
+                fields.insert("zone_id", zone);
+            fields.insert("items", queue);
+            result = readableQueue ? data(fields) : QJsonObject{{"isError", true}};
+            if (readableQueue && musicAssistant) {
+                auto envelope = result.value("structuredContent").toObject();
+                envelope["scope"] = QJsonObject{{"zone_id", zone}};
+                result["structuredContent"] = envelope;
+            }
+        } else if (name == u"hifi_control" && refuseControl) {
+            result = {{"isError", true}};
+        } else if (pendingWrite) {
             pendingWrite = std::move(reply);
             return;
         } else if (appends)
@@ -144,6 +161,10 @@ private slots:
         QVERIFY(!mcp::readOnlyRequest("Could you find and queue Solar?"));
         QVERIFY(mcp::readOnlyRequest("Can you recommend some jazz?"));
         QVERIFY(mcp::readOnlyRequest("Find Solar without playing it"));
+        QVERIFY(mcp::readOnlyRequest("Read-only: tell me about Solar"));
+        QVERIFY(mcp::readOnlyRequest("Don't make any changes. Show me the queue."));
+        QVERIFY(mcp::readOnlyRequest("No changes, just list what's queued."));
+        QVERIFY(mcp::readOnlyRequest("Add a recommendation, but don't play or queue anything."));
     }
 
     void explicitHqpAddressingDoesNotMatchAnotherWord() {
@@ -440,14 +461,78 @@ private slots:
         QTRY_VERIFY(settled);
     }
 
-    void anAcceptedButUnobservedAppendCannotSeedASet() {
+    void anAcceptedButUnobservedAppendCannotSeedASetOrBeRetried() {
         Turn turn(mcp::Mode::Interactive);
         QVERIFY(turn.open());
-        QVERIFY(exchange(turn.client, queueTrack()).contains("result"));
+        QVERIFY(exchange(turn.client, queueTrack()).contains("error"));
+        QVERIFY(exchange(turn.client, queueTrack(2)).contains("error"));
         bool settled = false;
         turn.proxy.gate().settle([&](std::optional<mcp::Snapshot> lease, bool) { settled = !lease; });
         QTRY_VERIFY(settled);
         QCOMPARE(turn.room->writes(), 1);
+    }
+
+    void refusedPlaybackChangeCannotBeFollowedByAnAppend() {
+        Turn turn(mcp::Mode::Interactive, {}, {}, [](Room &room) { room.refuseControl = true; });
+        QVERIFY(turn.open());
+        const auto reply = exchange(turn.client, hqpCall("hifi_control", {{"action", "play"}}));
+        QVERIFY(reply.value("result").toObject().value("isError").toBool());
+        QVERIFY(exchange(turn.client, queueTrack(2)).contains("error"));
+        QCOMPARE(turn.room->writes(), 0);
+    }
+
+    void interactiveAppendRequiresCompleteRoomBoundQueue() {
+        for (const auto &fields : {
+                 QJsonObject{{"zone_id", "roon:b"}},
+                 QJsonObject{{"zone_id", QJsonValue::Null}},
+                 QJsonObject{{"truncated", true}},
+                 QJsonObject{{"offset", 1}}}) {
+            Turn turn(mcp::Mode::Interactive, {}, {}, [&](Room &room) { room.queueFields = fields; });
+            QVERIFY(turn.open());
+            QVERIFY(exchange(turn.client, queueTrack()).contains("error"));
+            QCOMPARE(turn.room->writes(), 0);
+        }
+        Turn unavailable(mcp::Mode::Interactive, {}, {}, [](Room &room) { room.readableQueue = false; });
+        QVERIFY(unavailable.open());
+        QVERIFY(exchange(unavailable.client, queueTrack()).contains("error"));
+        QCOMPARE(unavailable.room->writes(), 0);
+    }
+
+    void nativeQueueWithoutItsCurrentItemCannotAuthorizeAnAppend() {
+        for (const auto *state : {"playing", "paused"}) {
+            Turn turn(mcp::Mode::Interactive, {}, {}, [state](Room &room) {
+                room.playing["state"] = QString::fromLatin1(state);
+                room.queue = {};
+                room.queueFields = {{"offset", 0}, {"count", 0}};
+            });
+            QVERIFY(turn.open());
+            QVERIFY(exchange(turn.client, queueTrack()).contains("error"));
+            QCOMPARE(turn.room->writes(), 0);
+        }
+    }
+
+    void anIdenticalActiveQueueInAnotherGroupIsNotTheSameAppendTarget() {
+        Turn turn(mcp::Mode::Interactive, {}, {}, [](Room &room) {
+            room.queue.prepend(QJsonObject{{"title", "Solar"}, {"artist", "Miles Davis"}});
+            room.queueFields = {{"queue", QJsonObject{{"queue_id", "first-group"}, {"current_index", 0}}}};
+        }, QStringLiteral("musicassistant:a"));
+        QVERIFY(turn.open());
+        QVERIFY(exchange(turn.client, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}}).contains("result"));
+        turn.room->queueFields["queue"] = QJsonObject{{"queue_id", "second-group"}, {"current_index", 0}};
+        QVERIFY(exchange(turn.client, queueTrack(2)).contains("error"));
+        QCOMPARE(turn.room->writes(), 0);
+    }
+
+    void nativeRevisionChangeStopsAnAppendWithIdenticalDisplayRows() {
+        Turn turn(mcp::Mode::Interactive, {}, {}, [](Room &room) {
+            room.queue.prepend(QJsonObject{{"title", "Solar"}, {"artist", "Miles Davis"}});
+            room.queueFields = {{"offset", 0}, {"guard", QJsonObject{{"revision", "before"}}}};
+        });
+        QVERIFY(turn.open());
+        QVERIFY(exchange(turn.client, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}}).contains("result"));
+        turn.room->queueFields["guard"] = QJsonObject{{"revision", "after"}};
+        QVERIFY(exchange(turn.client, queueTrack(2)).contains("error"));
+        QCOMPARE(turn.room->writes(), 0);
     }
 
     void revokingWhileAWriteIsPendingDrainsWithoutAnotherCall() {

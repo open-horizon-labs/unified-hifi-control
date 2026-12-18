@@ -262,6 +262,25 @@ QString text(const QJsonObject &object, const char *key)
     return object.value(QLatin1StringView(key)).toString();
 }
 
+bool reportsZone(const QJsonObject &result, const QJsonObject &data, const QString &zone)
+{
+    const auto payload = data.value("zone_id");
+    const auto scope = envelope(result).value("scope").toObject().value("zone_id");
+    // Music Assistant reports scope in the envelope; Roon and Lyrion also identify the page.
+    if (!payload.isUndefined() && payload.toString() != zone)
+        return false;
+    if (!scope.isUndefined() && scope.toString() != zone)
+        return false;
+    return !payload.isUndefined() || !scope.isUndefined();
+}
+
+bool appendObservable(const mcp::Snapshot &snapshot)
+{
+    return snapshot.queueKnown && !snapshot.truncated &&
+           (snapshot.state == u"stopped" ||
+            ((snapshot.state == u"playing" || snapshot.state == u"paused") && !snapshot.title.isEmpty()));
+}
+
 std::optional<mcp::Snapshot> playback(const QJsonObject &data)
 {
     const auto state = text(data, "state").toLower();
@@ -459,6 +478,8 @@ const auto notPlaying = QStringLiteral(
     "This room is not playing. Leave the queue alone and return keepPlaying false.");
 const auto unreadable = QStringLiteral(
     "This room's playback and queue could not be confirmed. Leave it alone and return keepPlaying false.");
+const auto unconfirmedAppend = QStringLiteral(
+    "The player accepted the append, but the queue addition could not be confirmed. Don't retry; return keepPlaying false.");
 const auto halted = QStringLiteral(
     "An earlier change in this turn was refused or is uncertain. Don't retry; return keepPlaying false.");
 const auto healthy = QStringLiteral(
@@ -517,11 +538,14 @@ bool readOnlyRequest(const QString &prompt)
         QStringLiteral(R"(^(?:(?:please|just) )*(?:don t|dont|do not|never) (?:play|change|interrupt|queue|start|skip|stop|touch)\b)"));
     static const QRegularExpression noChange(
         QStringLiteral(R"(\bwithout (?:playing|changing|interrupting|queueing|queuing|starting|skipping|stopping|touching)\b)"));
+    static const QRegularExpression noWrites(
+        QStringLiteral(R"(^(?:read only|no changes|(?:(?:please|just) )*(?:don t|dont|do not|never) make (?:any )?changes)\b|\b(?:but|and) (?:please )?(?:don t|dont|do not|never) (?:make (?:any )?changes|(?:play|queue|change)(?: or (?:play|queue|change))* anything)\b)"));
     const auto input = normalized(prompt);
-    // Wording inside a requested title or preference is not a read-only instruction. A lookup and
-    // an explicit request to play the results is also different from a suggestion by itself.
-    return !play.match(input).hasMatch() && (negation.match(input).hasMatch() || noChange.match(input).hasMatch() ||
-        (preview.match(input).hasMatch() && !followThrough.match(input).hasMatch()));
+    // Wording inside a requested title or preference is not a read-only instruction. An explicit
+    // no-change instruction applies to the whole request, even after an apparent command.
+    return noWrites.match(input).hasMatch() ||
+        (!play.match(input).hasMatch() && (negation.match(input).hasMatch() || noChange.match(input).hasMatch() ||
+        (preview.match(input).hasMatch() && !followThrough.match(input).hasMatch())));
 }
 
 bool addressesHqp(const QString &prompt)
@@ -567,12 +591,16 @@ std::optional<Snapshot> snapshot(const QJsonObject &nowPlaying, const QJsonObjec
     if (!room || (!zone.isEmpty() && (!zoneQueue(zone) || page.value("zone_id").toString(zone) != zone)) ||
         !page.value("items").isArray())
         return std::nullopt;
+    const auto offset = page.value("offset");
+    if (!offset.isUndefined() && offset.toInteger(-1) != 0)
+        return std::nullopt;
     const auto items = page.value("items").toArray();
     const auto activeQueue = page.value("queue").toObject();  // Music Assistant's full-queue metadata
+    const bool hasCurrent = room->state == u"playing" || room->state == u"paused";
     qsizetype first = 0;
     if (!activeQueue.isEmpty()) {
         const auto at = activeQueue.value("current_index").toInteger(-1);
-        if (at < 0 && room->state == QStringLiteral("playing"))
+        if (at < 0 && hasCurrent)
             return std::nullopt;
         if (at >= items.size())  // current entry fell outside the returned prefix
             return std::nullopt;
@@ -593,15 +621,16 @@ std::optional<Snapshot> snapshot(const QJsonObject &nowPlaying, const QJsonObjec
             return std::nullopt;  // don't lease unidentifiable queue entries
         room->queue << recordingKey(title, artist);
     }
-    if ((!activeQueue.isEmpty() || page.value("offset").toInteger(-1) == 0) &&
-        room->state == QStringLiteral("playing") && !room->queue.isEmpty() &&
-        room->queue.first() != room->current)
+    if ((!activeQueue.isEmpty() || !offset.isUndefined()) && hasCurrent &&
+        (room->queue.isEmpty() || room->queue.first() != room->current))
         return std::nullopt;  // current-relative providers raced the now-playing read
     const auto next = page.value("next_offset");
     room->truncated = page.value("truncated").toBool() || next.isDouble() ||
         page.value("count").toInteger() > items.size() || page.value("total").toInteger() > items.size() ||
         activeQueue.value("items").toInteger() > items.size();
-    room->revision = text(page, "queue_revision");
+    const auto guard = page.value("guard").toObject();
+    room->revision = page.value("queue_revision").toString(guard.value("revision").toString());
+    room->queueIdentity = activeQueue.isEmpty() ? guard.value("queue") : activeQueue.value("queue_id");
     room->queueKnown = true;
     return room;
 }
@@ -612,6 +641,8 @@ bool follows(const Snapshot &baseline, const Snapshot &fresh)
         return false;
     if (!baseline.queueKnown)
         return baseline.current == fresh.current;
+    if (baseline.queueIdentity != fresh.queueIdentity)
+        return false;
     const auto size = baseline.queue.size();
     for (qsizetype consumed = 0; consumed <= size; ++consumed) {
         const auto kept = size - consumed;
@@ -1025,7 +1056,7 @@ void Gate::forward(const QJsonValue &id, const QString &name, const QJsonObject 
         trace(stage, detail + (refused ? QStringLiteral(" · refused by player")
                            : effect != Effect::Read ? QStringLiteral(" · accepted by player") : QStringLiteral(" · ok")));
         if (!write || refused) {
-            m_halted = m_halted || (write && m_turn.mode == Mode::Background);
+            m_halted = m_halted || write;
             result(id, outcome);
             return;
         }
@@ -1039,17 +1070,19 @@ void Gate::forward(const QJsonValue &id, const QString &name, const QJsonObject 
         capture([this, id, outcome = std::move(outcome), name, action, generation](std::optional<Snapshot> room) {
             if (!current(generation))
                 return;
-            if (!room || (m_baseline->queueKnown && !room->queueKnown)) {
-                m_halted = true;
-                trace(QStringLiteral("DJ guard"), QStringLiteral("Could not read back the room after a change"));
-            } else if (action == QStringLiteral("queue") && m_baseline->queueKnown && !m_baseline->truncated) {
-                auto added = room->queue.size() > m_baseline->queue.size() && room->current == m_baseline->current &&
+            if (action == u"queue") {
+                const bool added = room && appendObservable(*room) && room->queueIdentity == m_baseline->queueIdentity &&
+                    room->queue.size() > m_baseline->queue.size() && room->current == m_baseline->current &&
                     room->state == m_baseline->state && std::equal(m_baseline->queue.cbegin(),
                         m_baseline->queue.cend(), room->queue.cbegin());
-                if (added)
-                    m_verifiedWrite = true;
-                else
+                if (!added) {
                     m_halted = true;
+                    return refuse(id, QStringLiteral("DJ guard"), unconfirmedAppend);
+                }
+                m_verifiedWrite = true;
+            } else if (!room || (m_baseline->queueKnown && !room->queueKnown)) {
+                m_halted = true;
+                trace(QStringLiteral("DJ guard"), QStringLiteral("Could not read back the room after a change"));
             } else if ((name == QStringLiteral("hifi_play") || name == QStringLiteral("hifi_play_ref")) &&
                        (action == QStringLiteral("play") || action == QStringLiteral("radio") ||
                         action == QStringLiteral("shuffle"))) {
@@ -1084,7 +1117,7 @@ void Gate::guardedWrite(const QJsonValue &id, const QString &name, const QJsonOb
         if (!current(generation))
             return;
         if (!room || (!m_baseline && m_primed) ||
-            (background && (!room->queueKnown || room->truncated))) {
+            (action == u"queue" && (!appendObservable(*room) || (m_baseline && !appendObservable(*m_baseline))))) {
             m_halted = true;
             return refuse(id, stage, unreadable);
         }
@@ -1142,14 +1175,14 @@ void Gate::capture(std::function<void(std::optional<Snapshot>)> done)
             return done(std::nullopt);
         const auto data = resultData(playing);
         auto room = playback(data);
-        if (!room || data.value("zone_id").toString(m_turn.zone) != m_turn.zone)
+        if (!room || !reportsZone(playing, data, m_turn.zone))
             return done(std::nullopt);
         if (!zoneQueue(m_turn.zone))
             return done(std::move(room));
         ask(QStringLiteral("hifi_queue"), {{"action", "read"}, {"zone_id", m_turn.zone}},
             [zone = m_turn.zone, playing = std::move(playing), room = std::move(room),
              done = std::move(done)](QJsonObject queue, QString failure) mutable {
-            if (failure.isEmpty() && resultData(queue).value("zone_id").toString(zone) == zone) {
+            if (failure.isEmpty() && reportsZone(queue, resultData(queue), zone)) {
                 if (auto verified = snapshot(playing, queue))
                     return done(std::move(verified));
             }

@@ -10,7 +10,9 @@
 #include <QUrl>
 #include <QVariant>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 
 class Embedded;
@@ -37,6 +39,7 @@ public:
     using Reply = std::function<void(QJsonValue data, QString error)>;
 
     explicit Music(QObject *parent = nullptr);
+    ~Music() override;
 
     // Leaves local mode and connects the bridge; an empty URL disconnects.
     Q_INVOKABLE void connectBridge(QString baseUrl, QString token);
@@ -62,6 +65,7 @@ public:
     void movePlayback(const QString &room, const QString &action, bool replace);
     void confirmMove();
     void cancelMove();
+    bool handoffDraining() const { return bool(m_moveWrite); }
     QVariantMap volume() const;
     bool setVolume(double value, const QString &revision);
     bool loadingDetails() const { return m_nativeReply || m_cloudReply; }
@@ -89,6 +93,7 @@ signals:
     void connected(QString url,QString session);
     void confirmReplacement(QString question);
     void handoffSubmitted();
+    void handoffDrained(QString uncertainty);
     void moveFinished(QString target, QString message);
 
 private:
@@ -114,7 +119,7 @@ private:
                     Finished finished);
     QString replyError(const QNetworkReply *reply) const;
     void call(Lane &lane, const QString &tool, QJsonObject arguments, int timeoutMs, ToolResult finished);
-    void op(Lane &lane, QJsonObject request, int timeoutMs, Reply finished);
+    void op(Lane &lane, QJsonObject request, int timeoutMs, Reply finished, bool roomWrite = false);
     void engineCall(Lane &lane, int timeoutMs, std::function<void(Reply)> send, Reply finished);
     void control(QJsonValue action, bool skips, bool seeking = false);
     void readQueuePage(Lane &lane, qint64 offset, std::function<void(QVariantMap, QString)> finished);
@@ -154,7 +159,8 @@ private:
         int observations = 0;
     };
     Move m_move;
-    Lane m_moveReply;
+    Lane m_moveReply, m_moveWrite;
+    quint64 m_moveGeneration = 0;
     QTimer m_moveCheck;
     QTimer m_reconnect;
     QTimer m_reloadZones;
@@ -164,10 +170,11 @@ private:
     QJsonObject m_control;
     QString m_volumeRevision;
     std::optional<double> m_target, m_sent;
-    double m_volumeExpected = 0;
+    double m_volumeExpected = 0, m_volumeFrom = 0;
     QUrl m_base;
     QByteArray m_token;
     QPointer<Embedded> m_engine;
+    std::shared_ptr<std::atomic_bool> m_roomWriteCancelled;
     bool m_local = false;
     QString m_zone;
     QVariantList m_zones;

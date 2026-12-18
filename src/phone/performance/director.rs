@@ -1,6 +1,6 @@
 //! What each cue does to the room (`DJPerformance.request`, `begin`, `extend`, `observe`).
 use super::lineup::{read, Lineup, Player};
-use super::model::{Event, Room, Track};
+use super::model::{rows_match, Event, Kind, Room, Track};
 use super::selection::Selection;
 use super::taste::Taste;
 use super::text::key;
@@ -21,7 +21,7 @@ fn without(query: &str, artist: &str) -> String {
     let artist = key(artist);
     query
         .split(';')
-        .filter(|term| key(term) != artist)
+        .filter(|term| !term.trim().is_empty() && key(term) != artist)
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -29,7 +29,7 @@ fn without(query: &str, artist: &str) -> String {
 fn describe(source: &Source) -> String {
     match source {
         Source::Library => "Roon library, one random recording per transition".into(),
-        Source::Mix(query) if query.trim().is_empty() => "Listening-memory mix".into(),
+        Source::TasteMix => "Listening-memory mix".into(),
         Source::Mix(query) => format!("Mix of “{}”", query.replace(';', ", ")),
     }
 }
@@ -208,7 +208,8 @@ impl Turn<'_> {
         let name = base.room.label().to_owned();
         let mut lineup = base;
         let mut sent: Vec<Track> = Vec::new();
-        let mut unconfirmed = 0usize;
+        let mut blind = 0usize;
+        let mut opaque = 0usize;
         let mut failure = None;
         for (index, track) in tracks.iter().enumerate() {
             match lineup
@@ -217,10 +218,32 @@ impl Turn<'_> {
             {
                 Ok(result) => {
                     if !result.confirmed {
-                        unconfirmed += 1;
+                        if result.lineup.upcoming.is_none() || lineup.upcoming.is_none() {
+                            blind += 1;
+                        } else {
+                            opaque += 1;
+                        }
                     }
-                    lineup = result.lineup;
+                    let next = result.lineup;
+                    let foreign_tail = !enqueue
+                        && index == 0
+                        && tracks.len() > 1
+                        && track.kind() == Kind::Recording
+                        && next.upcoming.as_deref().is_some_and(|rows| {
+                            !rows.is_empty()
+                                && lineup
+                                    .upcoming
+                                    .as_deref()
+                                    .is_none_or(|before| !rows_match(rows, before))
+                        });
+                    lineup = next;
                     sent.push(track.clone());
+                    if foreign_tail {
+                        let error = anyhow::anyhow!("The queue changed. I left the rest alone.");
+                        self.record("Stopped", error.to_string());
+                        failure = Some(error);
+                        break;
+                    }
                 }
                 Err(error) if interrupted(&error) => return Err(error),
                 Err(error) => {
@@ -234,6 +257,9 @@ impl Turn<'_> {
             (Some(error), _) => {
                 format!("Sent {} of {} to {name}. {error}", sent.len(), tracks.len())
             }
+            (None, _) if blind + opaque > 0 => {
+                format!("Sent {} to {name}.", titles(&sent))
+            }
             (None, [only]) if enqueue => format!("Added {} to the end of the queue.", only.label()),
             (None, [only]) => format!("Playing {}.", only.label()),
             (None, [first, ..]) if !enqueue => {
@@ -245,11 +271,17 @@ impl Turn<'_> {
             }
             (None, _) => format!("Added {} items to the end of the queue.", sent.len()),
         };
-        let notice = if unconfirmed > 0 {
-            format!("{notice} {name} can’t show its queue, so I couldn’t confirm {unconfirmed} of them.")
-        } else {
-            notice
-        };
+        let mut notice = notice;
+        if blind > 0 {
+            notice.push_str(&format!(
+                " {name} can’t show its queue, so I couldn’t confirm {blind} of them."
+            ));
+        }
+        if opaque > 0 {
+            notice.push_str(
+                " The player accepted the request, but I couldn’t confirm the collection.",
+            );
+        }
         Ok(Outcome {
             notice,
             tracks: Some(sent),
@@ -280,7 +312,7 @@ impl Turn<'_> {
         let fallback = if room.roon() {
             Source::Library
         } else {
-            Source::Mix(taste.seeds())
+            Source::TasteMix
         };
         let mut brief = previous
             .as_ref()
@@ -318,8 +350,14 @@ impl Turn<'_> {
                 let source = match (query, previous.as_ref().map(|s| &s.source)) {
                     (Some(query), _) => Source::Mix(query),
                     (None, Some(Source::Library)) => Source::Library,
+                    (None, Some(Source::TasteMix)) if !was_similar => Source::TasteMix,
                     (None, Some(Source::Mix(seeds))) if !was_similar => {
-                        Source::Mix(without(seeds, &current.artist))
+                        let seeds = without(seeds, &current.artist);
+                        if seeds.trim().is_empty() {
+                            Source::TasteMix
+                        } else {
+                            Source::Mix(seeds)
+                        }
                     }
                     _ => fallback,
                 };
@@ -383,10 +421,6 @@ impl Turn<'_> {
         history: &[Event],
         excluding: &[Track],
     ) -> Result<Option<Track>> {
-        let mix = match &set.source {
-            Source::Mix(query) => Some(query.clone()),
-            Source::Library => None,
-        };
         let selection = Selection {
             room,
             history,
@@ -394,18 +428,23 @@ impl Turn<'_> {
             taste: &set.taste,
             now: self.now,
         };
-        if let Some(query) = mix {
-            return selection.mix(self, player, &query, excluding).await;
+        match &set.source {
+            Source::Mix(query) => return selection.mix(self, player, query, excluding).await,
+            Source::TasteMix => {
+                let seeds = set.taste.seeds(&set.brief.artists);
+                return selection.mix(self, player, &seeds, excluding).await;
+            }
+            Source::Library => {}
         }
         match selection.library(self, player, excluding).await {
             Err(error) if !interrupted(&error) => {
-                let seeds = set.taste.seeds();
+                let seeds = set.taste.seeds(&set.brief.artists);
                 self.record(
                     "Roon library unavailable",
                     format!("{error} Using a listening-memory mix instead."),
                 );
                 let pick = selection.mix(self, player, &seeds, excluding).await;
-                set.source = Source::Mix(seeds);
+                set.source = Source::TasteMix;
                 pick
             }
             other => other,
@@ -460,9 +499,16 @@ impl Turn<'_> {
         } else {
             format!("Playing {}.", first.label())
         };
-        let notice = match self.extend(player, &mut set, history).await? {
-            Some(more) => format!("{opened} {more}"),
-            None => opened,
+        let notice = match self.extend(player, &mut set, history).await {
+            Ok(Some(more)) => format!("{opened} {more}"),
+            Ok(None) => opened,
+            Err(error) if interrupted(&error) => return Err(error),
+            Err(error) => {
+                self.record("Stopped", error.to_string());
+                set.lease = None;
+                self.commit(move |state| state.set = Some(set))?;
+                format!("{opened} {error}")
+            }
         };
         Ok(Outcome { notice, tracks })
     }
@@ -509,15 +555,23 @@ impl Turn<'_> {
         mut set: Set,
         profile: Option<String>,
     ) -> Result<Outcome> {
-        if let Some(profile) = profile {
-            set.taste = Taste::parse(&profile);
-        }
+        let taste = profile.as_deref().map(Taste::parse);
         let Some(lease) = set.lease.clone() else {
             return Ok(Outcome::default());
         };
         let current = read(self, player, &set.room, Some(&lease.room)).await?;
         if current.unchanged(&lease) && current.next().is_some() {
+            if let Some(taste) = taste {
+                self.commit(|state| {
+                    if let Some(set) = state.set.as_mut() {
+                        set.taste = taste;
+                    }
+                })?;
+            }
             return Ok(Outcome::default());
+        }
+        if let Some(taste) = taste {
+            set.taste = taste;
         }
         if !current.continues(&lease) {
             self.record(

@@ -129,6 +129,7 @@ pub enum Request {
         target: String,
         action: String,
         value: Option<f64>,
+        track: Option<Value>,
     },
     Devices,
     Link {
@@ -571,17 +572,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                 Control::Next => ("next", None),
                 Control::Previous => ("previous", None),
                 Control::Seek { seconds, track } => {
-                    if let Some(expected) = track {
-                        let actual = playing::track(&zone);
-                        ensure!(
-                            actual.is_object()
-                                && expected["duration"].as_f64() == actual["duration"].as_f64()
-                                && ["title", "artist", "album", "artworkKey"]
-                                    .iter()
-                                    .all(|&key| expected[key] == actual[key]),
-                            "The track changed. Check what’s playing and try again."
-                        );
-                    }
+                    playing::check_recording(&zone, track.as_ref())?;
                     ensure!(zone.is_seekable, "This track is not seekable.");
                     ("seek", Some(seconds))
                 }

@@ -19,8 +19,8 @@ advertised = [*room_tools, *({'name': name} for name in (
     'hifi_hqplayer_set_pipeline', 'hifi_hqplayer_load_profile', 'hifi_hqplayer_output_control',
     'hqp_status', 'hqp_propose',
 ))]
-playing = {'state': 'playing', 'title': 'Solar', 'artist': 'Miles Davis'}
-queue = {'items': [{'title': 'Blue in Green', 'artist': 'Bill Evans'}]}
+playing = {'zone_id': 'roon:a', 'state': 'playing', 'title': 'Solar', 'artist': 'Miles Davis'}
+queue = {'zone_id': 'roon:a', 'items': [{'title': 'Blue in Green', 'artist': 'Bill Evans'}]}
 
 
 def guard_read(rpc):
@@ -136,8 +136,8 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                 denied('hifi_queue', action='read', target_zone_id='roon:b')
                 denied('hifi_playlist', action='preview_smart_update',
                        change={'folder': {'target_zone_ids': ['roon:a', 'roon:b']}})
-                denied('hifi_control', action='volume_up')
-                denied('hifi_control', action='mute')
+                for action in ('volume_up', 'volume_down', 'volume_set', 'mute'):
+                    denied('hifi_control', action=action, value=5)
                 denied('hifi_control', action='set_pipeline', setting='filter_1x', value='filter')
                 denied('hifi_hqplayer_set_pipeline', setting='dither', value='shaper')
                 denied('hifi_hqplayer_set_pipeline', setting='shuffle', value='true')

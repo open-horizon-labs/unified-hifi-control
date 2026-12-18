@@ -112,10 +112,6 @@ impl Track {
             && key(&self.title) == key(&other.title)
             && (self.credits(&other.artist) || other.credits(&self.artist))
     }
-
-    pub fn recording_key(&self) -> String {
-        format!("{}\n{}", key(&self.artist), key(&self.title))
-    }
 }
 
 /// Search references expire and never identify rows in an observed queue, so compare

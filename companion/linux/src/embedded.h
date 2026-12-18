@@ -27,6 +27,7 @@ signals:
 private:
     friend class Companion;
     friend class Hqp;
+    friend class Music;
     using Cancellation = std::shared_ptr<std::atomic_bool>;
     void submit(QJsonObject request, QObject *context, Reply callback, Cancellation cancelled);
     void listen();

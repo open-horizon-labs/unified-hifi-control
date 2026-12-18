@@ -41,6 +41,8 @@ const QUEUE_TTL: Duration = Duration::from_secs(60);
 
 struct State {
     journal: Journal,
+    /// The provider's session history before this clear is no longer part of the journal.
+    cleared_at: Option<i64>,
     /// Newest revision known to be on disk.
     saved: u64,
     background_pending: bool,
@@ -74,6 +76,7 @@ impl Inner {
         Self {
             state: Mutex::new(State {
                 journal: Journal::from_events(events, unix_now()),
+                cleared_at: None,
                 saved: 0,
                 background_pending: false,
                 attempted: Instant::now(),
@@ -115,7 +118,7 @@ impl Inner {
             return Ok(());
         };
         let _writer = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        let (revision, snapshot) = {
+        let (revision, snapshot, explicitly_cleared) = {
             let mut state = self.state();
             let revision = state.journal.revision;
             if revision == state.saved {
@@ -125,8 +128,15 @@ impl Inner {
                 return Ok(());
             }
             state.attempted = Instant::now();
-            (revision, state.journal.snapshot(None))
+            (
+                revision,
+                state.journal.snapshot(None),
+                state.cleared_at.is_some(),
+            )
         };
+        if explicitly_cleared {
+            store.allow_replacement_after_clear();
+        }
         let result = store.write(revision, snapshot.iter().map(Arc::as_ref));
         let mut state = self.state();
         if background {
@@ -141,14 +151,8 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let Some(store) = &self.store else { return };
-        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        if state.journal.revision != state.saved {
-            let revision = state.journal.revision;
-            let snapshot = state.journal.snapshot(None);
-            if let Err(error) = store.write(revision, snapshot.iter().map(Arc::as_ref)) {
-                tracing::warn!(%error, "Could not save the listening journal on shutdown");
-            }
+        if let Err(error) = self.save(false) {
+            tracing::warn!(%error, "Could not save the listening journal on shutdown");
         }
     }
 }
@@ -248,12 +252,33 @@ impl Memory {
         }
     }
 
+    fn clear(&self) {
+        let mut state = self.inner.state();
+        let tick = self.tick();
+        state.journal.clear(tick.mono);
+        state.cleared_at = state.cleared_at.max(Some(tick.unix));
+        let mut queues = self.inner.queues();
+        queues.rooms.clear();
+        queues.generation += 1;
+    }
+
     fn merged(
         &self,
         room: Option<&str>,
-        snapshots: HashMap<String, Vec<Event>>,
+        mut snapshots: HashMap<String, Vec<Event>>,
     ) -> Vec<Arc<Event>> {
-        let local = self.with_journal(|journal| journal.snapshot(room));
+        let (local, cleared_at) = {
+            let state = self.inner.state();
+            (state.journal.snapshot(room), state.cleared_at)
+        };
+        if let Some(cutoff) = cleared_at {
+            // The shared projection keeps its own record. Keep provider catalog context
+            // but do not re-display or rank elapsed play from before the user's clear.
+            // A second-resolution start in the same second may predate the clear.
+            for rows in snapshots.values_mut() {
+                rows.retain(|e| e.started_at.is_none_or(|at| at > cutoff));
+            }
+        }
         merged(room, local, snapshots)
     }
 }
@@ -391,8 +416,8 @@ pub(crate) fn observe(engine: &StandaloneEngine, zones: &[Zone]) {
 }
 
 /// The room's merged record for the director: this device's journal, the engine's play
-/// record and the provider's past queue, as journal event objects. Unsorted; `startedAt`
-/// is null for a past-queue item, which proves nothing was heard.
+/// record and the provider's past queue, as journal event objects. `startedAt` is null
+/// for a past-queue item, which proves nothing was heard.
 pub(crate) async fn events(engine: &StandaloneEngine, room: &str) -> Result<Vec<Value>> {
     let queue = past_queue(engine, room).await;
     zone(engine, room).await?;
@@ -403,8 +428,7 @@ pub(crate) async fn events(engine: &StandaloneEngine, room: &str) -> Result<Vec<
             .or_default()
             .extend(queue.iter().cloned());
     }
-    let merged = engine.memory.merged(Some(room), snapshots);
-    Ok(merged.iter().map(|event| event.to_json()).collect())
+    Ok(event_rows(engine.memory.merged(Some(room), snapshots)))
 }
 
 pub(crate) async fn dispatch(engine: &StandaloneEngine, request: Value) -> Result<Value> {
@@ -412,12 +436,7 @@ pub(crate) async fn dispatch(engine: &StandaloneEngine, request: Value) -> Resul
         Some("journal") => journal_rows(engine, &request),
         Some("feedback") => feedback(engine, &request).await,
         Some("clearJournal") => {
-            engine.memory.with_journal(Journal::clear);
-            {
-                let mut queues = engine.memory.inner.queues();
-                queues.rooms.clear();
-                queues.generation += 1;
-            }
+            engine.memory.clear();
             engine.memory.flush().await?;
             Ok(Value::Null)
         }
@@ -491,6 +510,10 @@ fn journal_rows(engine: &StandaloneEngine, request: &Value) -> Result<Value> {
     let snapshots = aggregator_events(engine.state(), room);
     let mut rows = engine.memory.merged(room, snapshots);
     rows.retain(|event| event.evidence() && filter.includes(event, &Local));
+    Ok(Value::Array(event_rows(rows)))
+}
+
+fn event_rows(mut rows: Vec<Arc<Event>>) -> Vec<Value> {
     rows.sort_unstable_by(|a, b| {
         b.started_at
             .cmp(&a.started_at)
@@ -499,10 +522,16 @@ fn journal_rows(engine: &StandaloneEngine, request: &Value) -> Result<Value> {
             .then_with(|| a.recording.title.cmp(&b.recording.title))
             .then_with(|| a.recording.artist.cmp(&b.recording.artist))
             .then_with(|| a.recording.album.cmp(&b.recording.album))
+            .then_with(|| b.observed.cmp(&a.observed))
+            .then_with(|| a.recording.genre.cmp(&b.recording.genre))
+            .then_with(|| a.source.name().cmp(b.source.name()))
+            .then_with(|| {
+                a.feedback
+                    .map(Feedback::name)
+                    .cmp(&b.feedback.map(Feedback::name))
+            })
     });
-    Ok(Value::Array(
-        rows.iter().map(|event| event.to_json()).collect(),
-    ))
+    rows.iter().map(|event| event.to_json()).collect()
 }
 
 async fn feedback(engine: &StandaloneEngine, request: &Value) -> Result<Value> {
@@ -784,12 +813,78 @@ mod tests {
         let reread = store::Store::new(path).load();
         assert!(reread.is_empty());
         let rows = dispatch(&again, json!({"op":"journal"})).await.unwrap();
-        // Only what the engine itself saw this session remains until it is gone too.
-        assert!(rows
-            .as_array()
-            .unwrap()
+        assert_eq!(rows, json!([]));
+    }
+
+    #[test]
+    fn a_clear_hides_preexisting_player_observations_but_not_new_listens() {
+        let memory = Memory::default();
+        memory.clear();
+        let at = memory.inner.state().cleared_at.unwrap();
+        let room = "lms:desk";
+        let event = |title, started_at, source| Event {
+            room: room.into(),
+            started_at,
+            recording: Recording::new(title, "Player", None, None).unwrap(),
+            feedback: None,
+            observed: if source == Source::PastQueue { 0 } else { 60 },
+            source,
+        };
+        let snapshots = HashMap::from([(
+            room.to_owned(),
+            vec![
+                event("Played before clear", Some(at - 1), Source::Aggregator),
+                event("Playing at clear", Some(at), Source::Aggregator),
+                event("Played after clear", Some(at + 1), Source::Aggregator),
+                event("Queued but not played", None, Source::PastQueue),
+            ],
+        )]);
+        let rows = event_rows(memory.merged(Some(room), snapshots));
+        let titles: Vec<_> = rows
             .iter()
-            .all(|r| r["source"] == "aggregator"));
+            .map(|row| row["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Played after clear", "Queued but not played"]);
+    }
+
+    #[test]
+    fn same_second_rows_are_ordered_by_visible_evidence_not_input_order() {
+        let row = |observed| {
+            Arc::new(Event {
+                room: "lms:desk".into(),
+                started_at: Some(1_800_000_000),
+                recording: Recording::new("Song", "Player", Some("Record"), None).unwrap(),
+                feedback: None,
+                observed,
+                source: Source::Local,
+            })
+        };
+        let expected = event_rows(vec![row(20), row(10)]);
+        assert_eq!(expected[0]["observedSeconds"], 20);
+        assert_eq!(event_rows(vec![row(10), row(20)]), expected);
+    }
+
+    #[tokio::test]
+    async fn explicitly_clearing_an_unreadable_journal_erases_it_and_allows_new_votes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(store::FILE);
+        let unreadable = br#"{"version":99,"events":[{"title":"private"}]}"#;
+        std::fs::write(&path, unreadable).unwrap();
+        let engine = engine_with(
+            Memory::open(path.clone()),
+            zone(PlaybackState::Playing, "Song", 10.0),
+        )
+        .await;
+        let vote = json!({"op":"feedback","room":"lms:desk","feedback":"like",
+            "track":{"title":"Song","artist":"Player","album":"Record"}});
+        assert!(dispatch(&engine, vote.clone()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), unreadable);
+        dispatch(&engine, json!({"op":"clearJournal"}))
+            .await
+            .unwrap();
+        assert!(store::Store::new(path.clone()).load().is_empty());
+        assert_eq!(dispatch(&engine, vote).await.unwrap()["feedback"], "like");
+        assert_eq!(store::Store::new(path).load()[0].recording.title, "Song");
     }
 
     #[tokio::test]

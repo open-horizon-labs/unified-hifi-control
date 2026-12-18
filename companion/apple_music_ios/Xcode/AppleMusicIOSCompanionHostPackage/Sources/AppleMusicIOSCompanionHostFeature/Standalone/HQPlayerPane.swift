@@ -259,7 +259,7 @@ struct HQPlayerPane: View {
                         Slider(value: Binding(get: { time }, set: { scrub = $0 }), in: 0...duration) { moving in
                             if !moving, let value = scrub {
                                 scrub = nil
-                                change(.control(.seek, value.rounded(.down)))
+                                Task { await player.change(.control(.seek, value.rounded(.down)), recording: room.current) }
                             }
                         }.accessibilityLabel("HQPlayer position")
                         Text(songTime(duration))
@@ -296,7 +296,7 @@ struct HQPlayerPane: View {
 private struct HQPlayerShare: View {
     let player: HQPlayerSession
     @State private var handoff = HQPlayerHandoff()
-    @State private var prompt: String?
+    @State private var shared: (prompt: String, tools: HQPlayerTools)?
     @State private var result: HQPlayerAnswer?
     @State private var issue: String?
     @Environment(\.dismiss) private var dismiss
@@ -305,8 +305,8 @@ private struct HQPlayerShare: View {
         NavigationStack {
             Form {
                 Section {
-                    if let prompt {
-                        ShareLink(item: prompt) { Label("Share settings", systemImage: "square.and.arrow.up") }
+                    if let shared {
+                        ShareLink(item: shared.prompt) { Label("Share settings", systemImage: "square.and.arrow.up") }
                             .accessibilityLabel("Share settings")
                     }
                 } header: { Text("Ask in another app") } footer: {
@@ -314,12 +314,17 @@ private struct HQPlayerShare: View {
                 }
                 Section {
                     PasteButton(payloadType: String.self) { replies in
-                        guard let reply = replies.first, let snapshot = player.snapshot else { return }
+                        guard let reply = replies.first, let shared, let snapshot = player.snapshot else { return }
                         issue = nil
                         result = nil
-                        do { result = try handoff.review(reply, tools: player.tools(snapshot)) }
-                        catch { issue = error.localizedDescription }
-                    }.disabled(player.busy || player.snapshot == nil)
+                        do {
+                            let reviewed = try handoff.review(reply, tools: shared.tools)
+                            if let proposal = reviewed.proposal {
+                                _ = try player.tools(snapshot).validate(proposal)
+                            }
+                            result = reviewed
+                        } catch { issue = error.localizedDescription }
+                    }.disabled(player.busy || shared == nil || player.snapshot == nil)
                     if let result {
                         Text(result.text)
                         if let proposal = result.proposal {
@@ -338,9 +343,11 @@ private struct HQPlayerShare: View {
             .navigationTitle("Ask another model").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task {
-                guard let snapshot = player.snapshot else { return }
-                do { prompt = try handoff.prompt(tools: player.tools(snapshot)) }
-                catch { issue = error.localizedDescription }
+                guard shared == nil, let snapshot = player.snapshot else { return }
+                do {
+                    let tools = try player.tools(snapshot)
+                    shared = (try handoff.prompt(tools: tools), tools)
+                } catch { issue = error.localizedDescription }
             }
         }
     }

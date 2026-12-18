@@ -273,8 +273,18 @@ final class LANPlayer: DJDiscoveryPlayer {
         _ = try await call(request, as: Empty.self)
     }
 
+    private func seekTrack(_ current: DJTrack?) throws -> [String: Any] {
+        guard let current else { throw DJError("No track in this room.") }
+        var track: [String: Any] = ["title": current.title, "artist": current.artist]
+        track["album"] = current.album
+        track["artworkKey"] = current.artworkKey
+        track["duration"] = current.duration
+        return track
+    }
+
     func seek(_ seconds: Int, in room: DJRoom) async throws {
-        _ = try await call(["op": "control", "room": room.id, "action": ["seek": ["seconds": seconds]]], as: Empty.self)
+        _ = try await call(["op": "control", "room": room.id,
+                            "action": ["seek": ["seconds": seconds, "track": try seekTrack(room.current)]]], as: Empty.self)
     }
 
     func artwork(_ key: String, in room: DJRoom) async throws -> Data? {
@@ -344,7 +354,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         try await call(scope.request("hqpProfiles"), as: [String].self) ?? []
     }
 
-    func applyHQPlayer(_ action: HQPlayerAction, in scope: HQPlayerScope) async throws {
+    func applyHQPlayer(_ action: HQPlayerAction, in scope: HQPlayerScope, recording: DJTrack?) async throws {
         let request: [String: Any]
         switch action {
         case let .set(setting, value):
@@ -354,6 +364,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         case let .control(control, value):
             var arguments: [String: Any] = ["action": control.rawValue]
             arguments["value"] = value
+            if control == .seek { arguments["track"] = try seekTrack(recording) }
             request = scope.request("hqpControl", arguments)
         }
         _ = try await call(request, as: Empty.self)

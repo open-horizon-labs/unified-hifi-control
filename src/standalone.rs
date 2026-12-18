@@ -264,21 +264,13 @@ struct Changes {
     companion: watch::Receiver<()>,
 }
 
-/// Whether a host showing rooms, devices or the provider connection must reread.
-/// Seek ticks and command traffic are excluded: hosts interpolate the position.
-fn visible_change(event: &BusEvent) -> bool {
+/// State whose owner publishes directly to the bus. For rooms and devices,
+/// wait for the aggregator's post-commit notification instead of racing it.
+fn bus_change(event: &BusEvent) -> bool {
     matches!(
         event,
-        BusEvent::ZoneDiscovered { .. }
-            | BusEvent::ZoneUpdated { .. }
-            | BusEvent::ZoneRemoved { .. }
-            | BusEvent::ZonesFlushed { .. }
-            | BusEvent::NowPlayingChanged { .. }
-            | BusEvent::PlaybackModesChanged { .. }
-            | BusEvent::VolumeChanged { .. }
-            | BusEvent::VolumeCapabilityChanged { .. }
+        BusEvent::ZonesFlushed { .. }
             | BusEvent::DeviceAnomaly { .. }
-            | BusEvent::LinkedDeviceChanged { .. }
             | BusEvent::AdapterConnected { .. }
             | BusEvent::AdapterDisconnected { .. }
             | BusEvent::AdapterStopped { .. }
@@ -596,7 +588,7 @@ impl StandaloneEngine {
             let bus_changed = async {
                 loop {
                     match events.recv().await {
-                        Ok(event) if visible_change(&event) => break,
+                        Ok(event) if bus_change(&event) => break,
                         Ok(_) => {}
                         Err(RecvError::Lagged(_)) => break,
                         // The engine owns the sender; only the heartbeat can end this wait.

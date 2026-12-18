@@ -7,6 +7,7 @@
 
 #include <functional>
 
+#include "facts.h"
 #include "music.h"
 
 namespace {
@@ -59,6 +60,25 @@ class MusicTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void localDetailsKeepTrackCreditsAndTechnicalFactsWhenEnrichmentIsSparse() {
+        const QJsonObject track{{"duration", 200}, {"genre", "Jazz"}, {"composer", "Ada"},
+                                {"format", "FLAC"}, {"sampleRate", 44100}, {"bitDepth", 24},
+                                {"discNumber", 1}, {"trackNumber", 3}};
+        QJsonObject view{{"track", track}};
+        const auto sparse = Facts::native(view);
+        for (const auto *fact : {"Genres: Jazz", "Composer: Ada", "Duration: 3:20", "Format: FLAC",
+                                 "Sample rate: 44100 Hz", "Bit depth: 24 bit", "Disc: 1", "Track: 3"})
+            QVERIFY2(sparse.contains(fact), fact);
+
+        view["genres"] = QJsonArray{"Vocal Jazz"};
+        view["credits"] = QJsonArray{QJsonObject{{"name", "Ada"}, {"role", 1}}};
+        const auto enriched = Facts::native(view);
+        QVERIFY(enriched.contains("Genres: Vocal Jazz"));
+        QVERIFY(!enriched.contains("Genres: Jazz"));
+        QVERIFY(!enriched.contains("Composer: Ada"));
+        QVERIFY(enriched.contains("Credits: Ada — Composer"));
+    }
+
     void localQueuePagesMarkOnlyTheCorroboratedFirstRowCurrent() {
         const QJsonObject first{{"items", QJsonArray{QJsonObject{{"title", "Opener"}, {"artist", "Ada"},
                                                                  {"album", "First"}, {"duration", 200}},
@@ -168,6 +188,71 @@ private slots:
         QCOMPARE(write.value("zone_id").toString(), "lms:b");
         QCOMPARE(write.value("action").toString(), "volume_set");
         QCOMPARE(write.value("value").toDouble(), -24.0);
+    }
+
+    void cancellingASubmittedHandoffKeepsItsWriteInTheGate_data() {
+        QTest::addColumn<bool>("uncertain");
+        QTest::newRow("settled-write") << false;
+        QTest::newRow("uncertain-write") << true;
+    }
+
+    void cancellingASubmittedHandoffKeepsItsWriteInTheGate() {
+        QFETCH(bool, uncertain);
+        QTcpServer bridge;
+        QVERIFY(bridge.listen(QHostAddress::LocalHost));
+        std::function<void()> confirmWrite;
+        int writes = 0;
+        serve(bridge, [&](const QByteArray &line, const QJsonObject &rpc, Respond respond) {
+            const QJsonArray zones{QJsonObject{{"zone_id", "roon:a"}, {"zone_name", "Lounge"}, {"state", "playing"}},
+                                   QJsonObject{{"zone_id", "roon:b"}, {"zone_name", "Study"}, {"state", "paused"}}};
+            if (line.startsWith("GET /zones "))
+                return respond({{"zones", zones}});
+            const auto name = rpc["params"]["name"].toString();
+            if (name == "hifi_now_playing") {
+                respond(toolResult(rpc, QJsonObject{{"zone_id", "roon:a"}, {"state", "playing"},
+                                                    {"title", "Opener"}, {"artist", "Ada"}, {"album", "First"}}));
+            } else if (name == "hifi_capabilities") {
+                const QJsonArray caps{QJsonObject{{"capability", "queue_transfer"}, {"support", "supported"}}};
+                const QJsonArray providers{QJsonObject{{"provider", "roon"}, {"capabilities", caps}}};
+                respond(toolResult(rpc, QJsonObject{{"providers", providers}}));
+            } else if (name == "hifi_zones") {
+                respond(toolResult(rpc, zones));
+            } else if (name == "hifi_queue") {
+                QCOMPARE(rpc["params"]["arguments"]["action"].toString(), "transfer");
+                ++writes;
+                confirmWrite = [rpc, respond, uncertain] {
+                    if (uncertain)
+                        respond({{"id", rpc["id"]}, {"jsonrpc", "2.0"}, {"error", QJsonObject{{"message", "Unconfirmed"}}}});
+                    else
+                        respond(toolResult(rpc));
+                };
+            }
+        });
+
+        Music player;
+        QSignalSpy tracks(&player, &Music::trackChanged);
+        QSignalSpy drained(&player, &Music::handoffDrained);
+        QSignalSpy finished(&player, &Music::moveFinished);
+        QSignalSpy rooms(&player, &Music::zonesChanged);
+        player.connectBridge(QString("http://127.0.0.1:%1").arg(bridge.serverPort()), {});
+        player.selectZone("roon:a");
+        QTRY_COMPARE(tracks.last().first().toMap()["title"].toString(), "Opener");
+        QTRY_VERIFY(!rooms.isEmpty());
+        player.movePlayback("Study", "transfer", false);
+        QTRY_VERIFY(confirmWrite);
+        player.cancelMove();
+        QVERIFY(player.handoffDraining());
+        player.movePlayback("Study", "transfer", false);
+        QCOMPARE(finished.size(), 1);
+        QVERIFY(finished.first().first().toString().isEmpty());
+        QCOMPARE(drained.size(), 0);
+        QCOMPARE(writes, 1);
+
+        confirmWrite();
+        QTRY_COMPARE(drained.size(), 1);
+        QCOMPARE(drained.first().first().toString().isEmpty(), !uncertain);
+        QVERIFY(!player.handoffDraining());
+        QCOMPARE(finished.size(), 1); // A late success never repins the cancelled destination.
     }
 
     void bridgeQueuePagesAndSettlesStaleToolRepliesWithoutData() {

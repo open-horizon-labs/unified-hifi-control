@@ -975,6 +975,8 @@ ApplicationWindow {
                     Layout.leftMargin: 2
                     text: win.title
                     Layout.minimumWidth: 0
+                    // At compact widths keep the dial and the window drag area.
+                    opacity: truncated ? 0 : 1
                     DragHandler {
                         target: null
                         onActiveChanged: if (active) win.startSystemMove()

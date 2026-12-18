@@ -201,6 +201,62 @@ private slots:
         QVERIFY(hqp.proposal().isEmpty());
     }
 
+    void handoffSeekStaysWithTheRecordingItSharedAndReviewed() {
+        Requests requests;
+        Hqp hqp([&](auto request, auto reply, auto cancelled) {
+            requests.send(std::move(request), std::move(reply), std::move(cancelled));
+        });
+        const auto recording = [](const char *key) {
+            auto snapshot = readback();
+            auto room = snapshot.value("room").toObject();
+            auto current = room.value("current").toObject();
+            current["artworkKey"] = QString::fromLatin1(key);
+            room["current"] = current;
+            snapshot["room"] = room;
+            return snapshot;
+        };
+        const auto first = recording("original-track");
+        const auto next = recording("different-track");  // Same title, artist and duration.
+        hqp.select(source, player, player);
+        requests.settle(first);
+        const auto makeReply = [&] {
+            return QString::fromUtf8(QJsonDocument(QJsonObject{
+                {"request", hqp.m_handoffID}, {"tool", "seek"}, {"value", 20}
+            }).toJson(QJsonDocument::Compact));
+        };
+
+        QVERIFY(!hqp.makeAssistantPrompt().isEmpty());
+        auto reply = makeReply();
+        hqp.refresh();
+        requests.settle(next);
+        QVERIFY(!hqp.reviewAssistantReply(reply, hqp.revision()));
+        QVERIFY(hqp.proposal().isEmpty());
+        QVERIFY(requests.queue.empty());
+
+        QVERIFY(!hqp.makeAssistantPrompt().isEmpty());
+        reply = makeReply();
+        QVERIFY(hqp.reviewAssistantReply(reply, hqp.revision()));
+        auto draft = hqp.proposal();
+        QVERIFY(!draft.isEmpty());
+        QVERIFY(requests.queue.empty());  // a pasted suggestion is not consent
+        QVERIFY(hqp.applyProposal(draft));
+        QCOMPARE(requests.front().value("op").toString(), "hqpStatus");
+        requests.settle(first);
+        QVERIFY(requests.queue.empty());
+        QVERIFY(!hqp.error().isEmpty());
+        QVERIFY(!hqp.applyProposal(draft));
+
+        QVERIFY(!hqp.makeAssistantPrompt().isEmpty());
+        QVERIFY(hqp.reviewAssistantReply(makeReply(), hqp.revision()));
+        QVERIFY(hqp.applyProposal(hqp.proposal()));
+        requests.settle(first);
+        QCOMPARE(requests.front().value("op").toString(), "hqpControl");
+        QCOMPARE(requests.front().value("action").toString(), "seek");
+        QCOMPARE(requests.front().value("track"), first.value("room").toObject().value("current"));
+        requests.settle();
+        requests.settle(first);
+    }
+
     void seekNeverFollowsTheNextRecording() {
         Requests requests;
         Hqp hqp([&](auto request, auto reply, auto cancelled) {

@@ -5,7 +5,8 @@ import XCTest
 final class HQPlayerTests: XCTestCase {
     private func snapshot(filters: [String] = ["poly-sinc", "sinc-M"], hasOptions: Bool = true,
                           connected: Bool = true, volume: Double? = -23.5, duration: Double? = 240,
-                          seek: Bool = true, skip: Bool = true, target: String = "hqplayer:desk") throws -> HQPlayerSnapshot {
+                          seek: Bool = true, skip: Bool = true, target: String = "hqplayer:desk",
+                          artworkKey: String = "first-cover", position: Double = 4) throws -> HQPlayerSnapshot {
         let options: [String: Any] = [
             "mode": ["current": "DSD", "choices": ["PCM", "DSD"]],
             "samplerate": ["current": "192000", "choices": ["96000", "192000"]],
@@ -25,8 +26,9 @@ final class HQPlayerTests: XCTestCase {
         }
         var room: [String: Any] = [
             "id": target, "name": "Private room", "provider": "hqplayer", "playing": true,
-            "current": ["title": "Private song", "id": "track-secret", "artist": "Artist", "duration": duration as Any],
-            "volumeMin": -60, "volumeMax": -3, "volumeStep": 0.5, "seekPosition": 4,
+            "current": ["title": "Private song", "id": "track-secret", "artist": "Artist",
+                        "duration": duration as Any, "artworkKey": artworkKey],
+            "volumeMin": -60, "volumeMax": -3, "volumeStep": 0.5, "seekPosition": position,
             "canSeek": seek, "canReadQueue": false, "canSearch": false, "canQueue": false, "canSkip": skip
         ]
         room["volume"] = volume
@@ -123,6 +125,21 @@ final class HQPlayerTests: XCTestCase {
         XCTAssertThrowsError(try tools(snapshot(), profiles: ["Den"]).validate(load))
         let direct = try tools(snapshot(), room: "hqplayer:desk")
         XCTAssertEqual(try direct.propose(.control(.stop, nil)).target, "hqplayer:desk")
+    }
+
+    func testReviewedSeekCannotFollowAnotherEditionWithTheSameTitleAndDuration() throws {
+        let source = try tools(snapshot())
+        let handoff = HQPlayerHandoff()
+        let reply = #"{"request":"\#(handoff.id)","tool":"seek","value":60}"#
+        let proposal = try XCTUnwrap(handoff.review(reply, tools: source).proposal)
+        let laterPosition = try tools(snapshot(position: 12))
+        XCTAssertEqual(try laterPosition.validate(proposal), .control(.seek, 60))
+
+        let anotherEdition = try tools(snapshot(artworkKey: "second-cover"))
+        XCTAssertThrowsError(try anotherEdition.validate(proposal))
+        let longerEdition = try tools(snapshot(duration: 250))
+        XCTAssertThrowsError(try longerEdition.validate(proposal))
+        XCTAssertEqual(try anotherEdition.validate(source.propose(.control(.pause, nil))), .control(.pause, nil))
     }
 
     func testTransportLimitsUseTheDirectPlayerAndRejectInvalidArgumentsRatherThanClamping() throws {

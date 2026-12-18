@@ -50,14 +50,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-linux-android
-      - name: Link the ARM64 library and compile the Java host
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Build the Android host with the ARM64 companion engine
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'ndk;28.2.13676358'
-          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" crates/phone/android/build-native.sh debug
-          javac --release 11 -cp "$ANDROID_HOME/platforms/android-35/android.jar" -d target/android-classes \
-            crates/phone/android/src/main/java/com/openhorizonlabs/hiphi/DJEngine.java
+          gradle -p crates/phone/android assembleDebug
+          unzip -t crates/phone/android/build/outputs/aar/hiphi-engine-debug.aar jni/arm64-v8a/libuhc_phone.so
   apple:
     runs-on: macos-15
     steps:

@@ -48,7 +48,7 @@ enum Wait {
 #[derive(Debug, PartialEq)]
 enum Verdict {
     Confirmed,
-    /// The player can't show its queue; the room is otherwise as expected.
+    /// The player accepted the request, but the effect cannot be identified.
     Unverifiable,
     Waiting(Wait),
 }
@@ -147,25 +147,32 @@ impl Lineup {
             let playing = now.room.playing
                 && match track.kind() {
                     Kind::Recording => current.is_some_and(|c| matches(c, track)),
-                    Kind::Album => current.is_some_and(|c| {
-                        c.album
-                            .as_deref()
-                            .is_some_and(|a| key(a) == key(&track.title))
-                            && (track.artist.trim().is_empty()
-                                || c.credits(&track.artist)
-                                || contains(&c.artist, &track.artist))
-                    }),
+                    Kind::Album => current.is_some_and(|c| on_album(c, track)),
                     Kind::Artist => current.is_some_and(|c| contains(&c.artist, &track.title)),
-                    Kind::Collection => !self.unchanged(now),
+                    Kind::Collection => !self.unchanged(now) && !now.continues(self),
                 };
             return match (playing, track.kind()) {
+                (false, Kind::Recording)
+                    if current.is_some_and(|c| !matches(c, track))
+                        && !same(self.room.current.as_ref(), current) =>
+                {
+                    Verdict::Waiting(Wait::Foreign)
+                }
                 (false, _) => Verdict::Waiting(Wait::Absent),
                 (true, Kind::Recording)
-                    if own && now.upcoming.as_ref().is_some_and(|u| !u.is_empty()) =>
+                    if own
+                        && now.upcoming.as_deref().is_some_and(|rows| {
+                            !rows.is_empty()
+                                && self
+                                    .upcoming
+                                    .as_deref()
+                                    .is_some_and(|before| rows_match(rows, before))
+                        }) =>
                 {
                     Verdict::Waiting(Wait::Tail)
                 }
                 (true, Kind::Recording) => Verdict::Confirmed,
+                (true, Kind::Collection) if settled => Verdict::Unverifiable,
                 (true, _) if settled => Verdict::Confirmed,
                 (true, _) => Verdict::Waiting(Wait::Settling),
             };
@@ -173,7 +180,7 @@ impl Lineup {
         let Some(before) = &self.upcoming else {
             // Nothing to compare against. The room is unchanged apart from what the
             // player won't show, so report the write as sent but unconfirmed.
-            return if self.room.id == now.room.id && self.room.output_id == now.room.output_id {
+            return if self.same_player(&now.room) {
                 Verdict::Unverifiable
             } else {
                 Verdict::Waiting(Wait::Foreign)
@@ -197,15 +204,13 @@ impl Lineup {
         };
         let fits = match track.kind() {
             Kind::Recording => added.len() == 1 && matches(first, track),
-            Kind::Album => first
-                .album
-                .as_deref()
-                .is_some_and(|a| key(a) == key(&track.title)),
+            Kind::Album => on_album(first, track),
             Kind::Artist => contains(&first.artist, &track.title),
             Kind::Collection => true,
         };
         match (fits, settled || track.kind() == Kind::Recording) {
             (false, _) => Verdict::Waiting(Wait::Foreign),
+            (true, true) if track.kind() == Kind::Collection => Verdict::Unverifiable,
             (true, true) => Verdict::Confirmed,
             (true, false) => Verdict::Waiting(Wait::Settling),
         }
@@ -236,6 +241,17 @@ impl Lineup {
         if enqueue && !self.room.can_queue {
             bail!("{name} can’t queue music. Use Play now instead.");
         }
+        // Fetching a queue may involve multiple network calls. Check the
+        // current room again before admitting a write against that snapshot.
+        if before.room.can_read_queue {
+            let rooms = turn.guard(player.rooms()).await?;
+            if !rooms.iter().any(|room| before.same_player(room)) {
+                bail!(
+                    "Playback changed in {name}. I didn’t send {}.",
+                    track.label()
+                );
+            }
+        }
         let gate = turn.admit()?;
         turn.record(
             if enqueue {
@@ -258,7 +274,14 @@ impl Lineup {
         let deadline = tokio::time::Instant::now() + turn.timing().confirm;
         let mut previous: Option<Lineup> = None;
         let last = loop {
-            let now = read(turn, player, &self.room.id, Some(&self.room)).await?;
+            let now = match read(turn, player, &self.room.id, Some(&self.room)).await {
+                Ok(now) => now,
+                Err(error) if super::interrupted(&error) => return Err(error),
+                Err(error) => bail!(
+                    "Couldn’t confirm {} in {name}: {error} Check the room before trying again.",
+                    track.label()
+                ),
+            };
             match self.verify(&now, previous.as_ref(), track, enqueue, own) {
                 Verdict::Confirmed => {
                     turn.record(
@@ -267,10 +290,13 @@ impl Lineup {
                         } else {
                             "Playback confirmed"
                         },
-                        if enqueue {
-                            format!("{} is at the end of the queue.", track.title)
-                        } else {
+                        if !enqueue
+                            || (now.room.current.as_ref().is_some_and(|c| matches(c, track))
+                                && now.upcoming.as_ref().is_some_and(Vec::is_empty))
+                        {
                             format!("{} is playing in {name}.", track.title)
+                        } else {
+                            format!("{} is at the end of the queue.", track.title)
                         },
                     );
                     return Ok(Sent {
@@ -279,7 +305,10 @@ impl Lineup {
                     });
                 }
                 Verdict::Unverifiable => {
-                    turn.record("Queue unconfirmed", format!("{name} can’t show its queue."));
+                    turn.record(
+                        "Unconfirmed",
+                        format!("Couldn’t identify {} in {name}.", track.label()),
+                    );
                     return Ok(Sent {
                         lineup: now,
                         confirmed: false,
@@ -296,7 +325,9 @@ impl Lineup {
                         confirmed: true,
                     });
                 }
-                Verdict::Waiting(reason) if tokio::time::Instant::now() >= deadline => {
+                Verdict::Waiting(reason)
+                    if reason == Wait::Foreign || tokio::time::Instant::now() >= deadline =>
+                {
                     break reason
                 }
                 Verdict::Waiting(_) => {}
@@ -307,7 +338,7 @@ impl Lineup {
         turn.record("Unconfirmed", format!("{} — {last:?}", track.title));
         Err(anyhow!(match last {
             Wait::Foreign => format!(
-                "The queue in {name} changed while sending {}. Check the queue before trying again.",
+                "Playback or the queue in {name} changed while sending {}. Check the queue before trying again.",
                 track.label()
             ),
             Wait::Unreadable => format!(
@@ -320,6 +351,17 @@ impl Lineup {
             ),
         }))
     }
+}
+
+fn on_album(row: &Track, album: &Track) -> bool {
+    row.album
+        .as_deref()
+        .is_some_and(|title| key(title) == key(&album.title))
+        && (album.artist.trim().is_empty()
+            || key(&album.artist) == "various artists"
+            || row.artist.trim().is_empty()
+            || album.credits(&row.artist)
+            || contains(&row.artist, &album.artist))
 }
 
 /// The rest of the queue, or None if it can't be established.
@@ -338,7 +380,22 @@ async fn upcoming<P: Player>(
         if page.partial {
             return Ok(None);
         }
-        rows.extend(page.items.into_iter().map(|mut row| {
+        let mut items = page.items.into_iter();
+        if offset == 0 {
+            let Some(first) = items.next() else {
+                return Ok((!room.playing && page.next.is_none()).then(Vec::new));
+            };
+            // Standalone players page from the current item. Finding it later
+            // in the queue doesn't mean the rows before it have played.
+            if !room
+                .current
+                .as_ref()
+                .is_some_and(|current| matches(&first, current))
+            {
+                return Ok(None);
+            }
+        }
+        rows.extend(items.map(|mut row| {
             // Queue rows describe recordings; never let a reference identify one.
             row.id.clear();
             row
@@ -349,20 +406,7 @@ async fn upcoming<P: Player>(
             Some(_) => return Ok(None),
         }
     }
-    if rows.is_empty() {
-        return Ok((!room.playing).then(Vec::new));
-    }
-    let Some(current) = &room.current else {
-        return Ok(None);
-    };
-    let Some(index) = rows.iter().position(|row| matches(row, current)) else {
-        return Ok(None);
-    };
-    // Roon starts at the current item. Some players include played rows too.
-    if index != 0 && room.roon() {
-        return Ok(None);
-    }
-    Ok(Some(rows.split_off(index + 1)))
+    Ok(Some(rows))
 }
 
 pub(crate) async fn read<P: Player>(
@@ -488,6 +532,7 @@ mod tests {
         let mut growing = lineup("A", &["One"]);
         if let Some(rows) = growing.upcoming.as_mut() {
             rows[0].album = Some("Blue".into());
+            rows[0].artist = "Joni".into();
         }
         assert_eq!(
             before.verify(&growing, None, &album, true, false),
@@ -497,7 +542,11 @@ mod tests {
             before.verify(&growing, Some(&growing), &album, true, false),
             Verdict::Confirmed
         );
-        let wrong = lineup("A", &["One"]);
+        let mut wrong = lineup("A", &["One"]);
+        if let Some(rows) = wrong.upcoming.as_mut() {
+            // Same album name, but not the artist the listener selected.
+            rows[0].album = Some("Blue".into());
+        }
         assert_eq!(
             before.verify(&wrong, Some(&wrong), &album, true, false),
             Verdict::Waiting(Wait::Foreign)
@@ -508,10 +557,16 @@ mod tests {
         };
         assert_eq!(
             before.verify(&wrong, Some(&wrong), &playlist, true, false),
-            Verdict::Confirmed
+            Verdict::Unverifiable
         );
         assert_eq!(
             before.verify(&before, Some(&before), &playlist, true, false),
+            Verdict::Waiting(Wait::Absent)
+        );
+        let advancing = lineup("A", &["B"]);
+        let advanced = lineup("B", &[]);
+        assert_eq!(
+            advancing.verify(&advanced, Some(&advanced), &playlist, false, false),
             Verdict::Waiting(Wait::Absent)
         );
         let mut playing = lineup("One", &["Two"]);
@@ -545,6 +600,17 @@ mod tests {
         assert_eq!(
             before.verify(&lineup("A", &["B"]), None, &track, false, true),
             Verdict::Waiting(Wait::Absent)
+        );
+        // An intervening row must not be mistaken for the old tail settling.
+        assert_eq!(
+            before.verify(
+                &lineup("New", &["Someone else's pick"]),
+                None,
+                &track,
+                false,
+                true,
+            ),
+            Verdict::Confirmed
         );
     }
 }
