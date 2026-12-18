@@ -388,6 +388,7 @@ private struct LibraryItem: View {
                 alert = nil
                 notice = nil
                 do {
+                    defer { if shelf == .favorites { session.refreshFavorite() } }
                     try await update(shelf, change)
                     changed = true
                     if shelf == .favorites { notice = favorite == true ? "Saved to Favorites." : "Removed from Favorites." }

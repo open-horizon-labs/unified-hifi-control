@@ -68,6 +68,13 @@ pub enum Request {
         enqueue: bool,
         expected: Option<ExpectedLineup>,
     },
+    FavoriteCurrent {
+        room: String,
+        #[serde(default)]
+        profile: String,
+        track: Value,
+        action: collection::Action,
+    },
     Mark {
         room: String,
         profile: String,
@@ -512,6 +519,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
         | Request::Queue { room, .. }
         | Request::Catalog { room, .. }
         | Request::PlayCatalog { room, .. }
+        | Request::FavoriteCurrent { room, .. }
         | Request::Mark { room, .. }
         | Request::Profiles { room }
         | Request::Albums { room, .. }
@@ -576,6 +584,18 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                 Box::pin(expected.check(engine, &room)).await?;
             }
             collection::play(state, &room, &profile, &id, enqueue).await
+        }
+        Request::FavoriteCurrent {
+            profile,
+            track,
+            action,
+            ..
+        } => {
+            playing::check_recording(&zone, Some(&track))?;
+            Box::pin(collection::favorite_current(
+                state, zone, profile, track, action,
+            ))
+            .await
         }
         Request::Mark {
             room,

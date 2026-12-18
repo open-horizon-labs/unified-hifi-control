@@ -43,7 +43,7 @@ private val SECRET_KEYS = listOf("lmsPassword", "maToken", "hqpPassword")
 private val RESERVED = setOf(
     "start", "stop", "changes", "discoverRoon", "tools", "tool", "rooms",
     "refreshRoon", "roonConnection", "libraryStatus", "retryRoonRegistration",
-    "play", "control", "volume", "feedback", "clearJournal",
+    "play", "control", "volume", "feedback", "favoriteCurrent", "clearJournal",
 )
 private val ROOM_WRITES = setOf("playCatalog", "hqpSet", "hqpLoad", "hqpControl", "hqpLink", "link")
 private val sessionEngine = SessionEngine(DJEngine::call)
@@ -97,6 +97,11 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     /** The selected Roon profile id. */
     var listener by mutableStateOf("")
         private set
+    internal var trackFeedback by mutableStateOf<TrackFeedback?>(null)
+        private set
+    internal var feedbackRevision by mutableStateOf(0)
+        private set
+    private var feedbackWrite: Job? = null
     var servers by mutableStateOf<List<JSONObject>>(emptyList())
         private set
     /** The level a volume gesture is heading for until the room reports it. */
@@ -343,6 +348,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     }
 
     private fun bumpEpoch() {
+        dropFeedback()
         dispatchEpoch++
         epoch = dispatchEpoch
         reads.cancel()
@@ -404,6 +410,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         stopSteering()
         preview = emptyList()
         bumpEpoch()
+        observeFeedback(room)
         persist(LISTENER, id.ifEmpty { null }, "Couldn’t save the selected listener.")
     }
 
@@ -432,6 +439,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         if (!foregrounded) return
         foregrounded = false
         foregroundRevision++
+        dropFeedback()
         if (observing || (performing && !previewing) || confirmation.isNotEmpty()) stopSteering()
         if (busy && commandScoped) abandon()
         director.cancel()
@@ -835,6 +843,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         }
         if (fresh !== rooms) rooms = fresh
         observeVolume(after, volumeSettlesAt != 0L && requested >= volumeSettlesAt)
+        observeFeedback(after)
         observeRecording(after)
     }
 
@@ -886,6 +895,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
             if (library != libraryStatus) {
                 log("Roon library: $library")
                 libraryStatus = library
+                observeFeedback(room)
             }
             statusTimer?.cancel()
             // Approval and the library pairing can change before any room exists. Watch until settled.
@@ -1160,30 +1170,50 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun feedback(vote: String, track: JSONObject): Job {
-        val id = roomId
+    private fun dropFeedback() {
+        trackFeedback?.retire()
+        trackFeedback = null
+    }
+
+    private fun observeFeedback(current: JSONObject?) {
+        if (!acceptsWrites || current == null || current.str("state") == "stopped" ||
+            current.optJSONObject("current")?.str("title").isNullOrBlank()
+        ) return dropFeedback()
+        if (trackFeedback?.matches(current, libraryStatus, listener) == true) return
+        dropFeedback()
+        val target = TrackFeedback(current, libraryStatus, listener)
+        trackFeedback = target
+        if (target.favorite != null) checkFavorite(target)
+    }
+
+    private fun checkFavorite(target: TrackFeedback) {
         val expected = epoch
         val visible = foregroundRevision
-        return viewModelScope.launch {
-            if (id.isEmpty()) return@launch tell("Choose a room first.")
-            if (!running) return@launch tell("Connect your local players first.")
-            try {
-                writeEngine(obj("op" to "feedback", "room" to id, "feedback" to vote, "track" to track), expected, visible)
-                val title = track.str("title").ifBlank { "this track" }
-                tell(
-                    when (vote) {
-                        "like" -> "Liked “$title”."
-                        "dislike" -> "Disliked “$title”."
-                        "skip" -> "Marked “$title” as skipped."
-                        "clear" -> "Cleared your rating for “$title”."
-                        else -> ""
-                    },
-                )
-            } catch (stop: CancellationException) {
-                throw stop
-            } catch (error: Exception) {
-                if (expected == epoch) tell(describe(error))
+        launchRead {
+            // A cancelled command can still be inside JNI when the app returns to the foreground.
+            feedbackWrite?.join()
+            target.check { request ->
+                engine(request, expected) { target.active && acceptsWrites && visible == foregroundRevision }
             }
+        }
+    }
+
+    internal fun feedback(target: TrackFeedback, shown: Favorite?, value: String) {
+        if (busy || !acceptsWrites || trackFeedback !== target || target.favorite !== shown) return
+        when (value) {
+            "profile" -> return open(Page.Library)
+            "retry" -> return checkFavorite(target)
+        }
+        val expected = epoch
+        val visible = foregroundRevision
+        val previous = feedbackWrite
+        feedbackWrite = command {
+            previous?.join()
+            val message = target.vote(value) { request ->
+                engine(request, expected) { target.active && acceptsWrites && visible == foregroundRevision }
+            }
+            feedbackRevision++
+            tell(message)
         }
     }
 

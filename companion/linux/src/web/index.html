@@ -88,9 +88,9 @@
           <button
             id="like"
             class="trackButton"
-            aria-label="Like track in HiPhi DJ only"
+            aria-label="Like track"
             aria-pressed="false"
-            title="Save a like in DJ only"
+            aria-describedby="likeError"
             disabled
           >
             <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -98,6 +98,7 @@
                 d="M10 16.5 3.5 10a3.8 3.8 0 0 1 5.4-5.4L10 5.7l1.1-1.1a3.8 3.8 0 0 1 5.4 5.4Z"
               />
             </svg>
+            <span id="likeTarget" aria-hidden="true"></span>
           </button>
           <button
             id="toggleQueue"
@@ -114,6 +115,7 @@
             </svg>
           </button>
         </div>
+        <div id="likeError" role="alert"></div>
         <div id="playerError" role="alert"></div>
         <div id="roomVolume" role="group" aria-label="Volume" hidden>
           <div class="volume-heading">

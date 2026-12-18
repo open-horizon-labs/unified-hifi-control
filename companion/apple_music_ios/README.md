@@ -47,7 +47,13 @@ Turn on **Roon library** for the separate native connection. Pin a Roon room,
 choose **Library**, then choose a Roon profile. Browse **Favorites**, **Listen Later**
 (including played albums) or **Search**. Open an exact album or track to
 play, queue, add or remove a favorite. Albums can also be added to Listen Later,
-marked played or unplayed, and removed. DJ feedback is local, not a Roon favorite.
+marked played or unplayed, and removed.
+
+Tap the heart on Now Playing to add or remove the current track in **Roon Favorites**
+for your selected profile or in **LMS Favorites** for everyone on that server.
+The filled heart means the player confirmed the favorite. Touch and hold for DJ feedback.
+For players without writable Favorites, **Like in DJ** stays on this device.
+Dislike and skip never change Favorites or ban tracks.
 
 For HQPlayer, enter the server and control port in **Local network settings**.
 Pin the source room, then choose **Controls → Pair HQPlayer**. This adds a

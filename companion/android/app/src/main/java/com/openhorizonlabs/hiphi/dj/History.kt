@@ -21,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -88,10 +87,10 @@ fun History(dj: DJSession) {
     var confirming by remember { mutableStateOf(false) }
     var openingDuringCommand by remember { mutableStateOf(dj.busy) }
     var clearJob by remember { mutableStateOf<Job?>(null) }
-    var voteJob by remember { mutableStateOf<Job?>(null) }
     val request = applied.copy(room = if (pinnedApplied) roomId else "")
     val epoch = dj.epoch
-    val readingRound = round
+    // A vote from the other pane also changes this journal.
+    val readingRound = round + dj.feedbackRevision
     val clearing = clearJob != null
     val needsPin = pinnedApplied && roomId.isEmpty()
     var rows by remember(request, epoch, readingRound, clearing) { mutableStateOf<List<JSONObject>?>(null) }
@@ -104,7 +103,7 @@ fun History(dj: DJSession) {
     }
 
     LaunchedEffect(request, running, epoch, readingRound, clearing, needsPin, openingDuringCommand) {
-        fun current() = dj.page == Page.History && dj.running && dj.epoch == epoch && round == readingRound &&
+        fun current() = dj.page == Page.History && dj.running && dj.epoch == epoch && round + dj.feedbackRevision == readingRound &&
             clearJob == null && request == applied.copy(room = if (pinnedApplied) dj.roomId else "")
         if (!running || clearing || needsPin || openingDuringCommand || !current()) return@LaunchedEffect
         try {
@@ -124,12 +123,6 @@ fun History(dj: DJSession) {
         round++
         clearJob = null
     }
-    LaunchedEffect(voteJob) {
-        val write = voteJob ?: return@LaunchedEffect
-        write.join()
-        round++
-        voteJob = null
-    }
 
     val shown = remember(loaded, request.feedback) {
         if (request.feedback.isEmpty()) loaded.orEmpty() else loaded.orEmpty().filter(request::shows)
@@ -148,13 +141,9 @@ fun History(dj: DJSession) {
             }
             return@LazyColumn
         }
-        item { Hint("HiPhi DJ saves listening time and feedback on this device. It also shows history from your players.") }
-        if (!openingDuringCommand) dj.room?.let { room ->
-            item {
-                NowPlayingVote(dj, room, readingRound, locked = clearing || voteJob != null || dj.busy, onVote = { vote, track ->
-                    if (clearJob == null && voteJob == null && !dj.busy) voteJob = dj.feedback(vote, track)
-                })
-            }
+        item { Hint("DJ feedback stays on this device. History also includes plays from your players.") }
+        if (!openingDuringCommand) dj.trackFeedback?.let { target ->
+            item { NowPlayingVote(dj, target, readingRound, locked = clearing || dj.busy) }
         }
         item {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -200,19 +189,19 @@ fun History(dj: DJSession) {
         if (loaded != null && (loaded.isNotEmpty() || applied.active || pinnedApplied)) item {
             Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 HorizontalDivider()
-                if (!confirming) TextButton(onClick = { confirming = true }, enabled = !dj.busy && voteJob == null,
+                if (!confirming) TextButton(onClick = { confirming = true }, enabled = !dj.busy,
                     modifier = Modifier.heightIn(min = tap)) {
                     Text("Clear history and feedback", color = MaterialTheme.colorScheme.error)
                 } else {
                     Section("Clear this device’s history and feedback?")
-                    Text("This ends the DJ set and clears all listens, likes, dislikes and skips saved here, even those hidden by filters. Your players keep their own history. It can reappear when you reconnect.")
+                    Text("This ends the DJ set and clears all listens and feedback saved here, even those hidden by filters. Your players keep their favorites and history. Their history can reappear when you reconnect.")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
-                            if (clearJob == null && voteJob == null) {
+                            if (clearJob == null && !dj.busy) {
                                 confirming = false
                                 clearJob = dj.clearHistory()
                             }
-                        }, enabled = !dj.busy && voteJob == null, modifier = Modifier.heightIn(min = tap)) { Text("Clear") }
+                        }, enabled = !dj.busy, modifier = Modifier.heightIn(min = tap)) { Text("Clear") }
                         TextButton(onClick = { confirming = false }, modifier = Modifier.heightIn(min = tap)) { Text("Cancel") }
                     }
                 }
@@ -228,22 +217,18 @@ fun History(dj: DJSession) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NowPlayingVote(
-    dj: DJSession, room: JSONObject, round: Int, locked: Boolean, onVote: (String, JSONObject) -> Unit,
+    dj: DJSession, target: TrackFeedback, round: Int, locked: Boolean,
 ) {
-    val roomId = room.str("id")
-    val track = room.optJSONObject("current") ?: return
+    val roomId = dj.roomId
+    val track = target.track
+    val favorite = target.favorite
     val title = track.str("title")
     val artist = track.str("artist")
-    val album = track.str("album")
-    if (title.isBlank() || room.str("state") == "stopped") return
-    val epoch = dj.epoch
-    val recording = remember(roomId, title, artist, album, track.str("artworkKey"), track.num("duration")) { Any() }
-    var vote by remember(recording, epoch, round) { mutableStateOf<String?>(null) }
-    var failed by remember(recording, epoch, round) { mutableStateOf(false) }
-    fun currentTrack() = dj.page == Page.History && dj.epoch == epoch && dj.roomId == roomId &&
-        dj.room?.str("state") != "stopped" && track.sameRecording(dj.room?.optJSONObject("current"))
+    var vote by remember(target, round) { mutableStateOf<String?>(null) }
+    var failed by remember(target, round) { mutableStateOf(false) }
+    fun currentTrack() = dj.page == Page.History && dj.trackFeedback === target
 
-    LaunchedEffect(recording, epoch, round) {
+    LaunchedEffect(target, round) {
         try {
             val rows = dj.call("journal", "room" to roomId, "query" to title) as? JSONArray
                 ?: error("The player didn’t return feedback.")
@@ -255,7 +240,7 @@ private fun NowPlayingVote(
         }
     }
     fun send(value: String) {
-        if (!locked && currentTrack()) onVote(value, track)
+        if (!locked && currentTrack()) dj.feedback(target, favorite, value)
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Section("Playing now")
@@ -266,17 +251,27 @@ private fun NowPlayingVote(
                 locked -> "Waiting for the player…"
                 failed -> "Couldn’t check your feedback. Refresh to try again."
                 current == null -> "Checking your feedback…"
-                current.isEmpty() -> "No feedback for this song."
+                current.isEmpty() -> "No DJ feedback for this song."
                 else -> "${voteLabel(current)} on this device."
             },
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val action = if (favorite == null) {
+                if (current == "like") "clear" else "like"
+            } else favorite.action
+            FilterChip(
+                selected = if (favorite == null) current == "like" else favorite.saved == true,
+                enabled = !locked && action != null && (favorite != null || current != null || failed),
+                onClick = { if (action != null) send(action) },
+                label = { Text(favorite?.label ?: "Like in DJ") },
+                leadingIcon = { Icon(favorite.icon, null, Modifier.size(18.dp)) },
+                modifier = Modifier.heightIn(min = tap),
+            )
             for ((label, value, icon) in listOf<Triple<String, String, ImageVector>>(
-                Triple("Like", "like", Icons.Filled.ThumbUp),
-                Triple("Dislike", "dislike", Icons.Filled.ThumbDown),
-                Triple("Skipped", "skip", Icons.Filled.SkipNext),
+                Triple("Dislike in DJ", "dislike", Icons.Filled.ThumbDown),
+                Triple("Skipped in DJ", "skip", Icons.Filled.SkipNext),
             )) {
                 val selected = current == value
                 FilterChip(
@@ -287,7 +282,15 @@ private fun NowPlayingVote(
                 )
             }
             if (!current.isNullOrEmpty()) TextButton(onClick = { send("clear") }, enabled = !locked,
-                modifier = Modifier.heightIn(min = tap)) { Text("Clear feedback") }
+                modifier = Modifier.heightIn(min = tap)) { Text("Clear DJ feedback") }
+        }
+        if (favorite != null && favorite.issue.isNotEmpty() && favorite.action != "profile") {
+            Text(favorite.issue, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (favorite.service == "Roon") TextButton(onClick = { send("profile") }, enabled = !locked,
+                modifier = Modifier.heightIn(min = tap)) { Text("Choose a Roon profile") }
+        } else if (favorite?.service == "LMS") {
+            Hint("LMS Favorites are shared.")
         }
     }
 }

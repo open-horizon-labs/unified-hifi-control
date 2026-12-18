@@ -26,6 +26,7 @@ signals:
 
 private:
     friend class Companion;
+    friend class Favorite;
     friend class Hqp;
     friend class Music;
     using Cancellation = std::shared_ptr<std::atomic_bool>;

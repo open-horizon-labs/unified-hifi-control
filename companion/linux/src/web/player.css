@@ -504,6 +504,7 @@ dialog::backdrop {
   cursor: default;
 }
 #volumeError:not(:empty),
+#likeError:not(:empty),
 #playerError:not(:empty),
 #queueError:not(:empty),
 #questionError:not(:empty) {
@@ -556,6 +557,13 @@ dialog::backdrop {
 }
 #like {
   order: -1;
+  align-content: center;
+  gap: 2px;
+}
+#likeTarget {
+  font-size: 0.75rem;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 #like[aria-pressed="true"] {
   color: #ffb698;
@@ -582,6 +590,7 @@ dialog::backdrop {
   vertical-align: middle;
   margin-left: 6px;
 }
+#likeError:empty,
 #playerError:empty,
 #queueStatus:empty,
 #questionStale:empty {
