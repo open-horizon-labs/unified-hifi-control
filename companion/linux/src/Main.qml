@@ -136,13 +136,13 @@ ApplicationWindow {
 
     property string panel: ""
     property var backStack: []
-    // Panels in their own files, created only while open.
+    // Settings drafts can outlive a visit to the Players panel.
     readonly property var panelFiles: ({
-        details: "TrackPanel.qml", network: "NetworkPanel.qml", library: "LibraryPanel.qml",
+        details: "TrackPanel.qml", library: "LibraryPanel.qml",
         search: "SearchPanel.qml", history: "HistoryPanel.qml", diagnostics: "DiagnosticsPanel.qml",
         queue: "QueuePanel.qml", hqp: "HqpPanel.qml"
     })
-    readonly property bool filePanel: panelFiles[panel] !== undefined
+    readonly property bool filePanel: panel === "network" || panelFiles[panel] !== undefined
     property string trackTab: "info"
     property string searchQuery: ""
     property bool searchMix: false
@@ -153,11 +153,17 @@ ApplicationWindow {
         feedbackMenu?.close()
     }
     onPanelChanged: {
+        if (panel === "network") {
+            if (!networkLoader.item)
+                networkLoader.setSource(Qt.resolvedUrl("NetworkPanel.qml"), { host: win })
+        } else {
+            networkLoader.item?.leavePanel()
+        }
         const file = panelFiles[panel]
         if (file)
-            panelLoader.setSource(Qt.resolvedUrl(file), { host: win })
+            detailLoader.setSource(Qt.resolvedUrl(file), { host: win })
         else
-            panelLoader.source = ""
+            detailLoader.source = ""
     }
     readonly property string currentProfile: backend.profile
     readonly property string currentUrl: backend.url
@@ -435,6 +441,8 @@ ApplicationWindow {
     onClosing: event => {
         if (backend.recording)
             backend.cancel()
+        if (panel === "network")
+            networkLoader.item?.leavePanel()
         event.accepted = false
         hide()
     }
@@ -2621,18 +2629,29 @@ ApplicationWindow {
 
             // Panels in their own files (see panelFiles). Each sets implicitHeight
             // and scrolls inside the height it gets here.
-            Loader {
+            Item {
                 id: panelLoader
                 objectName: "panelLoader"
-                readonly property var panel: item
+                readonly property var panel: win.panel === "network" ? networkLoader.item : detailLoader.item
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumWidth: 0
                 Layout.preferredWidth: 0
                 Layout.preferredHeight: panel ? Math.min(520, Math.ceil(panel.implicitHeight)) : 0
                 Layout.minimumHeight: panel ? Math.min(140, Math.ceil(panel.implicitHeight)) : 0
-                visible: win.filePanel && !win.interviewing && status === Loader.Ready
+                visible: win.filePanel && !win.interviewing && panel !== null
                 clip: true
+
+                Loader {
+                    id: networkLoader
+                    anchors.fill: parent
+                    visible: win.panel === "network"
+                }
+                Loader {
+                    id: detailLoader
+                    anchors.fill: parent
+                    visible: win.panel !== "network"
+                }
             }
 
             Flickable {
