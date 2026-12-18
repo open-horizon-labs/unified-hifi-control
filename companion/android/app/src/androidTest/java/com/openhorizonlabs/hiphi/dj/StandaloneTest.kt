@@ -1,0 +1,222 @@
+package com.openhorizonlabs.hiphi.dj
+
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.Closeable
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.SocketException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import kotlinx.coroutines.runBlocking
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+
+/** Run only on an isolated test network with a fresh installation, never on a listener's saved setup. */
+class StandaloneTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    private val dj get() = ViewModelProvider(ui.activity)[DJSession::class.java]
+
+    private fun await(predicate: (DJSession) -> Boolean) {
+        ui.waitUntil(20_000) { ui.runOnUiThread { predicate(dj) } }
+    }
+
+    private fun capture(name: String) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        if (InstrumentationRegistry.getArguments().getString("capture") != "true") return
+        ui.waitForIdle()
+        val shot = ui.onRoot().captureToImage().asAndroidBitmap()
+        val output = requireNotNull(instrumentation.targetContext.getExternalFilesDir(null))
+        File(output, "$name.png").outputStream().use {
+            shot.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        shot.recycle()
+    }
+
+    @Test fun discoveryApprovalPinAndPause() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        ui.waitForIdle()
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) { "Requires a fresh DJ installation" } }
+        Studio().use { studio ->
+            try {
+                capture("start")
+                ui.onNodeWithText("Connect local players").performScrollTo().performClick()
+                ui.onNodeWithText("Roon").performScrollTo().performClick()
+                ui.onNodeWithText("Enter address manually").assertIsOff()
+                ui.onNodeWithText("Connect").performScrollTo().performClick()
+                await { it.connection.str("state") == "authorizing" && !it.busy }
+                ui.runOnIdle { assertEquals(studio.id, dj.config.str("roonServerID")) }
+                capture("approval")
+                ui.onAllNodesWithText("Request approval again").onFirst().performScrollTo().performClick()
+                await { it.rooms.any { row -> row.str("id") == "roon:studio-1" } && !it.busy }
+                assertEquals("HiPhi DJ (Android)", studio.extension)
+                // A one-room household can already have a pin. Exercise the actual picker either way.
+                ui.onNodeWithContentDescription("Pin room").performClick()
+                ui.onNodeWithText("Study · ", substring = true).performClick()
+                await { it.roomId == "roon:studio-1" }
+                if (ui.runOnIdle { dj.page != Page.Deck }) ui.onNodeWithContentDescription("Back").performClick()
+                ui.onAllNodesWithText("Spring").onFirst().assertExists()
+                capture("listening")
+                ui.activityRule.scenario.recreate()
+                await { !it.busy && it.roomId == "roon:studio-1" && it.room?.optBoolean("playing") == true }
+                ui.onNodeWithContentDescription("Pause").performScrollTo().performClick()
+                await { it.room?.str("state") == "paused" }
+                assertEquals(listOf("studio-1:pause"), studio.controls.toList())
+                ui.onNodeWithContentDescription("Play").assertExists()
+                ui.runOnIdle { repeat(3) { dj.volume(1) } }
+                await { it.pendingLevel == null && it.room?.num("volume") == 35.0 }
+                assertEquals(listOf("a:35"), studio.levels.toList())
+                ui.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+                ui.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+                await { it.roomId == "roon:studio-1" && !it.busy && it.room?.str("state") == "paused" }
+                assertEquals(listOf("studio-1:pause"), studio.controls.toList())
+            } finally {
+                await { !it.busy }
+                ui.runOnIdle { dj.disconnect() }
+                await { !it.running && !it.busy && it.config.length() == 0 }
+            }
+        }
+    }
+}
+
+/** An actual SOOD reply and WebSocket exchange. No substitute implementation of the player or JNI. */
+private class Studio : Closeable {
+    val id = "c15245cb-7696-49de-be0a-af0a8f6c4f98"
+    val controls = LinkedBlockingQueue<String>()
+    val levels = LinkedBlockingQueue<String>()
+    @Volatile var extension = ""
+    private val registration = AtomicBoolean()
+    private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+        .first { it is Inet4Address && it.isSiteLocalAddress }
+    private val socket = DatagramSocket(9003, address)
+    private val server = MockWebServer()
+    private val responder: Thread
+
+    init {
+        repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(Core())) }
+        server.start(address, 0)
+        responder = thread(isDaemon = true) {
+            while (!socket.isClosed) {
+                val input = DatagramPacket(ByteArray(2048), 2048)
+                try { socket.receive(input) } catch (closed: SocketException) {
+                    if (socket.isClosed) break else throw closed
+                }
+                if (input.address != address) continue
+                val query = input.data.decodeToString(0, input.length)
+                if (!query.startsWith("SOOD\u0002Q\u0004_tid\u0000$")) continue
+                val tid = query.substring(13, 49)
+                fun field(key: String, value: String) = "${key.length.toChar()}$key\u0000${value.length.toChar()}$value"
+                val reply = ("SOOD\u0002R" + field("_tid", tid) + field("name", "Studio Server") +
+                    field("service_id", "00720724-5143-4a9b-abac-0e50cba674bb") + field("unique_id", id) +
+                    field("http_port", server.port.toString())).encodeToByteArray()
+                socket.send(DatagramPacket(reply, reply.size, input.socketAddress))
+            }
+        }
+    }
+
+    override fun close() {
+        socket.close()
+        responder.join()
+        server.shutdown()
+    }
+
+    private inner class Core : WebSocketListener() {
+        private var subscription: String? = null
+        private var paused = false
+        private var level = 32
+        private fun zones() = """{"zones":[{"zone_id":"studio-1","display_name":"Study","state":"${if (paused) "paused" else "playing"}",
+            "is_next_allowed":true,"is_previous_allowed":true,"is_pause_allowed":${!paused},"is_play_allowed":$paused,"is_seek_allowed":true,
+            "queue_items_remaining":1,"queue_time_remaining":160,"now_playing":{"length":231,"seek_position":71,
+            "one_line":{"line1":"Spring"},"two_line":{"line1":"Spring","line2":"The Studio Trio"},
+            "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
+            "settings":{"loop":"disabled","shuffle":false,"auto_radio":false},"outputs":[{"output_id":"a","zone_id":"studio-1",
+            "can_group_with_output_ids":[],"display_name":"Study","source_controls":null,
+            "volume":{"type":"number","min":0.0,"max":100.0,"value":$level,"step":1.0,"is_muted":false}}]}]}"""
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            val frame = bytes.utf8()
+            val request = frame.lineSequence().firstOrNull { it.startsWith("Request-Id:") } ?: return
+            fun respond(status: String, body: String, key: String = request) {
+                webSocket.send("MOO/1 $status\n$key\nContent-Length: ${body.encodeToByteArray().size}\nContent-Type: application/json\n\n$body".encodeUtf8())
+            }
+            when (frame.substringBefore('\n').substringAfter('/' , "").substringAfterLast('/')) {
+                "info" -> respond("COMPLETE Success", """{"core_id":"$id","display_name":"Studio Server","display_version":"2.0"}""")
+                "register" -> {
+                    extension = JSONObject(frame.substringAfter("\n\n")).str("display_name")
+                    if (registration.getAndSet(true)) respond("COMPLETE Registered", """{"token":"approved"}""")
+                }
+                "get_zones" -> respond("COMPLETE Success", zones())
+                "subscribe_zones" -> {
+                    subscription = request
+                    respond("CONTINUE Subscribed", zones())
+                }
+                "change_volume" -> {
+                    val body = JSONObject(frame.substringAfter("\n\n"))
+                    level = (if (body.str("how") == "absolute") 0 else level) + body.getInt("value")
+                    levels.add("${body.str("output_id")}:$level")
+                    subscription?.let { respond("CONTINUE Changed", zones().replace("\"zones\":", "\"zones_changed\":"), it) }
+                    respond("COMPLETE Success", "{}")
+                }
+                "control" -> {
+                    val body = JSONObject(frame.substringAfter("\n\n"))
+                    controls.add("${body.str("zone_or_output_id")}:${body.str("control")}")
+                    paused = body.str("control") == "pause"
+                    subscription?.let { respond("CONTINUE Changed", zones().replace("\"zones\":", "\"zones_changed\":"), it) }
+                    respond("COMPLETE Success", "{}")
+                }
+                "ping" -> respond("COMPLETE Success", "{}")
+            }
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
+    }
+}
+
+class LocalModelTest {
+    @Test fun gemmaAnswersFromInstalledWeights() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("gemma") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val runner = GemmaRunner(context)
+        if (!runner.installed()) {
+            // ADB can stage the published file without access to app-private data.
+            // Exercise the real resume verifier before loading it, without a network request.
+            val fixture = File(requireNotNull(context.getExternalFilesDir(null)), GemmaAsset.FILE)
+            assertEquals("Stage Gemma 4 E2B in the app's external files directory", GemmaAsset.SIZE, fixture.length())
+            val stage = File(context.noBackupFilesDir, "models/${GemmaAsset.FILE}.part")
+            check(!stage.exists()) { "Use a test installation without an in-progress download" }
+            fixture.copyTo(stage, bufferSize = 256 * 1024)
+            runner.download { _, _ -> }
+        }
+        assertTrue(runner.installed())
+        try {
+            val request = "Something more lively than this EDM stuff. Rock maybe"
+            val track = obj("title" to "One More Time", "artist" to "Daft Punk", "genre" to "EDM")
+            val reply = runner.generate(DirectorRules.interpretPrompt(request, null, track, "")) {}
+            val plan = requireNotNull(DirectorRules.interpret(reply)) { "Gemma didn't return a DJ plan" }
+            assertEquals(DirectorRules.Intent.Play, plan.intent)
+            val brief = DirectorRules.steer(request, null, track, plan.change, plan.direction, plan.energy, plan.avoid, plan.seeds)
+            assertTrue(DirectorRules.contains(brief.direction, "rock"))
+            assertTrue(brief.exclusions.any { DirectorRules.contains(it, "EDM") })
+            assertTrue(DirectorRules.seedQuery(brief).isNotBlank())
+        } finally { runner.release() }
+    }
+}

@@ -2,9 +2,10 @@ name: HiPhi DJ
 
 on:
   pull_request:
-    branches: [v4, v4.1-rc1, feat/issue-964-standalone-rc]
+    branches: [v4, v4.1-rc1, feat/issue-964-standalone-rc, feat/issue-965-shared-dj]
     paths:
       - companion/linux/**
+      - companion/android/**
       - companion/dj/**
       - companion/apple_music_ios/**
       - crates/phone/**
@@ -61,9 +62,10 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'ndk;28.2.13676358'
-          gradle -p crates/phone/android assembleDebug
-          unzip -t crates/phone/android/build/outputs/aar/hiphi-engine-debug.aar jni/arm64-v8a/libuhc_phone.so
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'platforms;android-36' 'ndk;28.2.13676358'
+          gradle -p companion/android :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+          unzip -t companion/android/app/build/outputs/apk/debug/app-debug.apk \
+            lib/arm64-v8a/libuhc_phone.so lib/arm64-v8a/liblitertlm_jni.so
   apple:
     runs-on: macos-15
     steps:

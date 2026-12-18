@@ -40,6 +40,34 @@ names, Docker Compose, checksums, and signature verification.
 
 - **Linux:** [Build and install the desktop app](companion/linux/README.md). Choose **Find players** to connect directly or **Use a bridge** to keep using your existing UHC server.
 - **iPhone and iPad:** [Connect local players in the DJ tab](companion/apple_music_ios/README.md). You don’t need to pair Apple Music to use DJ.
+- **Android:** [Build the ARM64 app](#android) and choose **Players**. No UHC server or AI account is required.
+
+### Android
+
+Use JDK 21, Gradle 8.14.3, the repository’s Rust toolchain and the Android SDK.
+With `ANDROID_HOME` set, run from the repository root:
+
+```sh
+rustup target add aarch64-linux-android
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+gradle -p companion/android :app:assembleDebug
+adb -s DEVICE_SERIAL install -r companion/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Join the player’s Wi-Fi. Open **Players**, turn on **Roon**, then **Connect**.
+If more than one server answers, choose yours. In Roon, open **Settings → Extensions**
+and enable **HiPhi DJ (Android)**. This is separate from iPhone, Linux and NAS approval.
+Pin the room you want. Turn on **Roon library** and choose your Roon profile to
+edit Favorites and Listen Later. Listening history, preferences and DJ feedback
+stay on this installation.
+
+**Search**, mixes and playback controls work without a model. In **Models**,
+Gemini Nano is the default where available. For another local option, download
+Gemma 4 E2B over Wi-Fi (about 2.5 GB). The app checks the download before use.
+Luna and Sol need a compatible service, your API key and permission to send
+requests to that service. A local model failure never sends a request to the cloud.
+Dictation uses Android’s speech app, which may use its own network service.
+Review the text before sending.
 
 ## Apple Music companion
 
