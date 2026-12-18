@@ -55,7 +55,7 @@ struct RecordView<Cover: View>: View {
                 .pickerStyle(.segmented).padding(.horizontal)
             }
             if !active {
-                ContentUnavailableView("The track changed", systemImage: "music.note", description: Text("Close this view to see what’s playing now."))
+                ContentUnavailableView("The track changed", systemImage: "music.note", description: Text("Tap Done to see what’s playing."))
             } else if tab == .lyrics, !timed.isEmpty, let room = session.room, room.seekPosition != nil {
                 SyncedLyrics(room: room, sample: session.positionDate, lines: timed, attribution: attribution)
             } else {
@@ -92,19 +92,20 @@ struct RecordView<Cover: View>: View {
                                 recovery
                             }
                         case .question:
-                            TextField("Ask about this recording", text: $question, axis: .vertical)
+                            TextField("Ask about this track", text: $question, axis: .vertical)
                                 .textFieldStyle(.roundedBorder)
-                            Button("Ask about this track", systemImage: "bubble.left") { Task { await ask() } }
+                            Button("Ask", systemImage: "bubble.left") { Task { await ask() } }
                                 .disabled(asking || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if asking { ProgressView("Thinking…") }
                             if !answer.isEmpty { Text(answer).textSelection(.enabled) }
-                            Text("Apple Intelligence answers on this device. It can make mistakes and can’t change playback.")
+                            Text("Apple Intelligence can make mistakes. Asking won’t change playback.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding()
                 }
             }
         }
+        .hiPhiSurface()
         .navigationBarTitleDisplayMode(.inline).navigationTitle("Track details")
         .sheet(isPresented: $showingLAN) { LANSettingsView(session: session) }
         .task(id: Fetch(track: track, status: session.libraryStatus, reload: reload)) {
@@ -118,7 +119,7 @@ struct RecordView<Cover: View>: View {
                 let result = try await session.lan.details(in: room)
                 guard !Task.isCancelled, active else { return }
                 guard let result, result.track.sameRecording(as: track), result.track.artworkKey == track.artworkKey else {
-                    failure = "The room is changing tracks. Try again in a moment."
+                    failure = "Track details aren’t ready yet. Try again in a moment."
                     return
                 }
                 details = result
@@ -140,7 +141,7 @@ struct RecordView<Cover: View>: View {
                 Button("Local network settings") { showingLAN = true }
             }
         } else if let details {
-            Text(details.lyricsUnavailable ?? "No lyrics were supplied with this recording.").foregroundStyle(.secondary)
+            Text(details.lyricsUnavailable ?? "No lyrics for this track.").foregroundStyle(.secondary)
             Button(tab == .lyrics ? "Refresh lyrics" : "Refresh details") { reload += 1 }
         }
     }
@@ -191,7 +192,7 @@ private struct SyncedLyrics: View {
                         ForEach(lines.indices, id: \.self) { index in
                             Text(lines[index].text)
                                 .font(.title2.weight(index == current ? .bold : .regular))
-                                .foregroundStyle(index == current ? Color.primary : Color.secondary)
+                                .foregroundStyle(index == current ? Color.accentColor : Color.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading).id(index)
                         }
                         Text(attribution).font(.footnote).foregroundStyle(.secondary)
@@ -206,7 +207,7 @@ private struct SyncedLyrics: View {
                     if !follow { Button("Follow lyrics") {
                         follow = true
                         if let current { reader.scrollTo(current, anchor: .center) }
-                    }.buttonStyle(.borderedProminent) }
+                    }.buttonStyle(.borderedProminent).foregroundStyle(Color("HiPhiCanvas")) }
                 }
             }
         }

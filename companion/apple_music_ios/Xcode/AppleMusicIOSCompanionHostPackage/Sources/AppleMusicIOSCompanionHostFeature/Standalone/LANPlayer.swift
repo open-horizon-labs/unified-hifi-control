@@ -30,14 +30,14 @@ struct LANSettings: Codable, Equatable {
 
     func savedServer(in servers: [RoonServer]) throws -> RoonServer {
         guard let id = roonServerID, let saved = servers.first(where: { $0.id == id }) else {
-            throw DJError("Couldn’t reach Roon Server. Check Wi-Fi and Local Network access, or choose a server in Local network settings.")
+            throw DJError("Couldn’t reach Roon Server. Check Wi-Fi or choose another server in Local network settings.")
         }
         return saved
     }
 
     func configuration(server: RoonServer? = nil) throws -> [String: Any] {
         guard var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] else {
-            throw DJError("Could not read player settings.")
+            throw DJError("Couldn’t read player settings.")
         }
         for (key, enabled) in [("roonPort", roon && !roonHost.isEmpty), ("lmsPort", lms), ("maPort", musicAssistant), ("hqpPort", hqplayer)] {
             guard enabled else { object.removeValue(forKey: key); continue }
@@ -66,7 +66,7 @@ struct LANSettings: Codable, Equatable {
         if status == errSecItemNotFound { return nil }
         if status == errSecInteractionNotAllowed { throw DJError("Unlock the device to load player settings.") }
         guard status == errSecSuccess, let data = value as? Data else {
-            throw DJError("Could not read local player settings from Keychain (\(status)).")
+            throw DJError("Couldn’t load your saved players from Keychain.")
         }
         return try JSONDecoder().decode(Self.self, from: data)
     }
@@ -84,7 +84,7 @@ struct LANSettings: Codable, Equatable {
             status = SecItemDelete(key as CFDictionary)
             if status == errSecItemNotFound { return }
         }
-        guard status == errSecSuccess else { throw DJError("Could not update local player settings in Keychain.") }
+        guard status == errSecSuccess else { throw DJError("Couldn’t save player settings in Keychain.") }
     }
 }
 
@@ -221,7 +221,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         if room.id.hasPrefix("roon:"), !listener.isEmpty {
             let page = try await catalog(in: room, profile: listener, query: query)
             try Task.checkCancellation()
-            guard listener == catalogListener else { throw DJError("Choose music again for this listener.") }
+            guard listener == catalogListener else { throw DJError("The Roon profile changed. Choose the music again.") }
             if page.items.contains(where: { $0.kind == "track" }) {
                 return page.items.map {
                     DJTrack(id: "catalog:" + $0.id, title: $0.title, artist: $0.artist, album: $0.album, kind: $0.kind)
@@ -281,7 +281,7 @@ final class LANPlayer: DJDiscoveryPlayer {
     func albums(in room: DJRoom, profile: String, shelf: RoonShelf, offset: Int) async throws -> RoonAlbums {
         guard let page = try await call(["op": "albums", "room": room.id, "profile": profile,
                                         "shelf": shelf.rawValue, "offset": offset], as: RoonAlbums.self) else {
-            throw DJError("Roon did not return the selected collection.")
+            throw DJError("Couldn’t load this collection from Roon.")
         }
         return page
     }
@@ -307,7 +307,7 @@ final class LANPlayer: DJDiscoveryPlayer {
 
     func inventory() async throws -> Amplifiers {
         guard let devices = try await call(["op": "devices"], as: Amplifiers.self) else {
-            throw DJError("Could not read the amplifier list.")
+            throw DJError("Couldn’t load amplifiers. Pull to refresh.")
         }
         return devices
     }

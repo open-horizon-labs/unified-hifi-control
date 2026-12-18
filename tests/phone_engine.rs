@@ -80,7 +80,7 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     .await
     .expect("phone should request authorization before it has any rooms");
     let registration = &registrations[0].body;
-    assert_eq!(registration["display_name"], "Hi-Fi Control DJ (iOS)");
+    assert_eq!(registration["display_name"], "HiPhi DJ (iOS)");
     assert_eq!(
         registration["extension_id"],
         "com.openhorizonlabs.uhc.companion"

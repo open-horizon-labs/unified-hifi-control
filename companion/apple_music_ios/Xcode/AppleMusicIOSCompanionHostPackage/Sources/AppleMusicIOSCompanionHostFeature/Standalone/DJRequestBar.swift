@@ -10,7 +10,7 @@ struct DJDiagnostics: View {
         List {
             if trace.entries.isEmpty {
                 ContentUnavailableView("No DJ request yet", systemImage: "music.note.list",
-                    description: Text("Ask the DJ for music, then come back to see how it chose."))
+                    description: Text("Your next request and the DJ’s picks will appear here."))
             } else {
                 Section {
                     ForEach(trace.entries) { entry in
@@ -34,16 +34,25 @@ struct DJDiagnostics: View {
                 } header: {
                     Text("Last request")
                 } footer: {
-                    Text("Kept in memory on this device until the next request. Sharing includes prompts, music and listening preferences.")
+                    Text("The next request replaces this log. If you share it, others can see your request, model prompts, tracks and preferences.")
                 }
                 Section {
                     ShareLink(item: trace.report) { Label("Share diagnostics", systemImage: "square.and.arrow.up") }
-                    Button("Clear diagnostics", role: .destructive) { performance.clearTrace() }
                 }
             }
         }
+        .hiPhiSurface()
         .navigationTitle("DJ diagnostics")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !trace.entries.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Clear diagnostics", systemImage: "trash", role: .destructive) {
+                        performance.clearTrace()
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -61,9 +70,11 @@ struct DJDirection: View {
                     HStack {
                         Text(direction).font(.headline).fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button(set.active ? "End set" : "Reset") { session.endSet() }
-                            .accessibilityHint("Stops new selections. Leaves the player’s queue alone.")
-                            .frame(minHeight: 44)
+                        if set.confirmation == nil && set.activity == nil {
+                            Button(set.active ? "End set" : "Clear") { session.endSet() }
+                                .accessibilityHint("Clears the DJ request without changing the queue.")
+                                .frame(minHeight: 44)
+                        }
                     }
                 }
                 if let next = set.next {
@@ -78,11 +89,13 @@ struct DJDirection: View {
                     }
                 }
                 if let confirmation = set.confirmation {
-                    Text(confirmation)
+                    Text(confirmation).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("Continue") { set.accept() }.buttonStyle(.borderedProminent)
+                        Button("Add to end") { set.accept() }
+                            .buttonStyle(.borderedProminent).foregroundStyle(Color("HiPhiCanvas"))
                         Button("Cancel", role: .cancel) { session.endSet() }.buttonStyle(.bordered)
                     }
+                    .controlSize(.large)
                 }
                 if let notice = set.notice {
                     HStack(alignment: .top) {
@@ -133,8 +146,9 @@ struct DJRequestBar: View {
             }
             if let issue = speech.issue, term.isEmpty { Text(issue).font(.footnote).foregroundStyle(.secondary) }
             HStack(spacing: 0) {
-                TextField(speech.recording ? "Listening…" : session.modelAvailable ? "What should I play?" : "Search songs, artists or albums",
-                          text: $text, axis: .vertical)
+                let prompt = speech.recording ? "Listening…" : session.modelAvailable ? "Song, artist or mood" : "Search songs, artists or albums"
+                TextField("Music request", text: $text,
+                          prompt: Text(prompt).foregroundStyle(Color.primary.opacity(0.7)), axis: .vertical)
                     .accessibilityLabel("Music request").accessibilityIdentifier("Music request")
                     .textFieldStyle(.plain).focused($focused).lineLimit(1...4)
                     .disabled(speech.recording).submitLabel(.send).onSubmit { send() }
@@ -152,7 +166,7 @@ struct DJRequestBar: View {
                         .foregroundStyle(.secondary).frame(width: 44, height: 44)
                     Button("Send request", systemImage: "arrow.up.circle.fill") { send() }
                         .font(.title).frame(width: 44, height: 44).disabled(session.busy)
-                        .accessibilityHint(session.modelAvailable ? "Music requests play immediately. Ask for a preview to review first." : "Search the player’s catalog.")
+                        .accessibilityHint(session.modelAvailable ? "Plays now. Touch and hold for a preview." : "Searches this player’s catalog.")
                         .contextMenu {
                             if session.modelAvailable {
                                 Button("Preview without playing", systemImage: "music.note.list") { send(preview: true) }
@@ -165,7 +179,7 @@ struct DJRequestBar: View {
             .buttonStyle(.borderless).labelStyle(.iconOnly)
         }
         .frame(maxWidth: 560).padding(.horizontal, 16).padding(.vertical, 6)
-        .frame(maxWidth: .infinity).background(.regularMaterial)
+        .frame(maxWidth: .infinity).background(Color("HiPhiCanvas").ignoresSafeArea(edges: .bottom))
         .onChange(of: speech.transcript) { _, words in text = words }
         .onChange(of: phase) { _, value in
             if value == .background || (value == .inactive && speech.recording) { speech.stop() }
@@ -176,7 +190,8 @@ struct DJRequestBar: View {
     @ViewBuilder private var cues: some View {
         if session.modelAvailable {
             if session.room?.current != nil {
-                Button("More like this") { session.requestMusic("After this, more like this") }
+                Button("More like this") { session.requestMusic("More like this") }
+                    .accessibilityHint(session.room?.playing == true ? "Adds similar music to the queue." : "Starts similar music now.")
             }
             Button("Surprise me") { session.requestMusic("Surprise me") }
             if session.room?.current != nil {

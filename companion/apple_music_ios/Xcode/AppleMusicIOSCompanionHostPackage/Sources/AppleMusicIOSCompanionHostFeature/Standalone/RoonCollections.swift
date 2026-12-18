@@ -7,9 +7,9 @@ enum LibraryStatus: String, Decodable {
     var reason: String? {
         switch self {
         case .disabled: "Turn on Roon library in Local network settings for lyrics, Favorites and Listen Later."
-        case .pairing: "Check that the selected Roon Server matches the authorized extension in Roon → Settings → Extensions."
+        case .pairing: "In Roon, open Settings → Extensions on this server and enable HiPhi DJ (iOS)."
         case .connecting: "Connecting to the Roon library…"
-        case .unavailable: "The Roon extension is connected, but the separate library connection failed. Check the selected server and Wi-Fi."
+        case .unavailable: "Can’t reach the Roon library. Check your Wi-Fi and Roon Server, then refresh."
         case .readOnly, .ready: nil
         }
     }
@@ -107,15 +107,15 @@ struct RoonCollections: View {
             } else {
                 if validated == connection {
                     if profiles.count == 1, let listener {
-                        LabeledContent("Roon listener", value: listener.name ?? listener.id)
+                        LabeledContent("Roon profile", value: listener.name ?? listener.id)
                     } else {
-                        Picker("Roon listener", selection: $session.roonListenerID) {
+                        Picker("Roon profile", selection: $session.roonListenerID) {
                             if listener == nil { Text("Choose a profile").tag("") }
                             ForEach(profiles) { Text($0.name ?? $0.id).tag($0.id) }
                         }
                         .pickerStyle(.menu)
                         if listener == nil {
-                            Text("Choose whose Favorites and Listen Later to open.").foregroundStyle(.secondary)
+                            Text("Each profile has its own Favorites and Listen Later.").foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -126,7 +126,7 @@ struct RoonCollections: View {
                         shelfPicker.pickerStyle(.segmented)
                     }
                     if shelf == .listenLater || shelf == .played {
-                        Toggle("Show played instead of pending", isOn: Binding(
+                        Toggle("Show played albums only", isOn: Binding(
                             get: { shelf == .played },
                             set: { shelf = $0 ? .played : .listenLater }
                         ))
@@ -150,10 +150,6 @@ struct RoonCollections: View {
                         Text("Favorite albums").font(.headline).accessibilityAddTraits(.isHeader)
                     }
                     if showingResults, loaded == selection {
-                        if !rows.isEmpty {
-                            Text(session.libraryStatus == .readOnly ? "Open an item to see its status." : "Open an item to play, queue or edit it.")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
                         ForEach(rows) { record in
                             NavigationLink {
                                 LibraryItem(session: session, room: room, server: connection.server, listener: listener, record: record) {
@@ -187,7 +183,7 @@ struct RoonCollections: View {
         } header: {
             Text("Roon library")
         } footer: {
-            if session.libraryStatus == .readOnly { Text("The current connection allows reading only. Reconnect to edit this library.") }
+            if session.libraryStatus == .readOnly { Text("Read-only. Reconnect to edit your Roon library.") }
         }
         .task(id: selection) {
             let key = selection
@@ -219,9 +215,9 @@ struct RoonCollections: View {
 
     private var emptyMessage: String {
         switch shelf {
-        case .favorites: "No favorite albums. Search for an album to add to Favorites."
-        case .listenLater: "Nothing waiting. Search for an album to add to Listen Later."
-        case .played: "Nothing marked played in Listen Later."
+        case .favorites: "No favorite albums yet. Use Search to add one."
+        case .listenLater: "No albums waiting. Use Search to add one."
+        case .played: "No albums marked as played."
         case .catalog: "No matches for “\(submitted)”. Try another title or artist."
         }
     }
@@ -254,7 +250,7 @@ struct RoonCollections: View {
                 guard selection == key, !Task.isCancelled, session.room?.id == room.id else { return }
                 guard !result.isEmpty else {
                     session.roonListenerID = ""
-                    throw DJError("Roon returned no listeners. Check your profiles in Roon.")
+                    throw DJError("No profiles found. Check your profiles in Roon.")
                 }
                 profiles = result
                 validated = key.connection
@@ -322,10 +318,10 @@ private struct LibraryItem: View {
         Form {
             Section {
                 CatalogLabel(record: record)
-                LabeledContent("Roon listener", value: listener.name ?? listener.id)
+                LabeledContent("Roon profile", value: listener.name ?? listener.id)
             }
             if !isCurrent {
-                Text("The room or listener changed. Open this item again in the library.")
+                Text("The room or profile changed. Reopen this item in Library.")
             } else if let reason = session.libraryStatus.reason {
                 Text(reason)
             } else {
@@ -334,7 +330,7 @@ private struct LibraryItem: View {
                 } else {
                     Section("Play in \(room.name)") {
                         Button("Play now", systemImage: "play.fill") { Task { await play(false) } }
-                        Button("Append to queue", systemImage: "text.append") { Task { await play(true) } }
+                        Button("Add to queue", systemImage: "text.append") { Task { await play(true) } }
                     }.disabled(!writable)
                 }
                 if let notice { Text(notice) }
@@ -342,7 +338,7 @@ private struct LibraryItem: View {
                 if loading { ProgressView(writing ? "Waiting for Roon…" : "Checking Roon…") }
                 if let favorite {
                     Section("Roon Favorites") {
-                        if banned { Text("Banned in Roon. Changing the favorite can clear this ban.") }
+                        if banned { Text("Banned in Roon. Changing its Favorites status can lift the ban.") }
                         if session.libraryStatus == .readOnly {
                             Text(favorite ? "In Favorites" : "Not in Favorites")
                         } else if favorite {
@@ -371,6 +367,7 @@ private struct LibraryItem: View {
                 Button("Refresh from Roon") { Task { await refresh() } }.disabled(loading)
             }
         }
+        .hiPhiSurface()
         .navigationTitle(record.kind == "album" ? "Album" : "Track")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(writing)

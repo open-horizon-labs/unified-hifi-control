@@ -60,7 +60,7 @@ struct DJProgram {
             artists.append(artist)
         }
         guard let terms = try? Self.searchTerms(artists) else {
-            throw DJError("Name an artist or play something first to give this room a starting point.")
+            throw DJError("Enter an artist or a song title to start the mix.")
         }
         return terms
     }
@@ -77,7 +77,7 @@ struct DJProgram {
             queries.append(text)
         }
         guard !queries.isEmpty else {
-            throw DJError("The DJ couldn't find a search term. Try naming an artist or style.")
+            throw DJError("Enter an artist or a song title.")
         }
         return queries
     }
@@ -109,7 +109,7 @@ struct DJProgram {
 
     /// Space out the selected catalog mix without adding unselected hits.
     func sequence(_ positions: [Int], from candidates: [DJTrack], horizon: Int) throws -> [DJTrack] {
-        guard horizon > 0 else { throw DJError("Choose a positive number of tracks.") }
+        guard horizon > 0 else { throw DJError("Choose at least one track.") }
         var seen = Set<Int>()
         var picks: [(track: DJTrack, artist: String)] = []
         for position in positions where position > 0 && position <= candidates.count && seen.insert(position).inserted {
@@ -117,7 +117,7 @@ struct DJProgram {
             picks.append((track, Self.key(track.artist)))
         }
         guard !picks.isEmpty else {
-            throw DJError("The DJ couldn't match that request to these tracks. Try another artist or style.")
+            throw DJError("No matching tracks. Try another artist or style.")
         }
         var last = current.map { Self.key($0.artist) }
         var previous: String?

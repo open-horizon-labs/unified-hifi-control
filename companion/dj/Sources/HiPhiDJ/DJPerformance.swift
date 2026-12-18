@@ -90,54 +90,53 @@ public final class DJPerformance {
         clearTrace()
         return run("Choosing music…") { [self] in
             DJTrace.record(previewOnly ? "Preview · \(room.name)" : "Request · \(room.name)", text)
+            // Detect edits made during interpretation too, not just while resolving a recording.
+            let needsPlayer = !previewOnly && DJChange.readOnlyIntent(text) == nil
+            let initial = needsPlayer ? try await DJLineup.read(room, player: player) : nil
             let fresh = try await director.plan(text, previous: plan?.brief, room: room, history: history, preferences: preferences)
             try Task.checkCancellation()
             if case .question = fresh.intent {
-                guard let track = room.current else { throw DJError("There’s no recording in this room to ask about.") }
-                activity = "Checking recording details…"
+                guard let track = room.current else { throw DJError("Play a track first, then ask about it.") }
+                activity = "Checking track details…"
                 let answer = try await director.ask(text, about: track, facts: await facts())
                 try Task.checkCancellation()
                 notice = answer
                 return
             }
-            let propose: Bool
-            let after: Bool
-            switch fresh.intent {
-            case .preview: propose = true; after = false
-            case .afterCurrent: propose = previewOnly; after = true
-            default: propose = previewOnly; after = false
-            }
-            if propose {
+            if previewOnly || fresh.intent == .preview {
                 let tracks = try await selections(fresh, in: room, history: history, player: player)
                 try Task.checkCancellation()
                 preview = tracks
                 return
             }
             // A redirect revokes outstanding programming even if no new match can be found.
-            let old = lease
             lease = nil
             plan = fresh
             played.removeAll()
-            let snapshot = try await DJLineup.read(room, player: player)
-            guard snapshot.samePlayer(room) else { throw DJError("The room changed while choosing music. Ask again.") }
-            guard !after || (room.playing && room.canQueue && snapshot.upcoming != nil) else {
-                throw DJError("Can’t verify what’s next in this room. Use Search to queue a track directly.")
+            guard let snapshot = initial, snapshot.samePlayer(room) else {
+                throw DJError("Playback changed. I left the queue alone.")
+            }
+            let after = fresh.intent == .afterCurrent || fresh.intent == .append
+            if after {
+                guard room.canQueue else { throw DJError("\(room.name) can’t queue music. Use Play now instead.") }
+                guard room.playing else { throw DJError("Resume playback in \(room.name) before adding music.") }
+                guard snapshot.upcoming != nil else {
+                    throw DJError("I can’t see the queue in \(room.name). Use Search to add a track.")
+                }
             }
             let first = try await opener(fresh, in: room, history: history, player: player, excluding: snapshot.upcoming ?? [])
             try Task.checkCancellation()
-            let start: @MainActor () async throws -> Void = { [weak self] in
-                guard let self else { return }
-                try await self.begin(fresh, first: first, after: after, snapshot: snapshot, history: history, player: player)
+            if fresh.intent == .afterCurrent, let next = snapshot.upcoming?.first {
+                let conflict = "“\(next.title)” is next in \(room.name). “\(first.title)” would go at the end."
+                confirmation = conflict
+                DJTrace.record("Next slot occupied", conflict)
+                pending = { [weak self] in
+                    guard let self else { return }
+                    try await self.begin(fresh, first: first, after: true, snapshot: snapshot, history: history, player: player)
+                }
+                return
             }
-            if after && snapshot.upcoming?.isEmpty == false {
-                confirmation = "Other music is already queued. Append \(first.title) after it in \(room.name)?"
-                pending = start
-            } else if !after && snapshot.needsPermission(replacing: old) {
-                let reason = snapshot.upcoming == nil ? "Can’t verify this queue." : "Other music is queued."
-                confirmation = "\(reason) Replace it with \(first.title) in \(room.name)?"
-                pending = start
-            } else { try await start() }
-            if let confirmation { DJTrace.record("Waiting for permission", confirmation) }
+            try await begin(fresh, first: first, after: after, snapshot: snapshot, history: history, player: player)
         }
     }
 
@@ -154,7 +153,7 @@ public final class DJPerformance {
                         excluding: [DJTrack] = []) async throws -> DJTrack {
         if plan.libraryDiscovery {
             guard let pick = try await libraryPick(plan, in: room, history: history, player: player, excluding: excluding) else {
-                throw DJError("No other playable tracks in this Roon library. Search for a song or add music in Roon.")
+                throw DJError("No other playable tracks matched. Try Search or change your request.")
             }
             return pick
         }
@@ -170,7 +169,10 @@ public final class DJPerformance {
                 if let hit = try await director.resolve(recording, for: plan, room: room, history: history, player: player) { return hit }
             }
         }
-        throw DJError("No matching recording found in \(room.name). Try another artist or title.")
+        if let named = plan.named {
+            throw DJError("I couldn’t find “\(named.title)” by \(named.artist) in \(room.name). Check the title or artist.")
+        }
+        throw DJError("I couldn’t find a match in \(room.name). Try an artist or a song title.")
     }
 
     private func selections(_ plan: DJPlan, in room: DJRoom, history: [DJEvent], player: any DJPlayer) async throws -> [DJTrack] {
@@ -202,19 +204,22 @@ public final class DJPerformance {
         activity = after ? "Queuing \(first.title)…" : "Starting \(first.title)…"
         let observed = try await snapshot.send(first, enqueue: after, player: player)
         try Task.checkCancellation()
-        played = [first]
+        // Appending to someone else's queue does not authorize future refills.
+        if after && snapshot.upcoming?.isEmpty == false && (fresh.intent == .afterCurrent || (fresh.count ?? 1) == 1) {
+            notice = "Added “\(first.title)” to the end of the queue."
+            return
+        }
         guard fresh.continuous || (fresh.count ?? 1) > 1 else { return }
         guard observed.room.canQueue, observed.upcoming != nil else {
-            notice = "Started \(first.title). This room can’t verify automatic queue updates."
+            notice = "Playing “\(first.title)”. I can’t check the queue here, so I won’t add more."
             return
         }
-        // Foreign rows are not ours even if the user agreed to append behind them.
-        if after && snapshot.upcoming?.isEmpty == false {
-            notice = "Queued \(first.title) after the existing music."
-            return
-        }
+        played = [first]
+        // Don't bring back the displaced queue in the next library draw.
+        if fresh.libraryDiscovery, let displaced = snapshot.upcoming { played += displaced }
         lease = observed
         try await extend(fresh, from: observed, history: history, player: player)
+        if !fresh.continuous && !Task.isCancelled { lease = nil }
     }
 
     private func extend(_ fresh: DJPlan, from start: DJLineup, history: [DJEvent], player: any DJSetPlayer) async throws {
@@ -248,7 +253,7 @@ public final class DJPerformance {
                     if played.count == fresh.count { break }
                 }
                 if before == played.count {
-                    notice = "No more matching recordings found. The existing queue will keep playing."
+                    notice = "No more matches. The rest of the queue stays as it is."
                     lease = nil
                     break
                 }
@@ -274,7 +279,7 @@ public final class DJPerformance {
                 let current = try await DJLineup.read(room, player: player)
                 guard current.continues(previous) else {
                     lease = nil
-                    notice = "Playback changed. DJ left the queue alone."
+                    notice = "Playback changed. I left the queue alone."
                     return
                 }
                 lease = current

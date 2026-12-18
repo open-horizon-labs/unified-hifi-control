@@ -136,11 +136,11 @@ fn details_view(zone: &Zone, native: Option<Value>) -> Result<Value> {
     view["track"] = track(zone);
     let reason = match native.filter(|data| !data.is_null()) {
         None if ZoneTarget::classify(&zone.zone_id) == ZoneTarget::Roon => {
-            "Roon didn’t return track details. Try again in a moment."
+            "No track details from Roon yet. Try again in a moment."
         }
-        None => "This player does not provide lyrics through Hi-Fi Control.",
+        None => "This player doesn’t share lyrics with HiPhi DJ.",
         Some(data) if !matches_native(song, &data) => {
-            "Roon couldn’t confirm this recording. Try again in a moment."
+            "I couldn’t match Roon’s details to this track. Try again in a moment."
         }
         Some(mut data) => {
             view["hasRoonDetails"] = true.into();
@@ -158,7 +158,7 @@ fn details_view(zone: &Zone, native: Option<Value>) -> Result<Value> {
             if !view["lyrics"].is_null() {
                 return Ok(view);
             }
-            "Roon did not return lyrics for this track."
+            "Roon didn’t send lyrics for this track."
         }
     };
     view["lyricsUnavailable"] = reason.into();
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(view["genres"], native["genres"]);
         assert_eq!(
             view["lyricsUnavailable"],
-            "Roon did not return lyrics for this track."
+            "Roon didn’t send lyrics for this track."
         );
         for (field, other) in [
             ("title", json!("Red")),
@@ -283,7 +283,7 @@ mod tests {
             assert_eq!(view["hasRoonDetails"], false);
             assert_eq!(
                 view["lyricsUnavailable"],
-                "Roon couldn’t confirm this recording. Try again in a moment."
+                "I couldn’t match Roon’s details to this track. Try again in a moment."
             );
         }
     }

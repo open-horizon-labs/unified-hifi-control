@@ -21,13 +21,13 @@ struct StandaloneView: View {
                     Section {
                         Label("Authorize in Roon", systemImage: "person.badge.key.fill")
                             .font(.headline)
-                        Text("In Roon, connect to **\(server)**. Open **Settings → Extensions** and select **Enable** beside **\(name)**.")
+                        Text("In Roon on **\(server)**, open **Settings → Extensions**. Tap **Enable** next to **\(name)**.")
                         Button("Request approval again") {
                             Task { await session.requestRoonApprovalAgain() }
                         }
                         .disabled(session.busy)
                     } footer: {
-                        Text("Not listed? Keep DJ open and check Roon on another device. Rooms appear here after approval.")
+                        Text("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
                     }
                 }
                 if let room = session.room {
@@ -44,7 +44,7 @@ struct StandaloneView: View {
                             if room.canSearch {
                                 DJDirection(session: session)
                             } else {
-                                Text("This player supports playback controls only. Pin another room to find music.")
+                                Text("You can control playback here. Pin another room to search for music.")
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                         }
@@ -95,13 +95,13 @@ struct StandaloneView: View {
                 if screen == .controls {
                     Section {
                         NavigationLink { ServerControls() } label: {
-                            Label("Open UHC server", systemImage: "server.rack")
+                            Label("Unified Hi-Fi Control", systemImage: "server.rack")
                         }
                     }
                 }
             }
             .contentMargins(.top, listening ? 4 : nil, for: .scrollContent)
-            .scrollContentBackground(listening ? .hidden : .visible)
+            .hiPhiSurface()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if listening, let room = session.room, room.canSearch {
                     DJRequestBar(session: session, discover: discover, focused: $composing).id(room.id)
@@ -119,7 +119,7 @@ struct StandaloneView: View {
                 session.presentPreview()
                 selection = .preview
             }
-            .navigationTitle(screen.rawValue)
+            .navigationTitle(screen == .dj && session.room == nil ? "HiPhi DJ" : screen.rawValue)
             .navigationBarTitleDisplayMode(session.room == nil ? .large : .inline)
             .toolbar {
                 if let room = session.room {
@@ -176,7 +176,7 @@ struct StandaloneView: View {
                 Label("Pinned room unavailable", systemImage: "pin.slash")
                 Text("Reconnect your player or pin another room.").foregroundStyle(.secondary)
             } else if session.rooms.isEmpty && !session.lanEnabled && !session.settings.roon {
-                Text("Connect your players over Wi-Fi, then pin a room to use it in DJ and Controls.")
+                Text("Connect a player on your Wi-Fi, then pin a room. DJ and Controls both use that room.")
             }
             ForEach(session.rooms) { room in
                 Button { session.select(room) } label: {
@@ -198,8 +198,8 @@ struct StandaloneView: View {
         } header: {
             if !session.rooms.isEmpty {
                 Text("Pin a room")
-            } else if session.roonConnection?.state != .authorizing {
-                Text("Where do you want to listen?")
+            } else if session.roonConnection?.state != .authorizing && session.lanEnabled {
+                Text("Rooms")
             }
         }
         .disabled(session.busy)
@@ -217,10 +217,10 @@ struct StandaloneView: View {
                 Text(issue)
             } else if session.roonConnection?.state == .connecting && !session.refreshingRooms {
                 Text("Connecting to Roon Server…")
-            } else if session.roonConnection?.state == .connected {
-                Text("Roon is authorized. No rooms yet? Check Settings → Audio in Roon.")
+            } else if session.roonConnection?.state == .connected && !session.rooms.contains(where: { $0.id.hasPrefix("roon:") }) {
+                Text("Roon is authorized. Enable a room in Roon under Settings → Audio.")
             } else if !session.lanEnabled && session.rooms.isEmpty {
-                Text("Roon, Lyrion, Music Assistant, HQPlayer, OpenHome and UPnP work without a separate UHC server.")
+                Text("Roon, Lyrion, Music Assistant, HQPlayer, OpenHome and UPnP connect directly.")
             }
         }
         .disabled(session.busy)
@@ -243,7 +243,7 @@ struct StandaloneView: View {
                     }
                 } footer: {
                     if mode == .mix {
-                        Text("Separate artists or titles with semicolons. Leave blank to use this room’s listening history.")
+                        Text("Separate names with semicolons, or leave this blank to mix from this room’s history.")
                     }
                 }
             }
@@ -251,6 +251,7 @@ struct StandaloneView: View {
             if let message = session.message { Text(message) }
             if mode != .library, !session.proposals.isEmpty { preview(room) }
         }
+        .hiPhiSurface()
         .navigationTitle(mode == .library ? "Library" : mode == .search ? "Search" : mode == .mix ? "Mix" : "Preview")
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -268,7 +269,7 @@ struct StandaloneView: View {
         return Section {
             if room.canQueue && tracks.count > 1 {
                 Button("Play set", systemImage: "play.fill") { Task { await session.play(tracks, enqueue: false) } }
-                Button("Append set to queue", systemImage: "text.append") { Task { await session.play(tracks, enqueue: true) } }
+                Button("Add set to queue", systemImage: "text.append") { Task { await session.play(tracks, enqueue: true) } }
             }
             ForEach(tracks.indices, id: \.self) { index in
                 let track = tracks[index]
@@ -279,7 +280,7 @@ struct StandaloneView: View {
                         Button("Play now", systemImage: "play.fill") { Task { await session.play([track], enqueue: false) } }
                         Button("Remove from preview", systemImage: "minus.circle") { session.remove(track) }
                         if room.canQueue {
-                            Button("Append to queue", systemImage: "text.append") { Task { await session.play([track], enqueue: true) } }
+                            Button("Add to queue", systemImage: "text.append") { Task { await session.play([track], enqueue: true) } }
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle").font(.title2).frame(minWidth: 44, minHeight: 44)
@@ -291,7 +292,7 @@ struct StandaloneView: View {
         } header: {
             Text("Preview for \(room.name) · \(tracks.count)")
         } footer: {
-            if !room.canQueue { Text("This room plays one selection at a time. Choose a track’s playback options to play it.") }
+            if !room.canQueue { Text("This room plays one track at a time. Choose Play now from the track menu.") }
         }
         .disabled(session.busy)
     }
@@ -337,9 +338,9 @@ struct MemoryView: View {
         List {
             Section {
                 if !session.memory.hasHistory {
-                    Text("No listening history yet. Play music in a connected room while Hi-Fi Control is open.")
+                    Text("Play music with HiPhi DJ open to see your history here.")
                 } else {
-                    Text("Your observations and feedback stay on this device. Player history is read from the room.").foregroundStyle(.secondary)
+                    Text("HiPhi DJ saves listening time and feedback on this device. It also shows history from your players.").foregroundStyle(.secondary)
                 }
             }
             if session.memory.hasHistory {
@@ -364,7 +365,7 @@ struct MemoryView: View {
             }
             let results = filtered
             if results.isEmpty && session.memory.hasHistory {
-                Text("No listening matches these filters.").foregroundStyle(.secondary)
+                Text("No tracks match these filters.").foregroundStyle(.secondary)
             }
             ForEach(results.reversed()) { event in
                 VStack(alignment: .leading, spacing: 6) {
@@ -383,26 +384,27 @@ struct MemoryView: View {
                         case .skip: Label("Skipped", systemImage: "forward.end.fill")
                         }
                     } else if event.source == .pastQueue {
-                        Text("Past queue · listening time unknown").font(.footnote)
+                        Text("From the queue · play time unknown").font(.footnote)
                     } else {
-                        Text("\(event.observedSeconds) seconds observed").font(.footnote)
+                        Text("Playback · \(event.observedSeconds) s").font(.footnote)
                     }
                 }
             }
             if session.memory.hasHistory {
                 Section {
-                    Button("Clear listening memory", role: .destructive) { confirming = true }
+                    Button("Clear history and feedback", role: .destructive) { confirming = true }
                         .disabled(session.busy)
                 }
             }
         }
-        .navigationTitle("Listening memory")
+        .hiPhiSurface()
+        .navigationTitle("Listening history")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Clear this device’s history and feedback?", isPresented: $confirming) {
             Button("Clear", role: .destructive, action: session.forgetHistory)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This won’t erase history from your players. It can reappear when you reconnect.")
+            Text("Your players keep their history. It can reappear when you reconnect.")
         }
     }
 }

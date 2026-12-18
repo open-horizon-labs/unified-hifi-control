@@ -8,7 +8,7 @@
 // Project Identity
 // ==========================================
 PRODUCT_NAME = AppleMusicIOSCompanionHost
-PRODUCT_DISPLAY_NAME = Hi-Fi Control
+PRODUCT_DISPLAY_NAME = HiPhi DJ
 PRODUCT_BUNDLE_IDENTIFIER = com.openhorizonlabs.uhc.companion
 DEVELOPMENT_TEAM = B69HKNTV5Q
 

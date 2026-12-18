@@ -1583,7 +1583,7 @@ impl RoonAdapter {
     pub(crate) fn for_phone(mut self) -> Self {
         self.identity = ExtensionIdentity {
             id: "com.openhorizonlabs.uhc.companion",
-            name: "Hi-Fi Control DJ (iOS)",
+            name: "HiPhi DJ (iOS)",
         };
         self.state_path = get_config_file_path("roon_phone_state.json");
         self

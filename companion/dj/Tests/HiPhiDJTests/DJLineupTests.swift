@@ -21,7 +21,6 @@ final class DJLineupTests: XCTestCase {
         player.tail = [edm]
         let foreign = try await DJLineup.read(player.room, player: player)
         XCTAssertFalse(foreign.continues(queued))
-        XCTAssertTrue(foreign.needsPermission(replacing: queued))
     }
 
     func testLateResultCannotDisplaceGuestQueueOrResumePausedPlayer() async throws {
@@ -50,7 +49,10 @@ final class DJLineupTests: XCTestCase {
         let player = RoomPlayer(edm)
         player.tail = nil
         let snapshot = try await DJLineup.read(player.room, player: player)
-        XCTAssertTrue(snapshot.needsPermission(replacing: nil))
+        do {
+            _ = try await snapshot.send(next, enqueue: true, player: player, timeout: .zero)
+            XCTFail("An unreadable queue must not authorize an automatic append")
+        } catch { XCTAssertTrue(player.writes.isEmpty) }
         player.acceptWithoutChange = true
         do {
             _ = try await snapshot.send(rock, enqueue: false, player: player, timeout: .zero)

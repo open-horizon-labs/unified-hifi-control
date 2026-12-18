@@ -17,7 +17,7 @@ func pairingRecoveryMessage(for error: Error) -> String? {
           detail.contains("pairing_failed") || detail.localizedCaseInsensitiveContains("pairing code")
     else { return nil }
 
-    return "That confirmation code has expired or was already used. Find UHC again to get a new code."
+    return "That code expired or was already used. Tap Find UHC for a new one."
 }
 
 private enum CompanionStage: Equatable {
@@ -73,7 +73,7 @@ private final class CompanionModel: ObservableObject {
         let alreadyPaired = installation.accessToken != nil
         isPaired = alreadyPaired
         stage = alreadyPaired ? .connected : .findUHC
-        message = alreadyPaired ? "Paired. Open this companion to connect to UHC." : nil
+        message = alreadyPaired ? "Reconnecting to UHC…" : nil
         if alreadyPaired { reconnect() }
     }
 
@@ -122,7 +122,7 @@ private final class CompanionModel: ObservableObject {
 
     func discover() {
         guard !bridgeID.isEmpty else {
-            message = "This companion needs to be restarted before it can pair."
+            message = "Reopen HiPhi DJ to pair with UHC."
             return
         }
         pairingCode = ""
@@ -133,7 +133,7 @@ private final class CompanionModel: ObservableObject {
         browser.onFailure = { [weak self] message in
             Task { @MainActor in
                 self?.stage = .findUHC
-                self?.message = "UHC was not found on this local network. Make sure it is running, then try again."
+                self?.message = "No UHC server found. Check that it’s running on this network."
             }
         }
         browser.onBaseURL = { [weak self] baseURL in
@@ -150,7 +150,7 @@ private final class CompanionModel: ObservableObject {
         browser.onFailure = { [weak self] _ in
             Task { @MainActor in
                 self?.isLive = false
-                self?.message = "Paired, but UHC was not found on this local network. It will reconnect when available."
+                self?.message = "Still paired. Waiting for UHC to rejoin this network."
             }
         }
         browser.onBaseURL = { [weak self] baseURL in
@@ -181,7 +181,7 @@ private final class CompanionModel: ObservableObject {
             } catch {
                 pairingCode = ""
                 stage = .findUHC
-                message = pairingRecoveryMessage(for: error) ?? "UHC was found, but it could not start pairing. Try again."
+                message = pairingRecoveryMessage(for: error) ?? "Couldn’t start pairing. Tap Find UHC to retry."
             }
         }
     }
@@ -207,7 +207,7 @@ private final class CompanionModel: ObservableObject {
             } catch {
                 pairingCode = ""
                 stage = .findUHC
-                message = pairingRecoveryMessage(for: error) ?? "Pairing could not be completed. Find UHC again to retry."
+                message = pairingRecoveryMessage(for: error) ?? "Couldn’t finish pairing. Tap Find UHC to retry."
             }
         }
     }
@@ -224,7 +224,7 @@ private final class CompanionModel: ObservableObject {
                     await MainActor.run {
                         self?.isLive = true
                         self?.outputLabel = outputLabel
-                        self?.message = "UHC is connected and controlling this companion."
+                        self?.message = "UHC can now control Apple Music on this device."
                     }
                 } catch {
                     if !Task.isCancelled {
@@ -240,7 +240,7 @@ private final class CompanionModel: ObservableObject {
                             } else {
                                 self?.isLive = false
                                 self?.outputLabel = nil
-                                self?.message = "Paired, but UHC is temporarily unavailable. It will keep trying while this app is open."
+                                self?.message = "Still paired. Keep HiPhi DJ open to reconnect."
                             }
                         }
                     }
@@ -286,7 +286,7 @@ private final class CompanionModel: ObservableObject {
             outputLabel = nil
             pairingCode = ""
             stage = .findUHC
-            message = "This iPhone was reset. If UHC still lists it, remove it there too."
+            message = "Pairing cleared here. If UHC still lists this device, remove it there too."
         }
     }
 
@@ -298,11 +298,18 @@ private final class CompanionModel: ObservableObject {
                 pairingCode = ""
                 stopPolling()
                 stage = .findUHC
-                message = "Pairing was removed. Find UHC to connect again."
+                message = "Disconnected from UHC."
             } catch {
-                message = "Couldn't reach UHC to remove the pairing. You can reset this iPhone instead."
+                message = "Couldn’t unpair with UHC. You can still clear the pairing on this device."
             }
         }
+    }
+}
+
+extension View {
+    func hiPhiSurface() -> some View {
+        scrollContentBackground(.hidden)
+            .background(Color("HiPhiCanvas").ignoresSafeArea())
     }
 }
 
@@ -322,6 +329,7 @@ public struct ContentView: View {
             settings
                 .tabItem { Label("Settings", systemImage: "gearshape") }
         }
+        .tint(Color.accentColor)
         .environmentObject(model)
         // Switching tabs is not a background transition. Both screens drive
         // one pinned room, one sampling loop and one volume batch.
@@ -362,12 +370,17 @@ public struct ContentView: View {
                     }
                     LabeledContent("AirPlay output") { AirPlayRoutePicker().frame(width: 44, height: 44) }
                 }
-                Section("DJ") {
+                Section {
                     NavigationLink("Listening preferences") { TasteView(session: session) }
-                    NavigationLink("Listening memory") { MemoryView(session: session) }
+                    NavigationLink("Listening history") { MemoryView(session: session) }
                     NavigationLink("DJ diagnostics") { DJDiagnostics(performance: session.performance) }
+                } header: {
+                    Text("DJ")
+                } footer: {
+                    Text("HiPhi DJ by Open Horizon Labs")
                 }
             }
+            .hiPhiSurface()
             .navigationTitle("Settings")
             .sheet(isPresented: $showingLAN) { LANSettingsView(session: session) }
         }
@@ -383,7 +396,7 @@ public struct ContentView: View {
                 }
                 if let issue = session.musicIssue { Text(issue).foregroundStyle(.secondary) }
             } footer: {
-                Text("Use the Music app as a player in DJ and Controls. This doesn’t change your other rooms or disconnect a paired server.")
+                Text("Use Apple Music as a room in DJ and Controls. This setting only affects this device.")
             }
             .disabled(session.busy)
 
@@ -400,9 +413,9 @@ public struct ContentView: View {
                     Section {
                         Button("Find UHC", action: model.discover)
                     } header: {
-                        Text("Share with a UHC server")
+                        Text("Unified Hi-Fi Control (UHC)")
                     } footer: {
-                        Text("Pair only if you want other controllers to play music on this device.")
+                        Text("Pair with your server to let other controllers play music on this device.")
                     }
                 case .findingUHC:
                     Section {
@@ -413,7 +426,7 @@ public struct ContentView: View {
                     }
                 case .confirmCode:
                     Section {
-                        Text("Make sure UHC shows this same code.")
+                        Text("Check the code on your UHC server before pairing.")
                             .foregroundStyle(.secondary)
                         Text(model.pairingCode)
                             .font(.system(.largeTitle, design: .monospaced).weight(.semibold))
@@ -430,7 +443,7 @@ public struct ContentView: View {
                 case .connected:
                     Section("Shared with UHC") {
                         Label(
-                            model.isLive ? "UHC live" : "Paired · waiting for UHC",
+                            model.isLive ? "Connected" : "Waiting for UHC",
                             systemImage: model.isLive ? "dot.radiowaves.left.and.right" : "clock"
                         )
                         .foregroundStyle(model.isLive ? .green : .secondary)
@@ -442,18 +455,19 @@ public struct ContentView: View {
                         }
                     }
                     Section {
-                        Button("Disconnect from UHC", role: .destructive, action: model.revoke)
+                        Button("Unpair from UHC", role: .destructive, action: model.revoke)
                     } footer: {
-                        Text("Tells UHC to forget this iPhone.")
+                        Text("Removes the pairing here and on the server.")
                     }
                     Section {
-                        Button("Reset this iPhone", role: .destructive, action: model.resetThisDevice)
+                        Button("Clear pairing on this device", role: .destructive, action: model.resetThisDevice)
                     } footer: {
-                        Text("Clears pairing on this iPhone only, without contacting UHC. Use this if UHC is unreachable or has already forgotten this device.")
+                        Text("Use this if you can’t reach UHC. The server keeps its copy of the pairing.")
                     }
                 }
             }
         }
+        .hiPhiSurface()
         .navigationTitle("Music on this device")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -476,9 +490,9 @@ struct ServerControls: View {
                     .background(chromeColor.ignoresSafeArea(edges: .top))
             } else {
                 ContentUnavailableView {
-                    Label("UHC server", systemImage: "server.rack")
+                    Label("Unified Hi-Fi Control", systemImage: "server.rack")
                 } description: {
-                    Text(model.discoveryIssue ?? "Find a server to manage its rooms and settings. Local players don’t need one.")
+                    Text(model.discoveryIssue ?? "Find your UHC server to manage its rooms and settings. Local playback works without one.")
                 } actions: {
                     Button(model.isFindingServer ? "Searching…" : "Find UHC") {
                         model.findServerForControls()

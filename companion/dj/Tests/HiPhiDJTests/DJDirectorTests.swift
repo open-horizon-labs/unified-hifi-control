@@ -71,6 +71,16 @@ final class DJDirectorTests: XCTestCase {
         }
     }
 
+    func testPresetsDoNotAskTheModelWhetherToPlay() async throws {
+        let dj = LocalDJ(direct: { _ in XCTFail("Unexpected interpretation"); return DJChange(intent: .question) },
+                         suggest: { _, _ in [self.opener] })
+        for cue in ["Not this", "Surprise me"] {
+            let plan = try await dj.plan(cue, previous: nil, room: room(now), history: [], preferences: "")
+            XCTAssertEqual(plan.intent, .play)
+            XCTAssertEqual(plan.recordings, [opener])
+        }
+    }
+
     func testSteeringAndFiniteRunDoNotRequireGeneratingTheSetUpFront() async throws {
         var calls = [Bool]()
         let other = DJRecording(title: "B", artist: "Another")

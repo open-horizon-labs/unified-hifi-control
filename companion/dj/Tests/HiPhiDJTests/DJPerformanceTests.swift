@@ -24,14 +24,13 @@ final class DJPerformanceTests: XCTestCase {
         XCTAssertEqual(player.queue.last?.artist, "Guest")
     }
 
-    func testCorrectionReplacesOnlyOurOwnSetAndNoMusicForQuestionsOrPreviews() async {
+    func testPlayNowTakesOverExistingQueueButQuestionsAndPreviewsNeverWrite() async {
         let player = PerformanceRig()
         let set = DJPerformance(director: player)
         player.queue = [player.foreign]
         await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
-        XCTAssertTrue(player.log.isEmpty)
-        XCTAssertNotNil(set.confirmation)
-        await set.accept()?.value
+        XCTAssertNil(set.confirmation)
+        XCTAssertEqual(player.log, ["play Lonely Boy", "choose more", "queue Tick Tick Boom"])
         XCTAssertEqual(player.current.title, rock.title)
         let before = player.log
         await set.request("Who produced this?", in: player.room, history: [], preferences: "", player: player).value
@@ -122,11 +121,8 @@ final class DJPerformanceTests: XCTestCase {
         let set = DJPerformance(model: model)
         player.queue = [player.foreign]
         await set.request("Surprise me", in: player.room, history: history, preferences: "", player: player).value
-        XCTAssertTrue(player.log.isEmpty)
-        XCTAssertTrue(set.confirmation?.contains("Fresh") == true)
-        XCTAssertEqual(player.offsets, [nil, 0])
-        player.pages.removeFirst()
-        await set.accept()?.value
+        XCTAssertNil(set.confirmation)
+        XCTAssertEqual(player.offsets, [nil, 0, nil, 0])
         XCTAssertEqual(player.log, ["play Fresh", "queue Again"])
         XCTAssertTrue(set.active)
         XCTAssertEqual(set.next?.title, "Again")
@@ -191,6 +187,105 @@ final class DJPerformanceTests: XCTestCase {
         XCTAssertFalse(set.trace.report.contains("No other playable tracks"))
     }
 
+    func testSurpriseStartsFromPausedWithExistingQueueWithoutRevealingThePickFirst() async {
+        let player = PerformanceRig()
+        player.playing = false
+        player.queue = [player.foreign]
+        let pick = DJTrack(id: "roon:den|Georgia", title: "Georgia Blues", artist: "Band", kind: "track")
+        player.pages = [DJDiscoveryPage(offset: 0, total: 1, consumed: 1, tracks: [pick])]
+        let set = DJPerformance(model: LocalDJ())
+        await set.request("Surprise me", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertNil(set.confirmation)
+        XCTAssertEqual(player.log, ["play Georgia Blues"])
+        XCTAssertEqual(player.current, pick)
+        XCTAssertTrue(player.playing)
+        XCTAssertTrue(player.queue.isEmpty)
+        XCTAssertTrue(set.trace.report.contains("Playback confirmed"))
+    }
+
+    func testQueueEditedDuringInterpretationIsNotTheQueueTheListenerReplaced() async {
+        let player = PerformanceRig()
+        let guest = DJTrack(id: "guest", title: "Late arrival", artist: "Friend")
+        let model = LocalDJ(direct: { _ in
+            player.queue.append(guest)
+            return DJChange(direction: "Rock", count: 1)
+        }, suggest: { _, _ in [self.rock] })
+        player.catalog = [DJTrack(id: "real", title: rock.title, artist: rock.artist)]
+        let set = DJPerformance(model: model)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertEqual(player.queue, [guest])
+        XCTAssertNil(set.confirmation)
+        XCTAssertNotNil(set.notice)
+    }
+
+    func testMoreLikeThisKeepsPlayingAndAddsToTheQueueWithoutNegotiating() async {
+        let player = PerformanceRig()
+        let anchor = player.current
+        player.queue = [player.foreign]
+        let model = LocalDJ(direct: { _ in XCTFail("The button already specifies the action"); return DJChange() },
+                            suggest: { _, _ in [self.rock] })
+        player.catalog = [DJTrack(id: "real", title: rock.title, artist: rock.artist)]
+        let set = DJPerformance(model: model)
+        await set.request("More like this", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.current, anchor)
+        XCTAssertEqual(player.queue.map(\.title), [player.foreign.title, rock.title])
+        XCTAssertNil(set.confirmation)
+        XCTAssertEqual(player.log, ["queue Lonely Boy"])
+        XCTAssertFalse(set.active)
+    }
+
+    func testExplicitQueueAddsRequestedSongsWithoutTakingOverTheRoom() async {
+        let player = PerformanceRig()
+        let anchor = player.current
+        let second = DJRecording(title: "Tick Tick Boom", artist: "The Hives")
+        let model = LocalDJ(direct: { _ in DJChange(intent: .play, direction: "Rock", count: 2) },
+                            suggest: { _, first in first ? [self.rock] : [second] })
+        player.catalog = [DJTrack(id: "first", title: rock.title, artist: rock.artist),
+                          DJTrack(id: "second", title: second.title, artist: second.artist)]
+        player.queue = [player.foreign]
+        let set = DJPerformance(model: model)
+        await set.request("Queue two rock songs", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.current, anchor)
+        XCTAssertEqual(player.queue.map(\.title), [player.foreign.title, rock.title, second.title])
+        XCTAssertNil(set.confirmation)
+        XCTAssertFalse(set.active)
+    }
+
+    func testAfterCurrentCannotSilentlyBecomeAppendBehindAnotherTrack() async {
+        let player = PerformanceRig()
+        let anchor = player.current
+        let model = LocalDJ(direct: { _ in DJChange(direction: "Rock", count: 1) },
+                            suggest: { _, _ in [self.rock] })
+        player.catalog = [DJTrack(id: "real", title: rock.title, artist: rock.artist)]
+        player.queue = [DJTrack(id: "trio", title: "Winter", artist: "The Studio Trio")]
+        let set = DJPerformance(model: model)
+        await set.request("After this, rock", in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertTrue(set.confirmation?.contains("Winter") == true)
+        XCTAssertTrue(set.confirmation?.contains(rock.title) == true)
+        player.queue.removeAll()
+        await set.accept()?.value
+        XCTAssertTrue(player.log.isEmpty)
+        XCTAssertNotNil(set.notice)
+        player.queue = [player.foreign]
+        await set.request("After this, rock", in: player.room, history: [], preferences: "", player: player).value
+        await set.accept()?.value
+        XCTAssertEqual(player.current, anchor)
+        XCTAssertEqual(player.queue.map(\.title), [player.foreign.title, rock.title])
+        XCTAssertFalse(set.active)
+    }
+
+    func testDirectPlayWithUnobservableQueueNeverGrantsAutomaticFollowups() async {
+        let player = PerformanceRig()
+        player.readable = false
+        let set = DJPerformance(director: player)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy"])
+        XCTAssertNil(set.confirmation)
+        XCTAssertFalse(set.active)
+    }
+
     func testUnresolvableTrackNeverSubstitutesFirstSearchHitOrRepeatsWrite() async {
         let player = PerformanceRig()
         let set = DJPerformance(director: player)
@@ -231,6 +326,8 @@ final class DJPerformanceTests: XCTestCase {
     let foreign = DJTrack(id: "guest", title: "Other", artist: "Guest")
     var current = DJTrack(id: "", title: "Bromley", artist: "Joy Orbison / Overmono")
     var queue = [DJTrack]()
+    var playing = true
+    var readable = true
     var log = [String]()
     var startSearch: (() -> Void)?
     var searchContinuation: CheckedContinuation<Void, Never>?
@@ -238,14 +335,14 @@ final class DJPerformanceTests: XCTestCase {
     var unavailable = false
     var catalog: [DJTrack] = []
     var room: DJRoom {
-        DJRoom(id: "roon:den", name: "Den", provider: "roon", playing: true, current: current,
+        DJRoom(id: "roon:den", name: "Den", provider: "roon", playing: playing, current: current,
                volume: nil, canReadQueue: true, canSearch: true, canQueue: true)
     }
     func rooms() async throws -> [DJRoom] { [room] }
-    func upcoming(in room: DJRoom) async throws -> [DJTrack]? { queue }
+    func upcoming(in room: DJRoom) async throws -> [DJTrack]? { readable ? queue : nil }
     func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool) async throws {
         log.append((enqueue ? "queue " : "play ") + track.title)
-        if enqueue { queue.append(track) } else { current = track; queue = [] }
+        if enqueue { queue.append(track) } else { current = track; queue = []; playing = true }
     }
     func control(_ action: DJAction, in room: DJRoom) async throws { XCTFail() }
     func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] { catalog }

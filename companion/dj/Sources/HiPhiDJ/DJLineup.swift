@@ -62,18 +62,13 @@ public struct DJLineup: Sendable {
         return Self.matches(current, prior[i]) && prior.suffix(upcoming.count).elementsEqual(upcoming, by: Self.matches)
     }
 
-    public func needsPermission(replacing previous: DJLineup?) -> Bool {
-        if let previous, continues(previous) { return false }
-        return upcoming?.isEmpty != true
-    }
-
     @MainActor public static func read(_ room: DJRoom, player: any DJSetPlayer) async throws -> DJLineup {
         try Task.checkCancellation()
         guard let actual = try await player.rooms().first(where: { $0.id == room.id }) else {
             throw DJError("\(room.name) is no longer connected. Refresh rooms and try again.")
         }
         guard room.outputID == actual.outputID else {
-            throw DJError("The output in \(room.name) changed. Check the room before continuing.")
+            throw DJError("The speaker in \(room.name) changed. Check the room and try again.")
         }
         let upcoming = try await player.upcoming(in: actual)
         try Task.checkCancellation()
@@ -86,7 +81,7 @@ public struct DJLineup: Sendable {
         let before = try await Self.read(room, player: player)
         guard unchanged(before), !track.id.isEmpty,
               !enqueue || (room.playing && room.canQueue && upcoming != nil) else {
-            throw DJError("Playback or the queue changed. Check the room before continuing.")
+            throw DJError("Playback or the queue changed in \(room.name). I didn’t send “\(track.title)”.")
         }
         try Task.checkCancellation()
         DJTrace.record(enqueue ? "Queue request" : "Play request", "\(track.title) — \(track.artist) in \(room.name)")

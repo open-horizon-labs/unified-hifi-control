@@ -25,7 +25,7 @@ extension DJSelection {
             try Task.checkCancellation()
             let page = try await player.discovery(in: room, offset: offset)
             try Task.checkCancellation()
-            DJTrace.record("Roon library", "\(page.tracks.count) playable tracks at offset \(page.offset) of \(page.total).")
+            DJTrace.record("Roon library", "Tracks returned: \(page.tracks.count) · catalog size: \(page.total) · offset: \(page.offset)")
             guard page.total > 0, page.consumed > 0 else { return nil }
             var fresh = [DJTrack]()
             var familiar = [DJTrack]()
@@ -43,7 +43,7 @@ extension DJSelection {
                 }
             }
             let pool = (fresh.isEmpty ? familiar : fresh).shuffled()
-            DJTrace.record("Selection", "\(fresh.count) unheard, \(familiar.count) familiar, \(page.tracks.count - fresh.count - familiar.count) excluded by playback, history, or the request.")
+            DJTrace.record("Selection", "Outside history: \(fresh.count) · in history: \(familiar.count) · excluded: \(page.tracks.count - fresh.count - familiar.count)")
             if let first = pool.first {
                 var candidates = pool[...]
                 while candidates.count > 1 {
@@ -63,7 +63,7 @@ extension DJSelection {
                         return choice
                     } catch is ContextOverflow {
                         candidates = candidates.prefix(candidates.count / 2)
-                        DJTrace.record("Context full", "Retrying with \(candidates.count) shuffled tracks.")
+                        DJTrace.record("Model context full", "Shorter list: \(candidates.count)")
                     } catch let error as DJError {
                         DJTrace.record("Library shuffle", error.localizedDescription)
                         break

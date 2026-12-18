@@ -87,5 +87,5 @@ import AppleMusicIOSCompanion
         #"{\"error\":\"pairing code is unknown or already used\",\"code\":\"pairing_failed\"}"#
     )
 
-    #expect(pairingRecoveryMessage(for: error) == "That confirmation code has expired or was already used. Find UHC again to get a new code.")
+    #expect(pairingRecoveryMessage(for: error) == "That code expired or was already used. Tap Find UHC for a new one.")
 }

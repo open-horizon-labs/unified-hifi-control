@@ -28,18 +28,19 @@ struct AmplifierView: View {
                         Button("Unlink amplifier", role: .destructive) { Task { await session.link(nil) } }
                     }
                 } header: { Text(room.name) } footer: {
-                    Text("Linking sends volume controls to the amplifier. It does not change inputs. Amplifier support is experimental.")
+                    Text("Link an amplifier to control its volume from this room. The input won’t change. Amplifier support is experimental.")
                 }
                 if let error = session.message { Text(error) }
                 if session.busy { ProgressView() }
             } else { Text("The pinned room is unavailable.") }
         }
         .disabled(session.busy)
+        .hiPhiSurface()
         .navigationTitle("Amplifier")
         .task { await session.loadAmplifiers() }
         .refreshable { await session.loadAmplifiers() }
-        .confirmationDialog("Change the volume destination?", isPresented: Binding(
-            get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { device in
+        .confirmationDialog("Control amplifier volume from this room?", isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible, presenting: pending) { device in
                 Button("Link \(device.name)") { Task { await session.link(device.id) } }
             }
     }

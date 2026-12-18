@@ -13,6 +13,7 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
     private var subscription: String?
     private var volume = 32.0
     private var paused = false
+    private var songs = ["Spring", "Winter"]
 
     private let cover: Data?
     private let pause: XCTestExpectation?
@@ -56,10 +57,10 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
         return #"""
         {"zones":[{"zone_id":"studio-1","display_name":"Study","state":"\#(paused ? "paused" : "playing")",
          "is_next_allowed":true,"is_previous_allowed":true,"is_pause_allowed":\#(!paused),
-         "is_play_allowed":\#(paused),"is_seek_allowed":true,"queue_items_remaining":2,"queue_time_remaining":250,
+         "is_play_allowed":\#(paused),"is_seek_allowed":true,"queue_items_remaining":\#(songs.count),"queue_time_remaining":250,
          "now_playing":{"image_key":"seasons","length":231,"seek_position":71,
-           "one_line":{"line1":"Spring"},"two_line":{"line1":"Spring","line2":"The Studio Trio"},
-           "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
+           "one_line":{"line1":"\#(songs[0])"},"two_line":{"line1":"\#(songs[0])","line2":"The Studio Trio"},
+           "three_line":{"line1":"\#(songs[0])","line2":"The Studio Trio","line3":"Seasons"}},
          "settings":{"loop":"disabled","shuffle":false,"auto_radio":false},
          "outputs":[{"output_id":"a","zone_id":"studio-1","can_group_with_output_ids":[],
           "display_name":"Study","source_controls":null,
@@ -96,25 +97,33 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
                 subscription = id
                 response = ("CONTINUE Subscribed", snapshot)
             case "MOO/1 REQUEST com.roonlabs.transport:2/subscribe_queue":
-                response = ("CONTINUE Subscribed", #"""
-                    {"items":[{"queue_item_id":1,"length":231,"one_line":{"line1":"Spring"},
-                      "two_line":{"line1":"Spring","line2":"The Studio Trio"},
-                      "three_line":{"line1":"Spring","line2":"The Studio Trio","line3":"Seasons"}},
-                     {"queue_item_id":2,"length":210,"one_line":{"line1":"Winter"},
-                      "two_line":{"line1":"Winter","line2":"The Studio Trio"},
-                      "three_line":{"line1":"Winter","line2":"The Studio Trio","line3":"Seasons"}}]}
-                    """#)
+                let items = songs.enumerated().map { index, title in
+                    #"""
+                    {"queue_item_id":\#(index + 1),"length":\#(index == 0 ? 231 : 210),"one_line":{"line1":"\#(title)"},
+                     "two_line":{"line1":"\#(title)","line2":"The Studio Trio"},
+                     "three_line":{"line1":"\#(title)","line2":"The Studio Trio","line3":"Seasons"}}
+                    """#
+                }
+                response = ("CONTINUE Subscribed", #"{"items":[\#(items.joined(separator: ","))]}"#)
             case "MOO/1 REQUEST com.roonlabs.transport:2/unsubscribe_queue":
                 response = ("COMPLETE Unsubscribed", "{}")
             case "MOO/1 REQUEST com.roonlabs.browse:1/browse":
                 let body = header.last ?? ""
-                browseLevel = body.contains("tracks-key") ? 2 : body.contains("library-key") ? 1 : 0
-                response = ("COMPLETE Success", #"{"action":"list","list":{"level":\#(browseLevel),"count":1,"title":"Music"}}"#)
+                if body.contains("play-key"), body.contains("studio-1") {
+                    songs = ["Autumn"]
+                    paused = false
+                    publish(connection)
+                    response = ("COMPLETE Success", #"{"action":"none"}"#)
+                } else {
+                    browseLevel = body.contains("song-key") ? 3 : body.contains("tracks-key") ? 2 : body.contains("library-key") ? 1 : 0
+                    response = ("COMPLETE Success", #"{"action":"list","list":{"level":\#(browseLevel),"count":1,"title":"Music"}}"#)
+                }
             case "MOO/1 REQUEST com.roonlabs.browse:1/load":
                 let item = [
                     #"{"title":"Library","item_key":"library-key","hint":"list"}"#,
                     #"{"title":"Tracks","item_key":"tracks-key","hint":"list"}"#,
-                    #"{"title":"Autumn","subtitle":"The Studio Trio, Composer","item_key":"song-key","hint":"action_list"}"#
+                    #"{"title":"Autumn","subtitle":"The Studio Trio, Composer","item_key":"song-key","hint":"action_list"}"#,
+                    #"{"title":"Play Now","item_key":"play-key","hint":"action"}"#
                 ][browseLevel]
                 response = ("COMPLETE Success", #"{"offset":0,"list":{"level":\#(browseLevel),"count":1,"title":"Music"},"items":[\#(item)]}"#)
             case "MOO/1 REQUEST com.roonlabs.transport:2/control":
@@ -304,16 +313,18 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         app.buttons["Clear request"].tap()
         XCTAssertTrue(app.buttons["Dictate request"].waitForExistence(timeout: 5))
         app.buttons["Surprise me"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["Continue"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["Continue"].exists)
+        XCTAssertFalse(app.buttons["Add to end"].exists)
+        capture("DJ surprise playback")
         app.buttons["Settings"].firstMatch.tap()
         app.buttons["DJ diagnostics"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["Waiting for permission"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Playback confirmed"].waitForExistence(timeout: 6))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn'")).firstMatch.exists)
         capture("DJ diagnostics")
         app.buttons["Clear diagnostics"].tap()
         XCTAssertTrue(app.staticTexts["No DJ request yet"].waitForExistence(timeout: 5))
         app.buttons["DJ"].firstMatch.tap()
-        app.buttons["Cancel"].firstMatch.tap()
         app.buttons["Search music"].firstMatch.tap()
         XCTAssertTrue(app.textFields["Search catalog"].waitForExistence(timeout: 4))
         app.navigationBars.buttons.firstMatch.tap()
@@ -340,7 +351,7 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         let retry = app.buttons["Request approval again"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@ AND label CONTAINS %@",
-            "Studio Server", "Settings → Extensions", "Hi-Fi Control DJ (iOS)")).firstMatch.exists)
+            "Studio Server", "Settings → Extensions", "HiPhi DJ (iOS)")).firstMatch.exists)
         let result = XCTAttachment(screenshot: app.screenshot())
         result.name = "Authorize in Roon"
         result.lifetime = .keepAlways

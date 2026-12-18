@@ -41,7 +41,7 @@ struct LANSettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    Text("Allow local network access to find and control players on your Wi-Fi.")
+                    Text("Allow Local Network access so HiPhi DJ can find your players.")
                         .foregroundStyle(.secondary)
                 }
                 Section {
@@ -63,9 +63,11 @@ struct LANSettingsView: View {
                     }
                 } footer: {
                     if draft.roon {
-                        let discovery = manualRoon ? "" : "Hi-Fi Control will find Roon Server on your network. "
-                        let detail = collections ? " Roon library adds track details and lyrics when available. Select a listener to edit Favorites and Listen Later." : ""
-                        Text("\(discovery)After connecting, approve this device in Roon under Settings → Extensions.\(detail)")
+                        if !manualRoon { Text("HiPhi DJ finds Roon Server on your Wi-Fi.") }
+                        Text("In Roon, go to Settings → Extensions and enable HiPhi DJ (iOS).")
+                        if collections {
+                            Text("Roon library adds track details and available lyrics. Choose a profile to edit Favorites and Listen Later.")
+                        }
                     }
                 }
                 Section {
@@ -76,7 +78,7 @@ struct LANSettingsView: View {
                         SecureField("Password", text: $draft.lmsPassword).textContentType(.password)
                     }
                 } footer: {
-                    if draft.lms { Text("Enter credentials only if your server requires them. Use a trusted network.") }
+                    if draft.lms { Text("Enter a username and password only if your server requires them. Use a trusted network.") }
                 }
                 Section {
                     Toggle("Music Assistant", isOn: $draft.musicAssistant)
@@ -87,7 +89,7 @@ struct LANSettingsView: View {
                     }
                 } footer: {
                     if draft.musicAssistant && !draft.maTLS {
-                        Text("Without TLS, the token travels unencrypted. Only connect on a trusted network.")
+                        Text("With TLS off, anyone who can read your network traffic can see the token. Use a trusted network.")
                     }
                 }
                 Section {
@@ -96,8 +98,6 @@ struct LANSettingsView: View {
                     Toggle("Amplifiers", isOn: $draft.devices)
                 } header: {
                     Text("Network discovery")
-                } footer: {
-                    Text("Discovery may be unavailable on this device or network.")
                 }
                 Section {
                     Toggle("HQPlayer", isOn: $draft.hqplayer)
@@ -114,6 +114,7 @@ struct LANSettingsView: View {
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .scrollDismissesKeyboard(.interactively)
+            .hiPhiSurface()
             .navigationTitle("Local network")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -163,7 +164,7 @@ struct LANSettingsView: View {
         do {
             let servers = try await session.lan.discoverRoon()
             guard let first = servers.first else {
-                connectionError = "No Roon Server found. Check Wi-Fi and Local Network access, or enter its IP address manually."
+                connectionError = "No Roon Server found. Check Wi-Fi and Local Network access, or enter the server’s IP address."
                 return
             }
             if servers.count == 1 && (draft.roonServerID == nil || draft.roonServerID == first.id) {

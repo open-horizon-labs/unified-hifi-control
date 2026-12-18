@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DJIntent: String, Sendable {
-    case play, preview, afterCurrent, question
+    case play, preview, afterCurrent, append, question
 }
 
 public struct DJRecording: Equatable, Codable, Sendable {

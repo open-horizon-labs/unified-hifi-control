@@ -88,7 +88,7 @@ async fn query(
         }
         ensure!(
             sent,
-            "Allow Local Network access for Hi-Fi Control in Settings, then try again."
+            "In Settings, allow HiPhi DJ to access your local network. Then try again."
         );
         tokio::time::sleep(Duration::from_millis(650)).await;
         Ok(())

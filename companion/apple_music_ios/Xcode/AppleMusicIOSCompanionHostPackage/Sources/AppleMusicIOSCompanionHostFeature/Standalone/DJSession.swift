@@ -150,7 +150,7 @@ final class DJSession: ObservableObject {
             guard generation == revision else { return }
             switch status {
             case .offline:
-                roomNotice = "Couldn’t reach Roon Server. Check that it’s running and on the same network, then refresh again."
+                roomNotice = "Couldn’t reach Roon Server. Check that it’s running on this network, then refresh rooms."
             case .authorizing:
                 break // The live registration state drives the approval instructions.
             case .updated:
@@ -159,9 +159,9 @@ final class DJSession: ObservableObject {
         }
         guard message == nil, roomNotice == nil, !Task.isCancelled else { return }
         if receivedSnapshot && !rooms.contains(where: { $0.id.hasPrefix("roon:") }) {
-            roomNotice = "Roon Server returned no rooms. Check Settings → Audio in Roon."
+            roomNotice = "No Roon rooms found. Check Settings → Audio in Roon."
         } else if receivedSnapshot || !settings.roon {
-            message = rooms.isEmpty ? "No rooms found. Check your local players." : "Rooms refreshed."
+            message = rooms.isEmpty ? "No rooms found. Check your players and Wi-Fi." : nil
         }
     }
 
@@ -411,7 +411,7 @@ final class DJSession: ObservableObject {
             } else { picks = try await engine.search(query, in: room) }
             guard revision == generation, self.room?.id == room.id else { return }
             proposals = picks
-            if picks.isEmpty { message = "No playable matches in \(room.name). Try another search." }
+            if picks.isEmpty { message = "No matches in \(room.name). Try another title or artist." }
         }
     }
 
@@ -441,7 +441,7 @@ final class DJSession: ObservableObject {
                     try await engine.play(track, in: room, enqueue: enqueue || sent > 0)
                     sent += 1
                 }
-                message = "Sent \(sent) \(sent == 1 ? "selection" : "selections") to \(room.name)."
+                message = "Sent \(sent) \(sent == 1 ? "track" : "tracks") to \(room.name)."
             } catch {
                 if sent == 0 { throw error }
                 message = "Sent \(sent) of \(tracks.count). Check the queue before retrying. \(error.localizedDescription)"
@@ -498,7 +498,11 @@ final class DJSession: ObservableObject {
     func rate(_ feedback: DJFeedback) {
         guard let room, let current = room.current else { return }
         memory.rate(feedback, track: current, roomID: room.id)
-        message = "Saved DJ feedback for \(current.title)."
+        switch feedback {
+        case .like: message = "Liked “\(current.title)”."
+        case .dislike: message = "Disliked “\(current.title)”."
+        case .skip: message = "Marked “\(current.title)” as skipped."
+        }
         saveMemory()
     }
 
@@ -515,6 +519,6 @@ final class DJSession: ObservableObject {
         do {
             try JSONEncoder().encode(history).write(to: historyURL, options: [.atomic, .completeFileProtection])
             lastSave = Date()
-        } catch { message = "Couldn’t save listening memory. \(error.localizedDescription)" }
+        } catch { message = "Couldn’t save listening history. \(error.localizedDescription)" }
     }
 }

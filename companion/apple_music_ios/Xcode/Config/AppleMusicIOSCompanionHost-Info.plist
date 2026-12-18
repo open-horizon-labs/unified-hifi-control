@@ -7,17 +7,17 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Record a music request only when you tap the microphone.</string>
+	<string>Tap the microphone to dictate a music request.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Transcribe your request on this device so you can review it before sending.</string>
+	<string>HiPhi DJ transcribes your request on this device. You can edit it before sending.</string>
 	<key>NSAppleMusicUsageDescription</key>
-	<string>Search Apple Music, play your selections and add songs to your queue on this iPhone.</string>
+	<string>Search Apple Music, play songs and add them to the queue on this device.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_uhc._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Find and control your music players, amplifiers and optional UHC bridge on this network.</string>
+	<string>Find and control music players, amplifiers and Hi-Fi Control servers on your network.</string>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

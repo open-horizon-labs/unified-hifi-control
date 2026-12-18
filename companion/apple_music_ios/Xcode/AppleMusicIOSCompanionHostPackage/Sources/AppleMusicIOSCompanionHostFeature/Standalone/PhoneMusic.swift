@@ -39,7 +39,7 @@ final class PhoneMusic: DJSetPlayer {
         } else {
             current = nil
         }
-        return [DJRoom(id: Self.roomID, name: "This iPhone", provider: "Apple Music",
+        return [DJRoom(id: Self.roomID, name: "This device", provider: "Apple Music",
                        playing: player.state.playbackStatus == .playing, current: current,
                        volume: nil, seekPosition: player.playbackTime.isFinite ? player.playbackTime : nil,
                        canSeek: current?.duration != nil, canSearch: true, canQueue: true)]
@@ -115,16 +115,16 @@ final class PhoneMusic: DJSetPlayer {
 
     private func requireRoom(_ room: DJRoom) throws {
         try Task.checkCancellation()
-        guard room.id == Self.roomID else { throw DJError("Select this iPhone to use Apple Music.") }
+        guard room.id == Self.roomID else { throw DJError("Pin “This device” to use Apple Music.") }
         try requireAuthorization()
     }
 
     private func requireAuthorization() throws {
         switch AppleMusicAuthorization.status {
         case .authorized: return
-        case .denied: throw DJError("Allow Media & Apple Music access for Hi-Fi Control in Settings.")
+        case .denied: throw DJError("In Settings, allow HiPhi DJ to access Media & Apple Music.")
         case .restricted: throw DJError("Apple Music access is restricted on this device.")
-        case .notDetermined: throw DJError("Connect Apple Music first.")
+        case .notDetermined: throw DJError("Enable Apple Music in Settings → Music on this device.")
         @unknown default: throw DJError("Apple Music access is unavailable.")
         }
     }

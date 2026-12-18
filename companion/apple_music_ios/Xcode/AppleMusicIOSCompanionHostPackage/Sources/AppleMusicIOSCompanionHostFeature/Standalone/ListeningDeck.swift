@@ -35,14 +35,14 @@ struct ListeningDeck: View {
                         .accessibilityLabel("Track details")
                         .accessibilityValue(cover != nil && coverKey == track.artworkKey ? "Album artwork" : "")
                         VStack(alignment: centered ? .center : .leading, spacing: 4) {
-                            Text(track.title).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                            Text(track.title).font(.title2.bold()).tracking(-0.4).fixedSize(horizontal: false, vertical: true)
                             if centered {
                                 Text([track.artist, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                                    .foregroundStyle(.secondary).font(.subheadline)
+                                    .foregroundStyle(Color.primary.opacity(0.72)).font(.subheadline)
                             } else {
                                 if !track.artist.isEmpty { Text(track.artist).font(.body.weight(.medium)) }
                                 if let album = track.album, !album.isEmpty {
-                                    Text(album).foregroundStyle(.secondary).font(.subheadline)
+                                    Text(album).foregroundStyle(Color.primary.opacity(0.72)).font(.subheadline)
                                 }
                             }
                         }
@@ -60,11 +60,11 @@ struct ListeningDeck: View {
                 HStack(spacing: 0) {
                     if room.current != nil {
                         Menu {
-                            Button("Like in DJ", systemImage: "hand.thumbsup") { session.rate(.like) }
-                            Button("Dislike in DJ", systemImage: "hand.thumbsdown") { session.rate(.dislike) }
-                            Button("Mark skipped in DJ", systemImage: "forward.end") { session.rate(.skip) }
-                        } label: { icon("DJ feedback", "heart", .title3) }
-                        .accessibilityHint("Saves feedback on this device, not in your music service")
+                            Button("Like", systemImage: "hand.thumbsup") { session.rate(.like) }
+                            Button("Dislike", systemImage: "hand.thumbsdown") { session.rate(.dislike) }
+                            Button("Mark as skipped", systemImage: "forward.end") { session.rate(.skip) }
+                        } label: { icon("DJ feedback", "hand.thumbsup", .title3) }
+                        .accessibilityHint("Saves feedback on this device. Doesn’t change your library.")
                     }
                     transport(.previous, "Previous", "backward.fill")
                     transport(room.playing ? .pause : .play, room.playing ? "Pause" : "Play",
@@ -184,7 +184,7 @@ struct ListeningDeck: View {
                     ProgressView(value: position, total: duration).accessibilityLabel("Track position")
                 }
                 HStack { Text(songTime(scrub ?? position)); Spacer(); Text(songTime(duration)) }
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit()).foregroundStyle(Color.primary.opacity(0.72))
             }
         }
     }
@@ -278,8 +278,9 @@ private struct QueueView: View {
                 Button("Try again") { Task { await load(0) } }
             } else if let next { Button("Load more") { Task { await load(next) } } }
             else if tracks.isEmpty { Text("Nothing queued.") }
-            else if partial { Text("This connection returned only part of the queue.").foregroundStyle(.secondary) }
+            else if partial { Text("The player shared only part of the queue.").foregroundStyle(.secondary) }
         }
+        .hiPhiSurface()
         .navigationTitle(session.room.map { "Queue · \($0.name)" } ?? "Queue")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load(0) }.refreshable { await load(0) }
@@ -308,14 +309,15 @@ struct TasteView: View {
     var body: some View {
         Form {
             Section {
-                TextField("Artists, discoveries, music to avoid…", text: $text, axis: .vertical).lineLimit(5...)
+                TextField("Artists you like, styles to skip…", text: $text, axis: .vertical).lineLimit(5...)
             } footer: {
                 Text(session.modelAvailable
-                     ? "Ask DJ uses these preferences on this device. Your current request comes first."
-                     : "You can save preferences now. They apply only to Ask DJ when Apple Intelligence is available, not to Mix or Search.")
-                Text("Clear the text and save to forget them.")
+                     ? "The DJ uses these preferences unless you ask for something else."
+                     : "The DJ uses these preferences when Apple Intelligence is available. They don’t affect Mix or Search.")
+                Text("To remove them, clear the text and tap Save.")
             }
         }
+        .hiPhiSurface()
         .navigationTitle("Listening preferences").navigationBarTitleDisplayMode(.inline)
         .onAppear { text = session.preferences }
         .toolbar {
