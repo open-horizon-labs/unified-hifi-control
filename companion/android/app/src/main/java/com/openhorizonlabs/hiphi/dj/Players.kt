@@ -23,7 +23,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -495,7 +494,7 @@ fun Players(dj: DJSession) {
     }
 
     if (form.confirmingRemoval) {
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = form::revert,
             title = { Text("Remove saved login?") },
             text = { Text("This change removes a saved password or token. You’ll need to enter it again to reconnect.") },
@@ -507,7 +506,7 @@ fun Players(dj: DJSession) {
         fun cancelDisconnect() {
             if ("providers" in form.issues) form.revert() else form.confirmingDisconnect = false
         }
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = ::cancelDisconnect,
             title = { Text("Disconnect all local players?") },
             text = {
@@ -521,7 +520,7 @@ fun Players(dj: DJSession) {
         )
     }
     form.pendingAmplifier?.takeIf { it.epoch == dj.epoch && it.edit.roomId == dj.roomId }?.let { choice ->
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = { form.pendingAmplifier = null },
             title = { Text("Control amplifier volume from this room?") },
             text = { Text("Volume for ${choice.roomName} will use ${choice.deviceName}. The input won't change.") },
@@ -550,7 +549,7 @@ private fun LanRoonStatus(dj: DJSession, form: LanForm, connection: JSONObject, 
         Hint("No Roon rooms yet. Check Settings → Audio in Roon.")
     }
     val library = dj.libraryStatus
-    if (dj.config.str("roonCoreID").isNotBlank()) {
+    if (dj.config.str("roonCoreID").isNotBlank() && !(state == "authorizing" && library == "pairing")) {
         LanSettings.libraryText(library, extension).takeIf { it.isNotEmpty() }?.let { Hint(it) }
     }
     OutlinedButton(onClick = form::reconnect, enabled = on) {

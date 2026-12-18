@@ -24,7 +24,6 @@ import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -371,7 +370,7 @@ private fun Choice(label: String, options: List<String>, selected: Int, onPick: 
             Text("$label: ${options[selected]}", Modifier.weight(1f))
             Icon(Icons.Filled.ArrowDropDown, null)
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        PaneMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEachIndexed { index, option ->
                 DropdownMenuItem(text = { Text(option) }, onClick = { open = false; onPick(index) })
             }

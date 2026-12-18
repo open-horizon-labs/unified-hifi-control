@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -361,7 +360,7 @@ private fun Listener(
                         Text(listener?.let { "Roon profile: ${label(it)}" } ?: "Choose a Roon profile")
                         Icon(Icons.Filled.ArrowDropDown, null)
                     }
-                    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                    PaneMenu(expanded = open, onDismissRequest = { open = false }) {
                         profiles.forEach { profile ->
                             val id = profile.str("id")
                             DropdownMenuItem(

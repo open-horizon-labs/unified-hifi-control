@@ -17,7 +17,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -217,7 +216,7 @@ private fun GemmaDetails(models: Models) {
         }
     }
     if (confirming) {
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = { confirming = false },
             title = { Text("Remove Gemma 4?") },
             text = { Text("This frees storage on this phone. Using Gemma 4 again means downloading $total.") },

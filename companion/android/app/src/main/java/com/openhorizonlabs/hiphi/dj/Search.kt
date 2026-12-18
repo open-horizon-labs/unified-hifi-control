@@ -34,7 +34,6 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -321,7 +320,7 @@ private fun PreviewRow(
                 IconButton(onClick = { open = true }, Modifier.size(target)) {
                     Icon(Icons.Filled.MoreVert, "Options for $title${if (artist.isNotEmpty()) " by $artist" else ""}")
                 }
-                DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                PaneMenu(expanded = open, onDismissRequest = { open = false }) {
                     @Composable
                     fun entry(text: String, icon: ImageVector, enabled: Boolean = true, action: () -> Unit) = DropdownMenuItem(
                         text = { Text(text) }, leadingIcon = { Icon(icon, null) }, enabled = enabled,

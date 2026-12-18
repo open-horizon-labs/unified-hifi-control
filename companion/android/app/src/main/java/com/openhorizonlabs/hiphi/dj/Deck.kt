@@ -48,7 +48,6 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -256,7 +255,7 @@ private fun Places(dj: DJSession, room: JSONObject) {
             TextButton(onClick = { more = true }, modifier = Modifier.heightIn(min = touch)) {
                 Icon(Icons.Filled.MoreVert, null); Spacer(Modifier.width(6.dp)); Text("More")
             }
-            DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+            PaneMenu(expanded = more, onDismissRequest = { more = false }) {
                 if (artist.isNotBlank()) {
                     DropdownMenuItem(text = { Text("Search for $artist") }, onClick = { more = false; find(artist) })
                     DropdownMenuItem(text = { Text("Mix from this artist") }, onClick = { more = false; dj.openMix(artist) })
@@ -405,7 +404,7 @@ private fun Feedback(dj: DJSession, track: JSONObject, modifier: Modifier) {
         IconButton(onClick = { open = true }, modifier = Modifier.size(touch)) {
             Icon(Icons.Filled.ThumbsUpDown, "DJ feedback", Modifier.size(24.dp))
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        PaneMenu(expanded = open, onDismissRequest = { open = false }) {
             for ((text, icon, value) in feedbackChoices) DropdownMenuItem(
                 text = { Text(text) }, leadingIcon = { Icon(icon, null) },
                 onClick = {

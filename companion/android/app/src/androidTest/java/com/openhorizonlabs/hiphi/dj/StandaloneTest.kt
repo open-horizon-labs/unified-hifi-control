@@ -2,6 +2,7 @@ package com.openhorizonlabs.hiphi.dj
 
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
@@ -149,6 +150,49 @@ class StandaloneTest {
                 ui.runOnIdle { dj.disconnect() }
                 await { !it.running && !it.busy && it.config.length() == 0 }
             }
+        }
+    }
+
+    @Test fun hingedMenusAndConfirmationsStayOnTheirPanels() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        val publisher = layouts ?: return assumeTrue(false)
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) }
+        val window = ui.onRoot().fetchSemanticsNode().size
+        val vertical = window.width > window.height
+        val feature = testHinge(ui.activity, size = 66, state = FoldingFeature.State.FLAT,
+            orientation = if (vertical) FoldingFeature.Orientation.VERTICAL else FoldingFeature.Orientation.HORIZONTAL)
+        publisher.overrideWindowLayoutInfo(TestWindowLayoutInfo(listOf(feature)))
+        ui.waitForIdle()
+        fun checkPane(node: SemanticsNodeInteraction, primary: Boolean) {
+            val coordinates = node.assertIsDisplayed().fetchSemanticsNode().layoutInfo.coordinates
+            ui.runOnIdle {
+                val point = coordinates.positionOnScreen()
+                val start = if (vertical) point.x else point.y
+                val end = start + if (vertical) coordinates.size.width else coordinates.size.height
+                val gap = feature.bounds
+                val inside = if (primary) end <= (if (vertical) gap.left else gap.top)
+                    else start >= (if (vertical) gap.right else gap.bottom)
+                assertTrue("Control $start..$end overlaps or crosses $gap", inside)
+            }
+        }
+        ui.onNodeWithContentDescription("More options").performClick()
+        checkPane(ui.onNodeWithText("Listening preferences"), true)
+        checkPane(ui.onNodeWithText("Unified Hi-Fi Control"), true)
+        ui.onNodeWithText("Models").performClick()
+        checkPane(ui.onNodeWithContentDescription("Back"), false)
+        ui.onNodeWithContentDescription("Back").performClick()
+        try {
+            ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+            await { it.running && !it.busy }
+            ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+            checkPane(ui.onNodeWithText("Disconnect all local players?"), false)
+            checkPane(ui.onNodeWithText("Cancel"), false)
+            ui.onNodeWithText("Cancel").performClick()
+            ui.onNodeWithText("OpenHome").assertIsOn()
+        } finally {
+            await { !it.busy }
+            ui.runOnIdle { dj.disconnect() }
+            await { !it.running && !it.busy && it.config.length() == 0 }
         }
     }
 
