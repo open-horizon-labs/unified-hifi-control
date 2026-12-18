@@ -660,6 +660,10 @@ impl MusicAssistantAdapter {
     }
 
     async fn read_active_queue(&self, zone_id: &str) -> Result<Value> {
+        self.queue_window(zone_id, None).await
+    }
+
+    async fn queue_window(&self, zone_id: &str, from_current: Option<u64>) -> Result<Value> {
         let queue_id = self.queue_id_for_zone(zone_id).await?;
         let queue: Value = self
             .command("player_queues/get", Some(json!({ "queue_id": queue_id })))
@@ -669,13 +673,20 @@ impl MusicAssistantAdapter {
                 "Music Assistant active queue {queue_id} was not found"
             ));
         }
+        // Companion pages start at the playing row, not at the beginning
+        // of the already-played portion of a group queue.
+        let current = queue["current_index"].as_u64().unwrap_or(0);
+        let offset = match from_current {
+            Some(index) => current.checked_add(index).context("Invalid queue offset")?,
+            None => 0,
+        };
         let items: Value = self
             .command(
                 "player_queues/items",
                 Some(json!({
                     "queue_id": queue_id,
                     "limit": QUEUE_READ_ITEM_LIMIT,
-                    "offset": 0,
+                    "offset": offset,
                 })),
             )
             .await?;
@@ -683,6 +694,15 @@ impl MusicAssistantAdapter {
             return Err(anyhow!(
                 "Music Assistant returned non-list queue items for active queue {queue_id}"
             ));
+        }
+        if from_current.is_some() {
+            let count = queue["items"]
+                .as_u64()
+                .context("Missing Music Assistant queue size")?;
+            let remaining = count
+                .checked_sub(current)
+                .context("Invalid Music Assistant queue position")?;
+            return Ok(json!({"count":remaining, "items":items}));
         }
         Ok(json!({ "queue": queue, "items": items }))
     }
@@ -805,7 +825,7 @@ impl MusicAssistantAdapter {
     /// is healthy, purely to correct for a missed or malformed event rather
     /// than to carry the adapter's normal latency path. This mirrors the LMS
     /// adapter's CLI-subscription/poll coordination pattern (`src/adapters/lms.rs`).
-    async fn run_safety_net_poll(&self, shutdown: CancellationToken, ws_active: Arc<AtomicBool>) {
+    async fn run_safety_net_poll(&self, shutdown: &CancellationToken, ws_active: &AtomicBool) {
         loop {
             let interval = if ws_active.load(Ordering::Acquire) {
                 self.safety_net_poll_interval
@@ -834,11 +854,7 @@ impl MusicAssistantAdapter {
     /// (re)connecting, so an MA restart mid-session — where the player list
     /// may change wholesale — resyncs correctly rather than trusting stale
     /// incremental state.
-    async fn run_event_session(
-        &self,
-        ctx: &AdapterContext,
-        ws_active: &Arc<AtomicBool>,
-    ) -> Result<()> {
+    async fn run_event_session(&self, ctx: &AdapterContext, ws_active: &AtomicBool) -> Result<()> {
         let (stream, _response) = tokio_tungstenite::connect_async(&self.ws_url)
             .await
             .context("connect Music Assistant websocket")?;
@@ -1237,9 +1253,8 @@ impl AdapterLogic for MusicAssistantAdapter {
 
     /// #506: MA's event stream, not a poll tick, drives normal updates.
     ///
-    /// This spawns a safety-net poll (see [`Self::run_safety_net_poll`]) for
-    /// the duration of one websocket session attempt, then runs that session
-    /// (see [`Self::run_event_session`]) to completion. A dropped or
+    /// A safety-net poll runs alongside one websocket session attempt and
+    /// ends when it does, including on cancellation. A dropped or
     /// never-established session returns `Err`, and reconnect-with-backoff is
     /// [`crate::adapters::AdapterHandle`]'s job, not this adapter's — retrying
     /// `run()` opens a fresh websocket connection and, on reconnect, a full
@@ -1250,19 +1265,26 @@ impl AdapterLogic for MusicAssistantAdapter {
             return Ok(());
         }
 
-        let ws_active = Arc::new(AtomicBool::new(false));
-        let safety_net = {
-            let adapter = self.clone();
-            let shutdown = ctx.shutdown.clone();
-            let ws_active = ws_active.clone();
-            tokio::spawn(async move { adapter.run_safety_net_poll(shutdown, ws_active).await })
+        let ws_active = AtomicBool::new(false);
+        let result = tokio::select! {
+            result = self.run_event_session(&ctx, &ws_active) => result,
+            () = self.run_safety_net_poll(&ctx.shutdown, &ws_active) => return Ok(()),
         };
-
-        let result = self.run_event_session(&ctx, &ws_active).await;
-        safety_net.abort();
 
         if ctx.shutdown.is_cancelled() {
             return Ok(());
+        }
+        if result.is_err() {
+            // A broken websocket alone does not prove the players are unreachable.
+            // Probe the same HTTP inventory used by the safety net before retiring
+            // rooms. That poll is no longer running, so it cannot republish old data.
+            match self.discover_players().await {
+                Ok(snapshots) => self.publish_snapshot(snapshots).await,
+                Err(error) => {
+                    tracing::debug!("Music Assistant fallback inventory failed: {error}");
+                    self.publish_snapshot(Vec::new()).await;
+                }
+            }
         }
         result
     }
@@ -1436,6 +1458,11 @@ impl LibraryAdapter for MusicAssistantAdapter {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("Music Assistant queue operation requires zone_id"))?;
+        #[cfg(feature = "standalone")]
+        if operation == "queue_read" {
+            let offset = params["offset"].as_u64().context("Missing queue offset")?;
+            return self.queue_window(zone_id, Some(offset)).await;
+        }
         let before = self.read_active_queue(zone_id).await?;
         let queue_id = before["queue"]["queue_id"]
             .as_str()
@@ -2208,6 +2235,28 @@ mod tests {
         assert!(wire.get("token").is_none());
     }
 
+    #[cfg(feature = "standalone")]
+    #[tokio::test]
+    async fn companion_queue_paging_starts_at_current_even_for_a_grouped_room() {
+        let (config, state, server) = mock_musicassistant_server().await;
+        let adapter = MusicAssistantAdapter::new(crate::bus::create_bus(), config).unwrap();
+        for offset in [0, 100, 200] {
+            let page = adapter
+                .content(
+                    "queue_read",
+                    &json!({"zone_id":"musicassistant:sonos-kitchen","offset":offset}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page["count"], 231);
+            let requests = state.requests.lock().unwrap();
+            let args = &requests.last().unwrap().body["args"];
+            assert_eq!(args["queue_id"], "group-living-room");
+            assert_eq!(args["offset"], offset + 3);
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn queue_read_resolves_grouped_player_active_queue_then_reads_bounded_items() {
         let (config, state, server) = mock_musicassistant_server().await;
@@ -2822,6 +2871,90 @@ mod tests {
         );
 
         adapter.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn music_assistant_withdraws_players_only_when_both_observation_paths_fail() {
+        let (config, state, server) = mock_musicassistant_server().await;
+        let bus = crate::bus::create_bus();
+        let adapter = MusicAssistantAdapter::new(bus.clone(), config).expect("adapter");
+        let mut events = bus.subscribe();
+        let run = || {
+            let adapter = adapter.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                AdapterLogic::run(
+                    &adapter,
+                    AdapterContext {
+                        bus,
+                        shutdown: CancellationToken::new(),
+                    },
+                )
+                .await
+            })
+        };
+        let wait_for_subscription = |count| {
+            let state = state.clone();
+            timeout(Duration::from_secs(2), async move {
+                while state.ws_messages.lock().unwrap().len() < count {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let first = run();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    events.recv().await.unwrap(),
+                    BusEvent::ZoneDiscovered { .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        wait_for_subscription(1).await.unwrap();
+        state.close_connected_websocket();
+        assert!(timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(adapter
+            .snapshot()
+            .await
+            .iter()
+            .any(|(id, _)| id == "sonos-kitchen"));
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, BusEvent::ZoneRemoved { .. }));
+        }
+
+        let second = run();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), BusEvent::ZoneUpdated { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        wait_for_subscription(2).await.unwrap();
+        *state.failure_response.lock().unwrap() =
+            Some((StatusCode::SERVICE_UNAVAILABLE, String::new()));
+        state.close_connected_websocket();
+        assert!(timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(adapter.snapshot().await.is_empty());
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event, BusEvent::ZoneRemoved { zone_id }
+                if zone_id.as_str() == "musicassistant:sonos-kitchen")
+        }));
         server.abort();
     }
 

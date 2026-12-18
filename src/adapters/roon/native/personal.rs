@@ -346,6 +346,17 @@ impl Flags {
             Mark::Favorite => self.favorite == Some(true) && self.banned != Some(true),
         }
     }
+
+    fn confirms(&self, before: &Self, state: Mark) -> bool {
+        if state == Mark::Clear && self.banned.is_none() {
+            // TrackLite may not declare IsBanned. Only a positive transition
+            // of the favorite flag itself proves removal in that schema.
+            return before.banned.is_none()
+                && before.favorite == Some(true)
+                && self.favorite == Some(false);
+        }
+        self != before && self.shows(state)
+    }
 }
 
 fn track_args(pid: &[u8], oid: u64, state: Mark) -> Vec<u8> {
@@ -391,12 +402,12 @@ async fn marks(s: &mut Session, id: &str, item: Handle, state: Option<Mark>) -> 
             Flags::read(&s.graph, target, &pid)
         };
         let mut after = read(s)?;
-        if !after.shows(state) {
+        if !after.confirms(&observed, state) {
             s.settle(1000).await?;
             after = read(s)?;
         }
         ensure!(profile(s, id)?.0 == owner, "Profile changed during mark");
-        status = if after != observed && after.shows(state) {
+        status = if after.confirms(&observed, state) {
             "confirmed"
         } else {
             "accepted"
@@ -821,6 +832,21 @@ mod tests {
             .unwrap()
             .shows(Mark::Favorite));
         assert!(Flags::read(&g, &track, &[0xcc]).unwrap().shows(Mark::Clear));
+    }
+
+    #[test]
+    fn clearing_a_tracklite_favorite_requires_an_observed_change_not_a_ban_field() {
+        let g = Graph::default();
+        let flags = |fields| Flags::read(&g, &object(7, "TrackLite", fields), &[0xaa]).unwrap();
+        let before = flags(json!({"IsFavorite":"0101aa01"}));
+        let after = flags(json!({"IsFavorite":"00"}));
+        let unknown = flags(json!({}));
+        let banned = flags(json!({"IsFavorite":"00","IsBanned":"0101aa01"}));
+        assert!(after.confirms(&before, Mark::Clear));
+        assert!(!after.confirms(&after, Mark::Clear));
+        assert!(!after.confirms(&unknown, Mark::Clear));
+        assert!(!unknown.confirms(&before, Mark::Clear));
+        assert!(!banned.confirms(&before, Mark::Clear));
     }
 
     #[test]

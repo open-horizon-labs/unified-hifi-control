@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#101320" />
+    <title>HiPhi DJ</title>
+    <link rel="stylesheet" href="/player.css" />
+    <meta name="player-build" content="@BUILD@" />
+    <script defer src="/update.js"></script>
+    <script defer src="/player.js"></script>
+  </head>
+  <body>
+    <dialog id="options" aria-labelledby="optionsHeading">
+      <div class="line">
+        <h2 id="optionsHeading">Player settings</h2>
+        <button id="closeOptions">Done</button>
+      </div>
+      <label for="rooms">Playback room</label>
+      <select id="rooms" disabled>
+        <option>Connecting…</option>
+      </select>
+      <button id="taste" disabled>Listening profile</button>
+      <div class="line" id="offer" hidden>
+        <button data-action="interview">Shape my DJ</button>
+        <button data-action="skip">Skip</button>
+      </div>
+      <button data-action="refresh" id="refresh" disabled>
+        Refresh playback
+      </button>
+      <button id="reload">Reload app</button>
+      <button data-action="end" id="end" hidden>End session</button>
+      <div id="optionsError" role="alert"></div>
+    </dialog>
+    <div id="connection" role="alert"></div>
+    <main>
+      <button
+        id="details"
+        aria-label="Track details"
+        aria-haspopup="dialog"
+        disabled
+      >
+        <span id="cover"></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 11v5M12 7v.5" />
+        </svg>
+      </button>
+      <section aria-label="Player">
+        <div class="record">
+          <div class="meta">
+            <h1 id="title">Connecting…</h1>
+            <div id="artist"></div>
+            <div id="album"></div>
+          </div>
+          <button
+            id="menu"
+            aria-label="Player menu"
+            aria-haspopup="dialog"
+            title="Room, profile and session"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="5" cy="12" r="1" />
+              <circle cx="12" cy="12" r="1" />
+              <circle cx="19" cy="12" r="1" />
+            </svg>
+          </button>
+        </div>
+        <div class="playerActions" role="group" aria-label="Playback">
+          <button id="transport" class="trackButton" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path id="transportIcon" />
+            </svg>
+          </button>
+          <button
+            id="next"
+            class="trackButton"
+            aria-label="Next track"
+            disabled
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="m4 4 9 6-9 6zM16 4v12" />
+            </svg>
+          </button>
+          <button
+            id="like"
+            class="trackButton"
+            aria-label="Like track in HiPhi DJ only"
+            aria-pressed="false"
+            title="Save a like in DJ only"
+            disabled
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path
+                d="M10 16.5 3.5 10a3.8 3.8 0 0 1 5.4-5.4L10 5.7l1.1-1.1a3.8 3.8 0 0 1 5.4 5.4Z"
+              />
+            </svg>
+          </button>
+          <button
+            id="toggleQueue"
+            aria-label="Queue"
+            title="Queue"
+            aria-haspopup="dialog"
+            class="trackButton"
+            aria-expanded="false"
+            aria-controls="queue"
+            disabled
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M3 5h14M3 10h14M3 15h9" />
+            </svg>
+          </button>
+        </div>
+        <div id="playerError" role="alert"></div>
+        <div id="roomVolume" role="group" aria-label="Volume" hidden>
+          <div class="volume-heading">
+            <label id="volumeLabel" for="volume" aria-label="Volume"
+              ><span id="roomName"></span><span id="state"></span
+            ></label>
+            <span id="volumeValue"></span>
+          </div>
+          <div id="volumeControls">
+            <button id="volumeDown" aria-label="Decrease volume" disabled>
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                width="16"
+                height="16"
+              >
+                <path d="M3 8h10" />
+              </svg>
+            </button>
+            <input id="volume" type="range" aria-label="Volume" disabled />
+            <button id="volumeUp" aria-label="Increase volume" disabled>
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                width="16"
+                height="16"
+              >
+                <path d="M3 8h10M8 3v10" />
+              </svg>
+            </button>
+          </div>
+          <div id="volumeError" role="alert"></div>
+        </div>
+        <dialog id="queue" aria-labelledby="queueHeading" hidden>
+          <div class="line queueHeader">
+            <h2 id="queueHeading" tabindex="-1">Queue</h2>
+            <button id="reloadQueue">Reload</button>
+            <button id="closeQueue">Close</button>
+          </div>
+          <div id="queueStatus" role="status"></div>
+          <ol
+            id="queueItems"
+            role="list"
+            aria-label="Queued tracks"
+            tabindex="0"
+            hidden
+          ></ol>
+          <div id="queueError" role="alert"></div>
+        </dialog>
+        <div id="setup" hidden></div>
+        <button id="chooseRoom" hidden>Choose room</button>
+        <div id="notice" role="status"></div>
+        <div id="composer" hidden>
+          <div id="voiceStatus" role="status"></div>
+          <form>
+            <textarea
+              rows="1"
+              id="prompt"
+              aria-label="Ask DJ"
+              placeholder="What should we play?"
+            ></textarea>
+            <button
+              type="button"
+              id="voice"
+              title="Voice request (Alt+Shift+J)"
+              aria-label="Voice request"
+              aria-pressed="false"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="13" rx="3" />
+                <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v4" />
+              </svg>
+            </button>
+            <button id="send" aria-label="Send" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 19V5M5 12l7-7 7 7" />
+              </svg>
+            </button>
+          </form>
+          <div class="line" id="requestActions">
+            <button id="discard" hidden>Discard recording</button>
+            <button id="set" hidden>Start a set</button>
+            <button data-action="cancel" hidden id="cancel">
+              Cancel request
+            </button>
+          </div>
+        </div>
+        <div class="trackLinks">
+          <button
+            id="askTrack"
+            aria-controls="trackQuestion"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            disabled
+          >
+            Ask about this track
+          </button>
+          <button id="history" aria-haspopup="dialog" disabled>
+            Conversation
+          </button>
+        </div>
+      </section>
+      <article>
+        <div id="guide" hidden>
+          <div class="line">
+            <h2 id="question" tabindex="-1"></h2>
+            <button id="discardTaste">Discard</button>
+          </div>
+          <p id="hint"></p>
+          <div id="answers" role="group" aria-labelledby="question"></div>
+          <div id="custom">
+            <input id="choice" autocomplete="off" />
+            <button id="addChoice">Add</button>
+          </div>
+          <div id="preview"></div>
+          <p id="starter"></p>
+          <div id="guideActions">
+            <button id="prev">Back</button>
+            <span id="progress"></span>
+            <button id="reviewNow">Review now</button>
+            <button id="advance"></button>
+            <button id="draftSet">Save &amp; draft set</button>
+          </div>
+        </div>
+      </article>
+    </main>
+    <dialog id="thread" aria-labelledby="session">
+      <div class="line" id="chatHeader">
+        <h2 id="session" tabindex="-1">Conversation</h2>
+        <button id="closeHistory">Done</button>
+      </div>
+      <div id="chat" role="log" tabindex="0"></div>
+      <div class="line">
+        <span id="replyStatus" role="status"></span>
+        <button id="respond">Follow up</button>
+      </div>
+    </dialog>
+    <dialog id="asking" aria-labelledby="askHeading">
+      <form id="trackQuestion" aria-labelledby="askHeading" hidden>
+        <div class="line">
+          <h2 id="askHeading">Ask about this track</h2>
+          <button type="button" id="closeQuestion">Cancel</button>
+        </div>
+        <p id="questionTrack"></p>
+        <p id="questionHint">The DJ answers here without changing playback.</p>
+        <textarea
+          id="trackPrompt"
+          rows="2"
+          aria-label="Question about this track"
+          aria-describedby="questionTrack questionHint"
+        ></textarea>
+        <div id="questionStale" role="status"></div>
+        <div id="questionError" role="alert"></div>
+        <div class="questionActions">
+          <button type="button" id="retargetQuestion" hidden>
+            Use current track
+          </button>
+          <button id="sendQuestion" disabled>Send question</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="panel" aria-labelledby="heading">
+      <div class="line">
+        <h2 id="heading"></h2>
+        <button id="close">Close</button>
+      </div>
+      <div id="facts" hidden>
+        <div id="performer"></div>
+        <div id="release"></div>
+        <details id="lyrics" hidden>
+          <summary>Lyrics</summary>
+          <div id="verses"></div>
+          <div id="songCredits"></div>
+        </details>
+        <div id="notes"></div>
+        <div id="finding" role="status">Loading track details…</div>
+        <details id="credits" hidden>
+          <summary>Sources</summary>
+          <div id="attribution"></div>
+        </details>
+      </div>
+      <div id="editor">
+        <label for="profile">Your musical preferences</label
+        ><textarea id="profile" rows="9"></textarea>
+        <div class="controls">
+          <button id="save">Save</button
+          ><button data-action="undo" id="undo">Undo last save</button
+          ><button data-action="interview" id="interview">Shape my DJ</button>
+        </div>
+      </div>
+      <div id="feedback" role="alert"></div>
+    </dialog>
+  </body>
+</html>

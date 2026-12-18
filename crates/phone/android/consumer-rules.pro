@@ -1,0 +1,2 @@
+-keep class com.openhorizonlabs.hiphi.DJEngine { *; }
+-keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }

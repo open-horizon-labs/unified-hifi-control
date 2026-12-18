@@ -1,0 +1,80 @@
+name: HiPhi DJ
+
+on:
+  pull_request:
+    branches: [v4, v4.1-rc1, feat/issue-964-standalone-rc]
+    paths:
+      - companion/linux/**
+      - companion/dj/**
+      - companion/apple_music_ios/**
+      - crates/phone/**
+      - src/phone.rs
+      - src/phone/**
+      - src/standalone.rs
+      - src/standalone/**
+      - tests/phone_*.rs
+      - .github/workflows/dj.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CMAKE_BUILD_TYPE: Debug
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    steps:
+      - run: pacman -Syu --needed --noconfirm git base-devel cmake rustup python dbus libsoup3 qt6-base qt6-declarative qt6-svg ttf-dejavu
+      - uses: actions/checkout@v7
+      - name: Exercise the embedded adapters and Qt deck as an ordinary user
+        run: |
+          useradd -m tester
+          chown -R tester .
+          runuser -u tester --preserve-environment -- env HOME=/home/tester bash -ec '
+            rustup show active-toolchain
+            make css
+            cargo test --locked --features standalone --test phone_engine --test phone_hqp --test api_contract --test mcp_contract
+            cargo test --locked --features standalone --lib -- phone:: standalone::
+            cargo test --locked -p uhc-phone --lib
+            dbus-run-session -- companion/linux/bin/test
+          '
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Build the Android host with the ARM64 companion engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'ndk;28.2.13676358'
+          gradle -p crates/phone/android assembleDebug
+          unzip -t crates/phone/android/build/outputs/aar/hiphi-engine-debug.aar jni/arm64-v8a/libuhc_phone.so
+  apple:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-ios-sim
+      - run: swift test --package-path companion/dj
+      - name: Link the iPhone host against the same engine
+        working-directory: companion/apple_music_ios/Xcode
+        run: |
+          CARGO_PROFILE_DEV_DEBUG=0 xcodebuild -quiet -project AppleMusicIOSCompanionHost.xcodeproj \
+            -scheme AppleMusicIOSCompanionHost -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build

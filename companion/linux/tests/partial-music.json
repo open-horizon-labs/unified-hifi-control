@@ -1,0 +1,113 @@
+{
+  "status": "partial",
+  "stale": true,
+  "presentationTruncated": true,
+  "unavailable": [
+    "listenbrainz:outage"
+  ],
+  "genres": [
+    {
+      "label": "Bebop",
+      "source": "https://www.wikidata.org/wiki/Q8341"
+    }
+  ],
+  "sources": [
+    {
+      "status": "unavailable",
+      "document": {
+        "source": "listenbrainz",
+        "facts": [
+          {
+            "field": "summary",
+            "value": "Do not show this extract."
+          }
+        ]
+      }
+    },
+    {
+      "status": "fresh",
+      "document": {
+        "source": "musicbrainz",
+        "entityScope": "unspecified",
+        "facts": [
+          {
+            "field": "search-count",
+            "value": 1
+          },
+          {
+            "field": "search-offset",
+            "value": 0
+          }
+        ],
+        "sourceUrl": "https://musicbrainz.org/ws/2/artist?query=example"
+      }
+    },
+    {
+      "status": "stale",
+      "document": {
+        "source": "musicbrainz",
+        "entityScope": "recording",
+        "facts": [
+          {
+            "field": "musicbrainz:length",
+            "value": 476844
+          }
+        ],
+        "sourceUrl": "https://musicbrainz.org/ws/2/recording/hidden-id",
+        "license": {
+          "id": "CC0-1.0"
+        }
+      }
+    },
+    {
+      "status": "fresh",
+      "document": {
+        "source": "wikipedia",
+        "entityScope": "artist",
+        "sourceUrl": "https://en.wikipedia.org/wiki/Bill_Evans",
+        "sourceRevision": "hidden-revision",
+        "retrievedAt": "hidden-time",
+        "license": {
+          "attribution": "Wikipedia contributors",
+          "id": "CC-BY-SA-4.0",
+          "url": "https://creativecommons.org/licenses/by-sa/4.0/",
+          "historyUrl": "https://en.wikipedia.org/w/index.php?title=Bill_Evans&action=history",
+          "modification": "extracted",
+          "modificationsShareAlike": {
+            "id": "CC-BY-SA-4.0"
+          }
+        },
+        "facts": [
+          {
+            "field": "summary",
+            "value": "An American jazz pianist and composer."
+          },
+          {
+            "field": "genre",
+            "value": "Jazz"
+          },
+          {
+            "field": "genre",
+            "value": "jazz"
+          },
+          {
+            "field": "label",
+            "value": "Bill Evans"
+          },
+          {
+            "field": "similar-artists",
+            "value": [
+              {
+                "name": "Ahmad Jamal"
+              }
+            ]
+          },
+          {
+            "field": "metadataProbe",
+            "value": "hidden-diagnostic"
+          }
+        ]
+      }
+    }
+  ]
+}

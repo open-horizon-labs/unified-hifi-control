@@ -17,6 +17,9 @@ firmware/version.json
 .wm/
 .ba/
 /target/
+/crates/phone/android/.gradle/
+/crates/phone/android/build/
+/crates/phone/android/local.properties
 # Note: Cargo.lock is committed for reproducible binary builds
 dist/
 

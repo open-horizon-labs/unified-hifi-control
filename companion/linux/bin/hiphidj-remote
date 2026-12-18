@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+identity=$(tailscale status --json)
+HIPHIDJ_REMOTE_USER=$(jq -er '.User[.Self.UserID|tostring].LoginName | select(length>0)' <<<"$identity")
+HIPHIDJ_REMOTE_HOST=$(jq -er '.Self.DNSName | rtrimstr(".") | select(length>0)' <<<"$identity")
+export HIPHIDJ_REMOTE_USER HIPHIDJ_REMOTE_HOST
+if [[ ${1:-} == --restart ]]; then
+  umask 077
+  file="${XDG_RUNTIME_DIR:?}/hiphidj-handoff.json"
+  trap 'rm -f "$file.tmp"' EXIT
+  curl --fail --silent --show-error --max-time 5 "https://$HIPHIDJ_REMOTE_HOST/state" |
+    jq -e 'if .busy or .interviewMode or .volume.pending then error("Finish the current request before restarting.") else
+      {at: (now|floor), zoneId, conversation} end' > "$file.tmp"
+  mv "$file.tmp" "$file"
+  systemctl --user restart hiphidj-remote
+  exit
+fi
+exec "$(dirname "$0")/hiphidj"

@@ -158,30 +158,30 @@ final class HQPlayerSession {
 
     func apply(_ proposal: HQPlayerProposal) async {
         await perform("Checking HQPlayer…") { ticket in
-            let before = snapshot?.room.current
             let latest = try await read(ticket, includeProfiles: proposal.action.loadsProfile)
-            if case .control(.seek, _) = proposal.action, before != latest.room.current {
-                throw DJError("The recording changed. Choose a position in the new track.")
-            }
             let action = try tools(latest).validate(proposal)
-            try await send(action, ticket: ticket)
+            try await send(action, ticket: ticket, recording: latest.room.current)
         }
     }
 
-    func change(_ action: HQPlayerAction) async {
+    func change(_ action: HQPlayerAction, recording: DJTrack? = nil) async {
         guard let snapshot else { return }
+        if case .control(.seek, _) = action, recording != snapshot.room.current {
+            error = "The recording changed. Choose a position in the new track."
+            return
+        }
         do { await apply(try tools(snapshot).propose(action)) }
         catch { self.error = error.localizedDescription }
     }
 
-    private func send(_ action: HQPlayerAction, ticket: Int) async throws {
+    private func send(_ action: HQPlayerAction, ticket: Int, recording: DJTrack? = nil) async throws {
         try check(ticket)
         answer = nil
         switch action {
         case .control(.mute, _), .control(.volumeSet, _), .load: volume.cancel()
         default: break
         }
-        try await session.lan.applyHQPlayer(action, in: scope)
+        try await session.lan.applyHQPlayer(action, in: scope, recording: recording)
         try check(ticket)
         _ = try await read(ticket, includeProfiles: action.loadsProfile)
         await session.sampleRooms()

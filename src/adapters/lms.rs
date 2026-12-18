@@ -3324,15 +3324,15 @@ async fn publish_cached_lms_zone(
     bridge: &LmsRuntimeBridge,
     player_id: &str,
 ) -> Result<bool> {
-    let zone = state
-        .read()
-        .await
-        .players
-        .get(player_id)
-        .map(lms_player_to_zone);
-    match zone {
-        Some(zone) => {
-            bridge.publish_zone(zone, None).await?;
+    // The terminal poll failure takes the write lock to retire membership.
+    // Keep this read lease through projection admission so an older CLI
+    // snapshot cannot be queued after that retirement.
+    let state = state.read().await;
+    match state.players.get(player_id) {
+        Some(player) => {
+            bridge
+                .publish_zone(lms_player_to_zone(player), None)
+                .await?;
             Ok(true)
         }
         None => Ok(false),
@@ -3573,8 +3573,12 @@ async fn handle_cli_event(
                         },
                     };
 
-                    // Now lock and update state
+                    // A readback started before a terminal poll outage must not
+                    // repopulate the offline server's membership after the fact.
                     let mut s = state.write().await;
+                    if !s.connected {
+                        return;
+                    }
                     let is_new = !s.players.contains_key(&player_id);
 
                     // Create or update player
@@ -3592,18 +3596,18 @@ async fn handle_cli_event(
                         ..Default::default()
                     };
 
-                    s.players.insert(player_id.clone(), player.clone());
+                    let legacy_zone =
+                        (runtime_bridge.is_none() && is_new).then(|| lms_player_to_zone(&player));
+                    s.players.insert(player_id.clone(), player);
+                    if let Some(zone) = legacy_zone {
+                        bus.publish(BusEvent::ZoneDiscovered { zone });
+                    }
                     drop(s);
-
                     if let Some(bridge) = runtime_bridge {
-                        if let Err(error) =
-                            bridge.publish_zone(lms_player_to_zone(&player), None).await
+                        if let Err(error) = publish_cached_lms_zone(state, bridge, &player_id).await
                         {
                             warn!(%error, player = %player_id, "could not project LMS CLI client readback");
                         }
-                    } else if is_new {
-                        let zone = lms_player_to_zone(&player);
-                        bus.publish(BusEvent::ZoneDiscovered { zone });
                     }
                 }
                 "disconnect" => {
@@ -3725,11 +3729,25 @@ impl AdapterLogic for LmsAdapter {
             }
         }
 
-        // Clean up state on exit
-        {
+        let lost_players = {
             let mut state = self.state.write().await;
             state.connected = false;
             state.running = false;
+            // A whole-server outage ends its membership. A successful poll
+            // on retry will publish the complete new membership.
+            result.is_err().then(|| std::mem::take(&mut state.players))
+        };
+        if let Some(players) = lost_players {
+            for player_id in players.into_keys() {
+                let zone_id = PrefixedZoneId::lms(player_id);
+                if let Some(bridge) = self.runtime_bridge.as_ref() {
+                    if let Err(error) = bridge.publish_removed(zone_id).await {
+                        warn!(%error, "could not retire LMS player after server loss");
+                    }
+                } else {
+                    ctx.bus.publish(BusEvent::ZoneRemoved { zone_id });
+                }
+            }
         }
 
         // Publish LmsDisconnected
@@ -4258,6 +4276,85 @@ pub(crate) fn create_lms_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_lms_poll_failure_withdraws_rooms_until_the_server_recovers() -> Result<()> {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let down = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = Router::new()
+            .route(
+                "/jsonrpc.js",
+                post(|State(down): State<Arc<AtomicBool>>, Json(request): Json<Value>| async move {
+                    if down.load(Ordering::Relaxed) {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    let reply = if request["params"][1][0] == "players" {
+                        json!({"players_loop":[{"playerid":"study","name":"Study","connected":1}]})
+                    } else {
+                        json!({"mode":"play","power":1})
+                    };
+                    Ok(Json(json!({"result":reply})))
+                }),
+            )
+            .with_state(down.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let bus = crate::bus::create_bus();
+        let mut events = bus.subscribe();
+        let aggregator = Arc::new(crate::aggregator::ZoneAggregator::new(bus.clone()));
+        let runtime = crate::bus::runtime::build_runtime(aggregator.clone(), 16, 16);
+        let bridge = Arc::new(LmsRuntimeBridge::new(
+            runtime.projection_ingress,
+            runtime.commands,
+        ));
+        let projection = tokio::spawn(runtime.projection_actor.run());
+        let (adapter, _) = create_lms_session(bus.clone(), Some(bridge));
+        adapter
+            .configure_session("127.0.0.1".into(), Some(port), None, None)
+            .await;
+
+        let run = |shutdown| {
+            let adapter = adapter.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                AdapterLogic::run(adapter.as_ref(), AdapterContext { bus, shutdown }).await
+            })
+        };
+        let wait = async |events: &mut tokio::sync::broadcast::Receiver<BusEvent>| -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(events.recv().await?, BusEvent::LmsConnected { .. }) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await??;
+            Ok(())
+        };
+
+        let first = run(CancellationToken::new());
+        wait(&mut events).await?;
+        assert!(aggregator.get_zone("lms:study").await.is_some());
+        down.store(true, Ordering::Relaxed);
+        let failure_budget = get_poll_interval() * (MAX_CONSECUTIVE_POLL_FAILURES + 1);
+        assert!(tokio::time::timeout(failure_budget, first).await??.is_err());
+        assert!(aggregator.get_zone("lms:study").await.is_none());
+        assert_eq!(adapter.get_status().await.player_count, 0);
+
+        down.store(false, Ordering::Relaxed);
+        let shutdown = CancellationToken::new();
+        let recovered = run(shutdown.clone());
+        wait(&mut events).await?;
+        assert!(aggregator.get_zone("lms:study").await.is_some());
+        shutdown.cancel();
+        recovered.await??;
+        projection.abort();
+        server.abort();
+        Ok(())
+    }
 
     // -------------------------------------------------------------------------
     // LMS JSON type tolerance (#407)

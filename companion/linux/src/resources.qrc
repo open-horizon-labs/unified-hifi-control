@@ -1,0 +1,21 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file>NetworkPanel.qml</file>
+        <file>HistoryPanel.qml</file>
+        <file>DiagnosticsPanel.qml</file>
+        <file>LibraryPanel.qml</file>
+        <file>SearchPanel.qml</file>
+        <file>QueuePanel.qml</file>
+        <file>TrackPanel.qml</file>
+        <file>HqpPanel.qml</file>
+        <file alias="DJ.md">DJ.md</file>
+        <file>web/index.html</file>
+        <file>web/player.js</file>
+        <file>web/player.css</file>
+        <file>web/update.js</file>
+        <file alias="hiphidj.png">../../apple_music_ios/Xcode/AppleMusicIOSCompanionHost/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>

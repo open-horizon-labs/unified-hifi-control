@@ -1,10 +1,25 @@
 //! In-process LAN clients for the phone. The host owns the Tokio runtime and config directory.
 
-use std::{net::IpAddr, sync::Arc, time::Instant};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use rust_mcp_sdk::schema::{
+    CallToolRequestParams, CallToolResult, ClientCapabilities, RequestMetaObject, Tool,
+    LATEST_PROTOCOL_VERSION,
+};
 use serde::Deserialize;
-use tokio::{sync::oneshot, task::JoinSet};
+use serde_json::{Map, Value};
+use tokio::{
+    sync::{
+        broadcast::{self, error::RecvError},
+        oneshot, watch, Mutex,
+    },
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 pub mod roon_discovery;
@@ -25,7 +40,11 @@ use crate::{
     coordinator::AdapterCoordinator,
     devices::links::DeviceLinkStore,
     knobs::KnobStore,
+    mcp::handler::HifiMcpHandler,
 };
+
+/// `changes` answers at least this often, so a host notices a stopped runtime promptly.
+pub const CHANGE_HEARTBEAT: Duration = Duration::from_secs(2);
 
 /// Do not derive Debug or Serialize: this contains the host's session credentials.
 #[derive(Deserialize)]
@@ -60,6 +79,9 @@ pub struct StandaloneConfig {
     pub hqp_username: Option<String>,
     pub hqp_password: Option<String>,
     pub devices: bool,
+    /// Keep the shared listening journal. Off unless the host opts in, so an app that
+    /// already keeps its own history never persists a second copy.
+    pub journal: bool,
 }
 
 impl Default for StandaloneConfig {
@@ -90,6 +112,7 @@ impl Default for StandaloneConfig {
             hqp_username: None,
             hqp_password: None,
             devices: false,
+            journal: false,
         }
     }
 }
@@ -113,7 +136,13 @@ impl StandaloneConfig {
 
     async fn find_server(&mut self) -> Result<IpAddr> {
         let servers = roon_discovery::discover().await?;
-        let server = roon_discovery::select(&servers, &self.roon_server_id)?;
+        let selected = self.roon_server_id.trim();
+        let id = if selected.is_empty() {
+            self.roon_core_id.trim()
+        } else {
+            selected
+        };
+        let server = roon_discovery::select(&servers, id)?;
         self.roon_port = server.port;
         Ok(server.host.into())
     }
@@ -127,8 +156,9 @@ impl StandaloneConfig {
             return Ok(None);
         }
         let pin = self.roon_core_id.trim();
+        let selected = self.roon_server_id.trim();
         ensure!(
-            self.roon_server_id.is_empty() || self.roon_server_id == pin,
+            selected.is_empty() || selected == pin,
             "The selected Roon Server does not match the pinned Core. Choose the server again."
         );
         let host = ip.context("Enter the pinned Roon Server IP address")?;
@@ -217,10 +247,41 @@ impl PhoneHqp {
 pub struct StandaloneEngine {
     /// Discovery can be unavailable when restoring settings away from home.
     pub roon_issue: Option<String>,
+    pub(crate) journal_enabled: bool,
+    pub(crate) memory: crate::phone::memory::Memory,
+    pub(crate) performance: crate::phone::performance::Performance,
     pub(crate) hqp: Option<PhoneHqp>,
     state: AppState,
-    settings: AppSettings,
+    mcp: HifiMcpHandler,
+    /// Subscribed before any adapter starts and kept between polls: nothing published
+    /// while the host is busy rereading is lost. Locked by one waiter at a time.
+    changes: Mutex<Changes>,
     tasks: JoinSet<()>,
+}
+
+struct Changes {
+    events: broadcast::Receiver<BusEvent>,
+    companion: watch::Receiver<()>,
+}
+
+/// State whose owner publishes directly to the bus. For rooms and devices,
+/// wait for the aggregator's post-commit notification instead of racing it.
+fn bus_change(event: &BusEvent) -> bool {
+    matches!(
+        event,
+        BusEvent::ZonesFlushed { .. }
+            | BusEvent::DeviceAnomaly { .. }
+            | BusEvent::AdapterConnected { .. }
+            | BusEvent::AdapterDisconnected { .. }
+            | BusEvent::AdapterStopped { .. }
+            | BusEvent::RoonConnected { .. }
+            | BusEvent::RoonDisconnected
+            | BusEvent::HqpConnected { .. }
+            | BusEvent::HqpDisconnected { .. }
+            | BusEvent::LmsConnected { .. }
+            | BusEvent::LmsDisconnected { .. }
+            | BusEvent::ShuttingDown { .. }
+    )
 }
 
 impl StandaloneEngine {
@@ -230,10 +291,7 @@ impl StandaloneEngine {
         let mut roon_issue = None;
         // Restore by identity, not yesterday's DHCP address. A manual endpoint always
         // wins. Never keep other adapters offline just because Roon is unreachable.
-        if config.roon
-            && core.is_none()
-            && (cfg!(target_os = "ios") || !config.roon_server_id.is_empty())
-        {
+        if config.roon && core.is_none() {
             match config.find_server().await {
                 Ok(ip) => core = Some(ip),
                 Err(error) => {
@@ -247,9 +305,11 @@ impl StandaloneEngine {
         settings.capabilities.roon_native_writes = Some(library_enabled);
         crate::tls::install_crypto_provider();
         let bus = bus::create_bus();
+        let changes = bus.subscribe();
         let coordinator = Arc::new(AdapterCoordinator::new(bus.clone()));
         coordinator.register_from_settings(&settings.adapters).await;
-        let aggregator = Arc::new(ZoneAggregator::new(bus.clone()));
+        let (updates, companion_changes) = watch::channel(());
+        let aggregator = Arc::new(ZoneAggregator::new(bus.clone()).with_companion_updates(updates));
         let runtime = bus::runtime::build_runtime(aggregator.clone(), 16, 64);
         let ingress = runtime.projection_ingress;
         let commands = runtime.commands;
@@ -302,7 +362,7 @@ impl StandaloneEngine {
                 commands.clone(),
             ))),
         ));
-        let mut state = AppState::new(
+        let mut state = AppState::new_with_settings(
             roon,
             hqp,
             instances,
@@ -317,6 +377,7 @@ impl StandaloneEngine {
             Vec::new(),
             Instant::now(),
             CancellationToken::new(),
+            Some(Arc::new(settings)),
         )
         .with_reliable_commands(commands.clone());
 
@@ -443,8 +504,20 @@ impl StandaloneEngine {
         let engine = Self {
             roon_issue,
             hqp: phone_hqp,
+            journal_enabled: config.journal,
+            // Only an opted-in host persists the journal; otherwise it lives for this session.
+            memory: if config.journal {
+                crate::phone::memory::Memory::persistent()
+            } else {
+                Default::default()
+            },
+            performance: Default::default(),
+            mcp: HifiMcpHandler::new(state.clone()),
             state,
-            settings,
+            changes: Mutex::new(Changes {
+                events: changes,
+                companion: companion_changes,
+            }),
             tasks,
         };
         if let Err(error) = engine.start_clients().await {
@@ -472,13 +545,82 @@ impl StandaloneEngine {
     }
 
     pub async fn rooms(&self) -> Vec<Zone> {
-        crate::zone_list::visible_zones_from(&self.state.aggregator, &self.settings).await
+        crate::zone_list::visible_zones(&self.state).await
+    }
+
+    /// The MCP tools this engine serves, gated by its own adapter selection.
+    pub fn tools(&self) -> Vec<Tool> {
+        self.mcp.list_tools()
+    }
+
+    /// One MCP `tools/call` through the server's own handler. A failure the SDK would
+    /// report as a protocol error becomes the same `isError` result its transports send.
+    pub async fn call_tool(
+        &self,
+        name: String,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<Value> {
+        let params = CallToolRequestParams {
+            name,
+            arguments,
+            meta: RequestMetaObject::new(LATEST_PROTOCOL_VERSION, ClientCapabilities::default()),
+            input_responses: None,
+            request_state: None,
+        };
+        let result = self
+            .mcp
+            .call_tool(params)
+            .await
+            .unwrap_or_else(CallToolResult::with_error);
+        Ok(serde_json::to_value(result)?)
+    }
+
+    /// True once rooms, devices or a provider connection changed since the previous
+    /// call; false after [`CHANGE_HEARTBEAT`] without one. A lagged subscription counts
+    /// as a change because the gap may have hidden one.
+    pub async fn changes(&self) -> Result<bool> {
+        let mut changes = self
+            .changes
+            .try_lock()
+            .map_err(|_| anyhow!("Only one observer can wait for player changes."))?;
+        let Changes { events, companion } = &mut *changes;
+        let changed = tokio::time::timeout(CHANGE_HEARTBEAT, async {
+            let bus_changed = async {
+                loop {
+                    match events.recv().await {
+                        Ok(event) if bus_change(&event) => break,
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(_)) => break,
+                        // The engine owns the sender; only the heartbeat can end this wait.
+                        Err(RecvError::Closed) => std::future::pending::<()>().await,
+                    }
+                }
+            };
+            tokio::select! {
+                _ = bus_changed => {}
+                Ok(()) = companion.changed() => {}
+            }
+        })
+        .await
+        .is_ok();
+        if changed {
+            // Everything already queued precedes the host's reread, so it is covered too.
+            // Jump to the current tail instead of chasing a busy producer indefinitely.
+            *events = events.resubscribe();
+            let _ = companion.borrow_and_update();
+        }
+        Ok(changed)
     }
 
     pub async fn roon_library_status(&self) -> &'static str {
         use roon::supplemental::RoonSupplementalObservation as Observation;
 
-        if !self.settings.capabilities.roon_native_writes_enabled() {
+        if !self
+            .state
+            .app_settings()
+            .capabilities
+            .roon_native_writes_enabled()
+        {
             return "disabled";
         }
         if self.roon_issue.is_some() {
@@ -509,6 +651,11 @@ impl StandaloneEngine {
             .bus
             .publish(BusEvent::ShuttingDown { reason: None });
         self.tasks.shutdown().await;
+        if self.journal_enabled {
+            if let Err(error) = self.memory.flush().await {
+                tracing::warn!(%error, "Could not save the listening journal on shutdown");
+            }
+        }
     }
 }
 
@@ -563,6 +710,121 @@ mod tests {
         phone.shutdown().await;
         assert!(grant.is_cancelled());
         Ok(())
+    }
+
+    fn zone(zone_id: &str) -> Zone {
+        Zone {
+            zone_id: zone_id.into(),
+            zone_name: zone_id.into(),
+            state: bus::PlaybackState::Stopped,
+            volume_control: None,
+            now_playing: None,
+            source: zone_id.split(':').next().unwrap_or_default().into(),
+            is_controllable: true,
+            is_seekable: false,
+            last_updated: 0,
+            is_play_allowed: true,
+            is_pause_allowed: true,
+            is_next_allowed: true,
+            is_previous_allowed: true,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changes_survive_between_polls_and_cancelled_waiters() -> Result<()> {
+        let engine = StandaloneEngine::start(StandaloneConfig::default()).await?;
+        while engine.changes().await? {}
+        let bus = &engine.state().bus;
+        // Published while nobody waits; both precede the host's reread, so one report.
+        bus.publish(BusEvent::LmsConnected { host: "a".into() });
+        bus.publish(BusEvent::LmsDisconnected { host: "a".into() });
+        assert!(engine.changes().await?);
+        let quiet = tokio::time::Instant::now();
+        assert!(!engine.changes().await?);
+        assert!(quiet.elapsed() >= CHANGE_HEARTBEAT);
+        bus.publish(BusEvent::HealthCheck { timestamp: 1 });
+        assert!(
+            !engine.changes().await?,
+            "traffic that changes nothing visible"
+        );
+
+        // A second observer would split events between hosts.
+        let (first, second) = tokio::join!(engine.changes(), engine.changes());
+        assert!(!first?);
+        assert!(second.is_err());
+        // An abandoned wait returns the subscription with its queue intact.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), engine.changes())
+                .await
+                .is_err()
+        );
+        bus.publish(BusEvent::LmsConnected { host: "a".into() });
+        assert!(engine.changes().await?);
+        engine.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tools_follow_the_engine_selection_not_a_settings_file() -> Result<()> {
+        let engine = StandaloneEngine::start(StandaloneConfig::default()).await?;
+        assert!(!engine
+            .tools()
+            .iter()
+            .any(|tool| tool.name.starts_with("hifi_hqplayer") || tool.name == "hifi_devices"));
+        // Cached tools must follow the same switches as a fresh list; inventory can
+        // otherwise succeed against an inactive device service.
+        let disabled = engine
+            .call_tool(
+                "hifi_devices".into(),
+                Some(Map::from_iter([(
+                    "action".into(),
+                    Value::String("list".into()),
+                )])),
+            )
+            .await?;
+        assert_eq!(disabled["isError"], true);
+        assert_eq!(disabled["structuredContent"]["outcome"], "unsupported");
+        // A server's defaults enable Roon. This engine did not, so its rooms stay hidden.
+        let bus = &engine.state().bus;
+        bus.publish(BusEvent::ZoneDiscovered {
+            zone: zone("roon:den"),
+        });
+        bus.publish(BusEvent::ZoneDiscovered {
+            zone: zone("someprovider:kitchen"),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.state().aggregator.get_zones().await.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let listed = engine.call_tool("hifi_zones".into(), None).await?;
+        assert_ne!(listed["isError"], true);
+        let listed = listed.to_string();
+        assert!(listed.contains("someprovider:kitchen"));
+        assert!(!listed.contains("roon:den"));
+        let rooms = engine.rooms().await;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].zone_id, "someprovider:kitchen");
+        let missing = engine.call_tool("hifi_missing".into(), None).await?;
+        assert_eq!(missing["isError"], true);
+        engine.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn each_host_registers_its_own_roon_extension() {
+        use roon::{IPHONE_EXTENSION_ID, PHONE_EXTENSION_ID, PHONE_EXTENSION_NAME};
+        assert_eq!(
+            PHONE_EXTENSION_ID == IPHONE_EXTENSION_ID,
+            cfg!(target_os = "ios")
+        );
+        assert_eq!(
+            PHONE_EXTENSION_NAME.contains("iOS"),
+            cfg!(target_os = "ios")
+        );
+        let config: StandaloneConfig = serde_json::from_str("{}").unwrap();
+        assert!(!config.journal, "the journal is opt-in");
     }
 
     #[test]

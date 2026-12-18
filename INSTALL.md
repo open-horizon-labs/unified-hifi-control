@@ -36,6 +36,11 @@ Follow the add-on's [complete installation guide](https://github.com/open-horizo
 See the README's [installation section](README.md#installation) for package
 names, Docker Compose, checksums, and signature verification.
 
+## HiPhi DJ
+
+- **Linux:** [Build and install the desktop app](companion/linux/README.md). Choose **Find players** to connect directly or **Use a bridge** to keep using your existing UHC server.
+- **iPhone and iPad:** [Connect local players in the DJ tab](companion/apple_music_ios/README.md). You don’t need to pair Apple Music to use DJ.
+
 ## Apple Music companion
 
 - **iPhone and iPad:** the companion is in alpha. [Request TestFlight access](https://github.com/open-horizon-labs/unified-hifi-control/issues/new?title=Request%20Apple%20Music%20Companion%20TestFlight%20access).

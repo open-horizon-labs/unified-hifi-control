@@ -1,5 +1,5 @@
-//! Narrow, in-process surface for the iOS host. The phone never needs to bind a socket or
-//! issue an MCP request over HTTP. Reuse the same handlers (including their refusal paths).
+//! In-process operations for native companions. No HTTP listener or shadow player state.
+//! Keep the provider handlers and their refusal paths common to every host.
 use crate::adapters::{
     lms::{LmsPlayTarget, LmsSearchResultType},
     musicassistant,
@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 mod collection;
 mod history;
 mod hqp;
+pub(crate) mod memory;
+pub(crate) mod performance;
 mod playing;
 mod volume;
 
@@ -36,6 +38,8 @@ pub enum Request {
         steps: i32,
         #[serde(rename = "outputID")]
         output_id: Option<String>,
+        #[serde(rename = "expectedVolume")]
+        expected_volume: Option<f32>,
     },
     Artwork {
         room: String,
@@ -125,6 +129,7 @@ pub enum Request {
         target: String,
         action: String,
         value: Option<f64>,
+        track: Option<Value>,
     },
     Devices,
     Link {
@@ -148,7 +153,7 @@ pub enum Control {
     Pause,
     Next,
     Previous,
-    Seek { seconds: u32 },
+    Seek { seconds: u32, track: Option<Value> },
 }
 
 fn payload(result: Result<CallToolResult, CallToolError>) -> Result<Value> {
@@ -177,7 +182,7 @@ fn room_view(zone: Zone) -> Value {
         .filter(|v| v.max > v.min && v.step > 0.0);
     json!({
         "id":zone.zone_id, "name":zone.zone_name, "provider":zone.source,
-        "playing":zone.state == PlaybackState::Playing, "current":current,
+        "state":zone.state, "playing":zone.state == PlaybackState::Playing, "current":current,
         "volume":volume.map(|v| v.value), "volumeScale":volume.map(|v| v.scale),
         "volumeMin":volume.map(|v| v.min), "volumeMax":volume.map(|v| v.max),
         "volumeStep":volume.map(|v| v.step), "outputID":volume.and_then(|v| v.output_id.as_deref()),
@@ -190,19 +195,28 @@ fn room_view(zone: Zone) -> Value {
 }
 
 async fn queue_page(state: &crate::api::AppState, room: &str, offset: u32) -> Result<Value> {
-    let mut args = json!({"zone_id":room});
-    if offset != 0 {
-        args["offset"] = offset.into();
-    }
-    let data = payload(queue::handle_queue(state, serde_json::from_value(args)?).await)?;
+    let args = json!({"zone_id":room, "offset":offset});
+    // Only native Roon and LMS have paged MCP reads. Use the same registered
+    // adapter for the other two, without changing the public tool contract.
+    let extension =
+        room.starts_with("roon:") && crate::music_actions::ready(state, room).await.is_none();
+    let data = if extension || room.starts_with("musicassistant:") {
+        let provider = if extension { "roon" } else { "musicassistant" };
+        state
+            .adapter_registry
+            .library_content(provider, "queue_read", &args)
+            .await?
+    } else {
+        payload(queue::handle_queue(state, serde_json::from_value(args)?).await)?
+    };
     let rows = data["items"]
         .as_array()
         .ok_or_else(|| anyhow!("No queue returned."))?;
     let end = u64::from(offset) + rows.len() as u64;
-    let next = data["count"]
+    let more = data["count"]
         .as_u64()
-        .filter(|&count| end < count && !rows.is_empty())
-        .map(|_| end);
+        .map_or_else(|| data["truncated"] == true, |count| end < count);
+    let next = (more && !rows.is_empty()).then_some(end);
     let items: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -224,9 +238,7 @@ async fn queue_page(state: &crate::api::AppState, room: &str, offset: u32) -> Re
             json!({"title":title,"artist":artist,"album":album,"duration":duration})
         })
         .collect();
-    Ok(json!({"items":items,"next":next,
-        "partial":data["count"].is_null() && (data["truncated"] == true ||
-            data["queue"]["items"].as_u64().is_some_and(|count| count > end))}))
+    Ok(json!({"items":items,"next":next,"partial":more && rows.is_empty()}))
 }
 
 fn labels(value: &Value) -> Option<String> {
@@ -408,10 +420,36 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
     Ok(Value::Array(rows))
 }
 
+/// Hosts with their own listening store (notably iOS) must not acquire a second
+/// persistent journal just by refreshing their room list.
+pub async fn companion_request(engine: &StandaloneEngine, request: Value) -> Result<Value> {
+    match request["op"].as_str() {
+        // A set nests several provider operations. Only pay for that large
+        // future on a DJ request, not on every refresh, tap or artwork read.
+        Some("cue") => Box::pin(performance::dispatch(engine, request)).await,
+        Some("journal" | "clearJournal" | "feedback" | "mix") => {
+            ensure!(engine.journal_enabled, "Listening history is disabled.");
+            memory::dispatch(engine, request).await
+        }
+        _ => dispatch(engine, serde_json::from_value(request)?).await,
+    }
+}
+
 pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Value> {
     let state = engine.state();
     let room = match &request {
-        Request::Rooms => return Ok(hqp::rooms(engine).await),
+        Request::Rooms => {
+            let rooms = engine.rooms().await;
+            if engine.journal_enabled {
+                memory::observe(engine, &rooms);
+            }
+            return Ok(hqp::rooms(engine, rooms).await);
+        }
+        Request::RoonConnection if engine.roon_issue.is_some() => {
+            return Ok(
+                json!({"state":"offline","extension":crate::adapters::roon::PHONE_EXTENSION_NAME}),
+            );
+        }
         Request::RoonConnection => return Ok(state.roon.phone_connection().await),
         Request::LibraryStatus => return Ok(json!(engine.roon_library_status().await)),
         Request::RetryRoonRegistration => {
@@ -454,7 +492,10 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
         .ok_or_else(|| anyhow!("The pinned room is no longer available."))?;
     match request {
         Request::Volume {
-            steps, output_id, ..
+            steps,
+            output_id,
+            expected_volume,
+            ..
         } => {
             ensure!(
                 zone.volume_control
@@ -463,6 +504,14 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                     == output_id.as_ref(),
                 "The volume output changed. Check the room and try again."
             );
+            if let Some(expected) = expected_volume {
+                ensure!(
+                    zone.volume_control
+                        .as_ref()
+                        .is_some_and(|v| v.value == expected),
+                    "The volume changed. Check the current level and try again."
+                );
+            }
             volume::adjust(state, &zone, steps).await
         }
         Request::Artwork { key, .. } => playing::artwork(state, &zone, &key).await,
@@ -522,7 +571,8 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                 Control::Pause => ("pause", None),
                 Control::Next => ("next", None),
                 Control::Previous => ("previous", None),
-                Control::Seek { seconds } => {
+                Control::Seek { seconds, track } => {
+                    playing::check_recording(&zone, track.as_ref())?;
                     ensure!(zone.is_seekable, "This track is not seekable.");
                     ("seek", Some(seconds))
                 }

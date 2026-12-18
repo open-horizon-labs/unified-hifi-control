@@ -54,10 +54,15 @@ fn adjustment(
         return Ok(None);
     }
 
-    // Roon caps relative changes per command. Use its range-checked, readback-confirmed
-    // absolute path so a large gesture isn't silently shortened. Other endpoints accept
-    // the native delta and can resolve it against the level at dispatch.
-    Ok(Some(if provider == ZoneTarget::Roon {
+    // Only a native Roon output has the per-command relative limit. An amplifier
+    // linked to a Roon room owns the level and must apply the tap as a delta,
+    // rather than overwriting intervening changes with a stale absolute level.
+    let native_roon = provider == ZoneTarget::Roon
+        && volume
+            .output_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("roon:"));
+    Ok(Some(if native_roon {
         ("volume_set", target)
     } else if steps > 0 {
         ("volume_up", target - current)
@@ -104,8 +109,24 @@ mod tests {
     }
 
     #[test]
+    fn a_roon_rooms_linked_amplifier_uses_its_own_relative_gain() {
+        let mut volume = VolumeControl {
+            output_id: Some("denon:0006781E0AB8:main".into()),
+            ..amplifier()
+        };
+        let plan = |v: &VolumeControl, steps| adjustment(ZoneTarget::Roon, Some(v), steps).unwrap();
+        assert_eq!(plan(&volume, 33), Some(("volume_up", 16.5)));
+        assert_eq!(plan(&volume, -3), Some(("volume_down", 1.5)));
+        volume.value = -5.5;
+        assert_eq!(plan(&volume, 33), Some(("volume_up", 0.5)));
+    }
+
+    #[test]
     fn large_bursts_stop_at_native_limits_without_overflow_or_an_extra_write() {
-        let mut volume = amplifier();
+        let mut volume = VolumeControl {
+            output_id: Some("roon:output".into()),
+            ..amplifier()
+        };
         let plan = |v: &VolumeControl, steps| adjustment(ZoneTarget::Roon, Some(v), steps).unwrap();
         assert_eq!(plan(&volume, 33), Some(("volume_set", -12.5)));
         assert_eq!(plan(&volume, i32::MAX), Some(("volume_set", -5.0)));

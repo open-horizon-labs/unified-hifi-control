@@ -88,6 +88,19 @@ impl Default for ProviderAuthState {
 }
 
 impl ProviderAuthState {
+    /// An embedded host supplies its own credentials. Never open an inherited
+    /// server key path or import a server's OAuth configuration.
+    pub(super) fn unavailable() -> Self {
+        Self {
+            spotify: Default::default(),
+            pending: Default::default(),
+            credentials: None,
+            oauth: Default::default(),
+            musicassistant: Default::default(),
+            musicassistant_credentials: None,
+        }
+    }
+
     /// Construct state with an explicit credential store (tests and operators
     /// that inject a QNAP secret-backed path).
     pub fn with_credential_store(store: EncryptedCredentialStore) -> Self {

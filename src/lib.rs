@@ -42,7 +42,7 @@ pub mod brand;
 pub mod app;
 
 // Dioxus components (official dx components)
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod components;
 
 // Device identity catalog is shared by the server and controller management UI.
