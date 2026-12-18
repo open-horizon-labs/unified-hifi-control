@@ -23,6 +23,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -31,9 +34,10 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.roundToIntRect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import com.openhorizonlabs.hiphi.DJEngine
 import org.json.JSONObject
@@ -60,17 +64,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        val layouts = WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this)
-        setContent {
-            val layout by layouts.collectAsStateWithLifecycle(initialValue = null)
-            val fold = layout?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull { it.isSeparating }
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
-                Surface(Modifier.fillMaxSize()) {
-                    val error = engineError
-                    if (error == null) DJApp(dj, fold) else Text(error, Modifier.safeDrawingPadding().padding(24.dp))
-                }
-            }
+        setDJContent {
+            val error = engineError
+            if (error == null) DJApp(dj)
+            else Text(error, Modifier.safeDrawingPadding().padding(24.dp))
         }
     }
 
@@ -82,6 +79,20 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         if (!isChangingConfigurations && engineError == null) dj.background()
         super.onStop()
+    }
+}
+
+internal fun ComponentActivity.setDJContent(content: @Composable () -> Unit) {
+    enableEdgeToEdge()
+    val layouts = WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this)
+    setContent {
+        val layout by layouts.collectAsStateWithLifecycle(initialValue = null)
+        val hinge = remember(layout, LocalConfiguration.current) { hinge(layout) }
+        MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
+            Surface(Modifier.fillMaxSize()) {
+                CompositionLocalProvider(LocalHinge provides hinge, content = content)
+            }
+        }
     }
 }
 
@@ -126,37 +137,33 @@ enum class Page(val label: String) {
 }
 
 @Composable
-fun DJApp(dj: DJSession, fold: FoldingFeature? = null) {
+private fun DJApp(dj: DJSession) {
+    val hinge = LocalHinge.current
     val page = dj.page
     BackHandler(page != Page.Deck) { dj.back() }
     val density = LocalDensity.current
-    val insets = WindowInsets.safeDrawing
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val book = fold?.orientation == FoldingFeature.Orientation.VERTICAL
-        val split = book || (fold == null && maxWidth >= 840.dp)
-        val first = with(density) { fold?.bounds?.let { (if (book) it.left else it.top).toDp() } }
-        val last = with(density) { fold?.bounds?.let { (if (book) it.right else it.bottom).toDp() } }
-        if (split || fold != null) {
+        val split = hinge?.vertical ?: (maxWidth >= 840.dp)
+        val first = with(density) { hinge?.start?.toDp() }
+        val last = with(density) { hinge?.end?.toDp() }
+        if (split || hinge != null) {
             // Coordinates are window-relative. Keep both panes and every touch target off the hinge.
             val other = if (page == Page.Deck) {
                 if (dj.room == null) Page.Players else Page.Controls
             } else page
             if (split) Row(Modifier.fillMaxSize()) {
-                Pane(dj, Page.Deck, Modifier.width(first ?: (this@BoxWithConstraints.maxWidth * 0.45f)).fillMaxHeight()
-                    .windowInsetsPadding(insets.only(WindowInsetsSides.Left + WindowInsetsSides.Vertical)), true, true)
+                Pane(dj, Page.Deck, Modifier.width(first ?: (this@BoxWithConstraints.maxWidth * 0.45f)).fillMaxHeight(),
+                    true, WindowInsetsSides.Left + WindowInsetsSides.Vertical)
                 if (last != null && first != null) Spacer(Modifier.width(last - first)) else VerticalDivider()
-                Pane(dj, other, Modifier.weight(1f).fillMaxHeight()
-                    .windowInsetsPadding(insets.only(WindowInsetsSides.Right + WindowInsetsSides.Vertical)), false, true)
+                Pane(dj, other, Modifier.weight(1f).fillMaxHeight(), false, WindowInsetsSides.Right + WindowInsetsSides.Vertical)
             } else Column(Modifier.fillMaxSize()) {
-                Pane(dj, Page.Deck, Modifier.height(first!!).fillMaxWidth()
-                    .windowInsetsPadding(insets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)), true, true)
+                Pane(dj, Page.Deck, Modifier.height(first!!).fillMaxWidth(), true, WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
                 Spacer(Modifier.height(last!! - first))
-                Pane(dj, other, Modifier.weight(1f).fillMaxWidth()
-                    .windowInsetsPadding(insets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)), false, true)
+                Pane(dj, other, Modifier.weight(1f).fillMaxWidth(), false, WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
             }
-        } else Pane(dj, page, Modifier.fillMaxSize().safeDrawingPadding(), true)
+        } else Pane(dj, page, Modifier.fillMaxSize(), true)
     }
-    if (dj.confirmation.isNotBlank()) AlertDialog(
+    if (dj.confirmation.isNotBlank()) PaneAlert(
         onDismissRequest = dj::end, title = { Text("Keep the next song?") },
         text = { Text(dj.confirmation, Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton({ dj.cue("accept") }, enabled = !dj.busy) { Text("Add to end") } },
@@ -164,36 +171,60 @@ fun DJApp(dj: DJSession, fold: FoldingFeature? = null) {
     )
 }
 
+@Composable
+private fun Pane(dj: DJSession, page: Page, modifier: Modifier, primary: Boolean, edges: WindowInsetsSides? = null) {
+    var bounds by remember { mutableStateOf<IntRect?>(null) }
+    val spanned = LocalHinge.current != null
+    val measure = if (spanned) Modifier.onGloballyPositioned {
+        bounds = it.boundsInWindow().roundToIntRect()
+    } else Modifier
+    CompositionLocalProvider(LocalMenuBounds provides if (spanned) bounds else null) {
+        PaneContents(dj, page, modifier, primary, edges, measure)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Pane(dj: DJSession, page: Page, modifier: Modifier, primary: Boolean, side: Boolean = false) {
-    Column(modifier) {
+private fun PaneContents(dj: DJSession, page: Page, modifier: Modifier, primary: Boolean, edges: WindowInsetsSides?, measure: Modifier) {
+    val side = edges != null
+    val navigation = (page == Page.Deck || page == Page.Controls || page == Page.Search) &&
+        (!side || (!primary && dj.room?.optBoolean("canSearch") == true)) && !WindowInsets.isImeVisible
+    val safe = WindowInsets.safeDrawing
+    val insets = if (edges == null) safe else safe.only(edges)
+    // Let the bar paint through the gesture area, but keep its buttons above it.
+    val outer = if (navigation) insets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top) else insets
+    Column(modifier.windowInsetsPadding(outer).then(measure)) {
         Header(dj, page, primary)
-        if (primary) {
-            if (dj.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            val playersVisible = dj.page == Page.Players || (side && dj.page == Page.Deck && dj.room == null)
-            Status(dj, playersVisible)
-        }
-        Box(Modifier.fillMaxWidth().weight(1f)) {
-            when (page) {
-                Page.Deck -> Deck(dj)
-                Page.Controls -> Controls(dj, !side)
-                Page.Players -> Players(dj)
-                Page.Library -> Library(dj)
-                Page.Search -> Search(dj)
-                Page.Queue -> Queue(dj)
-                Page.Details, Page.Lyrics -> Record(dj, page == Page.Lyrics)
-                Page.History -> History(dj)
-                Page.Profile -> Profile(dj)
-                Page.Models -> ModelSettings(dj)
-                Page.Diagnostics -> Diagnostics(dj)
-                Page.HQPlayer -> HQPlayer(dj)
-                Page.Bridge -> Bridge(dj)
+        if (primary && dj.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            Column(Modifier.fillMaxSize()) {
+                if (primary) {
+                    val playersVisible = dj.page == Page.Players || (side && dj.page == Page.Deck && dj.room == null)
+                    // Bound a long notice without reserving space for a short one.
+                    Status(dj, playersVisible, Modifier.heightIn(max = this@BoxWithConstraints.maxHeight / 3))
+                }
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    when (page) {
+                        Page.Deck -> Deck(dj)
+                        Page.Controls -> Controls(dj, !side)
+                        Page.Players -> Players(dj)
+                        Page.Library -> Library(dj)
+                        Page.Search -> Search(dj)
+                        Page.Queue -> Queue(dj)
+                        Page.Details, Page.Lyrics -> Record(dj, page == Page.Lyrics)
+                        Page.History -> History(dj)
+                        Page.Profile -> Profile(dj)
+                        Page.Models -> ModelSettings(dj)
+                        Page.Diagnostics -> Diagnostics(dj)
+                        Page.HQPlayer -> HQPlayer(dj)
+                        Page.Bridge -> Bridge(dj)
+                    }
+                }
             }
+            if (primary) SnackbarHost(dj.acknowledgements, Modifier.align(Alignment.BottomCenter))
         }
-        if ((page == Page.Deck || page == Page.Controls || page == Page.Search) &&
-            (!side || (!primary && dj.room?.optBoolean("canSearch") == true)) && !WindowInsets.isImeVisible) {
-            NavigationBar(windowInsets = WindowInsets(0, 0, 0, 0)) {
+        if (navigation) {
+            NavigationBar(windowInsets = insets.only(WindowInsetsSides.Bottom)) {
                 for (target in listOf(Page.Deck, Page.Search, Page.Controls)) {
                     if (side && target == Page.Deck) continue
                     if (target == Page.Search && dj.room?.optBoolean("canSearch") != true) continue
@@ -225,7 +256,7 @@ private fun Header(dj: DJSession, page: Page, primary: Boolean) {
                 Spacer(Modifier.width(6.dp))
                 Text(dj.room?.str("name") ?: "Rooms", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            DropdownMenu(choosing, { choosing = false }) {
+            PaneMenu(choosing, { choosing = false }) {
                 for (room in dj.rooms) DropdownMenuItem(
                     text = { Text(roomLabel(room)) },
                     onClick = { choosing = false; dj.pin(room.str("id")) },
@@ -236,7 +267,7 @@ private fun Header(dj: DJSession, page: Page, primary: Boolean) {
         }
         if (primary) Box {
             IconButton({ more = true }) { Icon(Icons.Filled.MoreVert, "More options") }
-            DropdownMenu(more, { more = false }) {
+            PaneMenu(more, { more = false }) {
                 for (target in listOf(Page.Players, Page.Library, Page.HQPlayer, Page.History, Page.Profile, Page.Models, Page.Diagnostics, Page.Bridge)) {
                     if (target == Page.Library && !dj.roomId.startsWith("roon:")) continue
                     if (target == Page.HQPlayer && dj.room?.str("hqpTarget").isNullOrBlank()) continue
@@ -250,18 +281,24 @@ private fun Header(dj: DJSession, page: Page, primary: Boolean) {
 private fun roomLabel(room: JSONObject) = "${room.str("name")} · ${room.str("provider")}"
 
 @Composable
-private fun ColumnScope.Status(dj: DJSession, playersVisible: Boolean) {
+private fun Status(dj: DJSession, playersVisible: Boolean, modifier: Modifier) {
     val connection = dj.connection
-    val approval = !playersVisible && connection.str("state") == "authorizing"
+    val direct = connection.directRoon()
+    val approval = !playersVisible && connection.str("state") == "authorizing" && direct != DirectRoon.Ready
     if (!approval && dj.notice.isBlank()) return
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth().weight(0.45f, fill = false)) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
             .semantics { liveRegion = LiveRegionMode.Polite }) {
             if (approval) {
-                Text("Authorize in Roon", style = MaterialTheme.typography.titleMedium)
-                Text("On ${connection.str("server", "your server")}, open Settings → Extensions. Enable ${connection.str("extension", "HiPhi DJ (Android)")}.",
-                    style = MaterialTheme.typography.bodyMedium)
-                TextButton(dj::retryApproval, enabled = !dj.busy) { Text("Request approval again") }
+                val extension = LanSettings.extensionName(connection)
+                Text(LanSettings.roonHeadline(connection, extension), style = MaterialTheme.typography.bodyMedium)
+                if (direct != null) {
+                    Text("Recommended: Enable $extension in Roon → Settings → Extensions.", style = MaterialTheme.typography.bodyMedium)
+                    DirectRoonButton(dj, connection, !dj.busy)
+                }
+                if (direct?.optedIn != true) {
+                    TextButton(dj::retryApproval, enabled = !dj.busy) { Text("Request approval again") }
+                }
             }
             if (dj.notice.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(dj.notice, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)

@@ -46,6 +46,23 @@ fn credited(artist: &str, name: &str) -> bool {
         })
 }
 
+/// A single artist seed can include a catalog qualifier. Roon's fuzzy hits
+/// are suggestions, not proof of either the credit or the qualifier.
+pub(super) fn matches_request(track: &Track, artist: Option<&str>, query: &str) -> bool {
+    let Some(artist) = artist.filter(|a| !a.is_empty()) else {
+        return true;
+    };
+    if !(track.credits(artist) || credited(&track.artist, artist)) {
+        return false;
+    }
+    let Some(theme) = query.strip_prefix(artist).and_then(|s| s.strip_prefix(' ')) else {
+        return true;
+    };
+    contains(&track.title, theme)
+        || track.album.as_deref().is_some_and(|a| contains(a, theme))
+        || track.genre.as_deref().is_some_and(|g| contains(g, theme))
+}
+
 fn heard(event: &Event, track: &Track) -> bool {
     !event.title.is_empty()
         && key(&event.title) == key(&track.title)
@@ -164,14 +181,10 @@ impl Selection<'_> {
         )
     }
 
-    fn eligible(&self, track: &Track, excluding: &[Track]) -> bool {
+    fn eligible(&self, track: &Track, excluding: &[Track], query: &str) -> bool {
         track.playable()
             && !track.artist.trim().is_empty()
-            && self
-                .brief
-                .required_artist
-                .as_deref()
-                .is_none_or(|artist| track.credits(artist) || credited(&track.artist, artist))
+            && matches_request(track, self.brief.required_artist.as_deref(), query)
             && !self.excluded(track)
             && !self
                 .room
@@ -224,7 +237,7 @@ impl Selection<'_> {
             for track in &page.tracks {
                 if track.kind() != super::model::Kind::Recording
                     || track.kind.is_none()
-                    || !self.eligible(track, excluding)
+                    || !self.eligible(track, excluding, "")
                 {
                     continue;
                 }
@@ -295,7 +308,7 @@ impl Selection<'_> {
             .filter(|anchor| key(query) == key(&anchor.artist));
         for track in tracks {
             if anchor.is_none_or(|a| track.credits(&a.artist) || credited(&track.artist, &a.artist))
-                && self.eligible(&track, excluding)
+                && self.eligible(&track, excluding, query)
                 && self.allows(&track)
             {
                 turn.record("Mix pick", format!("{} — {}", track.title, track.artist));

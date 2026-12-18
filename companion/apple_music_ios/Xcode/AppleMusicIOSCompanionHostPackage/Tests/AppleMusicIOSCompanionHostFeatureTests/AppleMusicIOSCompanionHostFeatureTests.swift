@@ -118,7 +118,7 @@ import MusicKit
     #expect(result.error?.code == "queue_visibility_unavailable")
 }
 
-@Test func hqpWebCredentialsAreOptionalAndNeverFollowAnEndpointChange() throws {
+@Test func hqpWebCredentialsAreOptionalAndPortsMustBeValid() throws {
     var settings = LANSettings()
     settings.hqplayer = true
     settings.hqpHost = "studio.local"
@@ -132,16 +132,127 @@ import MusicKit
     #expect(config["hqpWebPort"] as? UInt16 == 8999)
     #expect(config["hqpUsername"] as? String == "owner")
     #expect(config["hqpPassword"] as? String == "test-pass")
-    var host = restored, nativePort = restored, webPort = restored
-    host.hqpHost = "elsewhere.local"
-    nativePort.hqpPort = "9876"
-    webPort.hqpWebPort = "9876"
-    for other in [host, nativePort, webPort] {
-        #expect(try other.configuration()["hqpUsername"] == nil)
-        #expect(try other.configuration()["hqpPassword"] == nil)
-    }
     restored.hqpWebPort = "0"
     #expect(throws: (any Error).self) { try restored.configuration() }
+}
+
+@Test func automaticPlayerEditsNeverSendSavedCredentialsToAnotherEndpoint() {
+    var saved = LANSettings()
+    saved.lms = true
+    saved.lmsHost = "lms.local"
+    saved.lmsUser = "owner"
+    saved.lmsPassword = "saved-password"
+    saved.musicAssistant = true
+    saved.maHost = "ma.local"
+    saved.maToken = "saved-token"
+    saved.hqplayer = true
+    saved.hqpHost = "hqp.local"
+    saved.hqpUsername = "owner"
+    saved.hqpPassword = "saved-password"
+
+    var draft = saved
+    draft.lmsHost = "replacement.local"
+    draft.maTLS = false
+    draft.hqpWebPort = "8089"
+    let changes = draft.changedCredentialEndpoints(from: saved)
+    #expect(changes == [.lms, .musicAssistant, .hqplayer])
+    var canceled = draft
+    canceled.restoreCredentialPlayers(changes, from: saved)
+    #expect(canceled == saved)
+    draft.clearCredentials(for: changes)
+    #expect(draft.lmsUser.isEmpty && draft.lmsPassword.isEmpty)
+    #expect(draft.maToken.isEmpty)
+    #expect(draft.hqpUsername == nil && draft.hqpPassword == nil)
+
+    var reverted = saved
+    reverted.hqpWebPort = "8089"
+    reverted.hqpWebPort = "8088" // Equivalent to the unset default.
+    #expect(reverted.changedCredentialEndpoints(from: saved).isEmpty)
+    #expect(reverted.hqpPassword == saved.hqpPassword)
+}
+
+@Test func incompletePlayerEditsDoNotReplaceAnExistingConnection() throws {
+    var saved = LANSettings()
+    saved.roon = true
+    saved.roonHost = "192.168.1.10"
+    saved.roonCoreID = "c9d1cc72-8253-40b5-8c32-af6657c08f77"
+    var draft = saved
+    draft.roonHost = "192.168.1."
+    draft.upnp = true
+    #expect(throws: (any Error).self) {
+        try saved.complete(.roon, from: draft, manualRoon: true, collections: true, server: nil)
+    }
+    try saved.complete(.discovery, from: draft, manualRoon: true, collections: true, server: nil)
+    #expect(saved.roonHost == "192.168.1.10")
+    #expect(saved.hasRoonLibrary)
+    #expect(saved.upnp)
+}
+
+@Test func turningOffTheLastPlayerKeepsItsSavedLogin() throws {
+    var saved = LANSettings()
+    saved.musicAssistant = true
+    saved.maHost = "ma.local"
+    saved.maToken = "saved-token"
+    var draft = saved
+    draft.musicAssistant = false
+    draft.maHost = ""
+    draft.maToken = ""
+    try saved.complete(.musicAssistant, from: draft, manualRoon: false, collections: false, server: nil)
+    let restored = try JSONDecoder().decode(LANSettings.self, from: JSONEncoder().encode(saved))
+    #expect(!restored.hasPlayers)
+    #expect(restored.maHost == "ma.local")
+    #expect(restored.maToken == "saved-token")
+}
+
+@Test func turningOffRoonLibraryPreservesTheServerAndPairedCore() throws {
+    var saved = LANSettings()
+    saved.roon = true
+    saved.roonCoreID = "c9d1cc72-8253-40b5-8c32-af6657c08f77"
+    let draft = saved
+    try saved.complete(.roon, from: draft, manualRoon: false, collections: false, server: nil)
+    let restored = try JSONDecoder().decode(LANSettings.self, from: JSONEncoder().encode(saved))
+    #expect(!restored.hasRoonLibrary)
+    #expect(restored.roonCoreID == draft.roonCoreID)
+    #expect(restored.knownRoonServerID == draft.roonCoreID)
+    #expect(try restored.configuration()["roonCoreID"] == nil)
+}
+
+@Test func directRoonFollowsThePendingRegistrationNotJustTheServerName() throws {
+    func pending(_ status: String, id: String) throws -> RoonConnection {
+        let json = #"{"state":"authorizing","server":"Studio","extension":"HiPhi DJ (iOS)","directID":"\#(id)","direct":"\#(status)"}"#
+        return try JSONDecoder().decode(RoonConnection.self, from: Data(json.utf8))
+    }
+
+    let first = try pending("available", id: "first:request")
+    #expect(first.waitingForRooms)
+    #expect(first.activeDirectID == nil)
+    for status in ["connecting", "unavailable"] {
+        let attempt = try pending(status, id: "first:request")
+        #expect(attempt.waitingForRooms)
+        #expect(attempt.activeDirectID == "first:request")
+    }
+    let ready = try pending("ready", id: "first:request")
+    #expect(!ready.waitingForRooms)
+    #expect(ready.activeDirectID == "first:request")
+
+    let approved = try JSONDecoder().decode(RoonConnection.self, from: Data(#"{"state":"connected"}"#.utf8))
+    #expect(!approved.waitingForRooms)
+    #expect(approved.directOption == nil)
+    let revoked = try pending("available", id: "next:request")
+    #expect(revoked != first)
+    #expect(revoked.waitingForRooms)
+    #expect(revoked.activeDirectID == nil)
+    #expect(revoked.directOption?.id == "next:request")
+    #expect(try pending("available", id: "").directOption == nil)
+}
+
+@Test func newRoonDiscoveryDoesNotSwitchAwayFromAKnownServerSilently() {
+    let known = RoonServer(id: "home", name: "Home", host: "192.168.1.10", port: 9330)
+    let other = RoonServer(id: "other", name: "Other", host: "192.168.1.11", port: 9330)
+    #expect(LANSettings.automaticRoonChoice(from: [known], knownID: nil)?.id == known.id)
+    #expect(LANSettings.automaticRoonChoice(from: [known], knownID: known.id)?.id == known.id)
+    #expect(LANSettings.automaticRoonChoice(from: [other], knownID: known.id) == nil)
+    #expect(LANSettings.automaticRoonChoice(from: [known, other], knownID: known.id) == nil)
 }
 
 @Test func automaticRoonUsesAdvertisedPortWithoutPersistingTheAddress() throws {

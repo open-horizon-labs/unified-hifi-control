@@ -2,6 +2,8 @@
 //!
 //! Connects to Roon Core via SOOD discovery and WebSocket protocol.
 
+#[cfg(feature = "standalone")]
+mod direct;
 pub mod native;
 pub mod supplemental;
 
@@ -1097,6 +1099,7 @@ struct RoonState {
 struct PendingRegistration {
     server: String,
     retry: CancellationToken,
+    direct: Option<Arc<direct::Offer>>,
 }
 
 async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) -> Option<HashMap<String, Zone>> {
@@ -1104,7 +1107,9 @@ async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) -> Option<Hash
     let was_visible = state.connected;
     state.connected = false;
     #[cfg(feature = "standalone")]
-    let was_visible = state.awaiting_registration.take().is_some() || was_visible;
+    let pending = state.awaiting_registration.take();
+    #[cfg(feature = "standalone")]
+    let was_visible = pending.is_some() || was_visible;
     #[cfg(feature = "standalone")]
     state.zone_snapshot.take();
     state.core_name = None;
@@ -1117,6 +1122,11 @@ async fn clear_roon_runtime_state(state: &Arc<RwLock<RoonState>>) -> Option<Hash
     state.pending_browses.clear();
     state.pending_loads.clear();
     state.pending_queue.take();
+    drop(state);
+    #[cfg(feature = "standalone")]
+    if let Some(offer) = pending.and_then(|p| p.direct) {
+        offer.retire().await;
+    }
     (was_visible || !zones.is_empty()).then_some(zones)
 }
 
@@ -1297,6 +1307,8 @@ pub struct RoonRuntimeBridge {
     publication_gate: Arc<Semaphore>,
     pending: Arc<Mutex<Option<PendingRoonCommand>>>,
     supplemental: Arc<supplemental::Pairing>,
+    #[cfg(feature = "standalone")]
+    direct: Option<Arc<direct::Host>>,
 }
 
 struct PendingRoonCommand {
@@ -1379,6 +1391,8 @@ impl RoonRuntimeBridge {
             publication_gate: Arc::new(Semaphore::new(1)),
             pending: Arc::new(Mutex::new(None)),
             supplemental: Arc::new(supplemental::Pairing::default()),
+            #[cfg(feature = "standalone")]
+            direct: None,
         }
     }
 
@@ -1642,8 +1656,19 @@ impl RoonAdapter {
         let extension = self.identity.name;
         if state.connected {
             json!({"state":"connected","server":state.core_name,"extension":extension})
-        } else if let Some(pending) = &state.awaiting_registration {
-            json!({"state":"authorizing","server":pending.server,"extension":extension})
+        } else if let Some(pending) = state
+            .awaiting_registration
+            .as_ref()
+            .filter(|p| !p.retry.is_cancelled())
+        {
+            let mut status =
+                json!({"state":"authorizing","server":pending.server,"extension":extension});
+            let offer = pending.direct.clone();
+            drop(state);
+            if let Some(offer) = offer {
+                offer.describe(&mut status).await;
+            }
+            status
         } else {
             json!({"state":"connecting","extension":extension})
         }
@@ -1651,17 +1676,15 @@ impl RoonAdapter {
 
     #[cfg(feature = "standalone")]
     pub(crate) async fn retry_registration(&self) -> Result<()> {
-        let pending = self
-            .state
-            .write()
-            .await
-            .awaiting_registration
-            .take()
-            .context(
-                "Roon is no longer waiting for approval. Refresh rooms to check the connection.",
-            )?;
-        self.bus.publish(BusEvent::RoonDisconnected);
+        let state = self.state.read().await;
+        let pending = state.awaiting_registration.as_ref().context(
+            "Roon is no longer waiting for approval. Refresh rooms to check the connection.",
+        )?;
+        if let Some(offer) = &pending.direct {
+            offer.invalidate();
+        }
         pending.retry.cancel();
+        // The event loop owns teardown, including retiring any direct rooms.
         Ok(())
     }
 
@@ -2645,7 +2668,8 @@ impl RoonAdapter {
             let items = self
                 .phone_search_rows(zone, &session, list.count, None)
                 .await?;
-            pages.push(json!({"session_key":session, "items":items}));
+            // A Roon artist can have the same action_list hint as a track.
+            pages.push(json!({"session_key":session, "group":group.title, "items":items}));
         }
         Ok(Value::Array(pages))
     }
@@ -4012,16 +4036,9 @@ impl RoonAdapter {
     /// either the Core already invoked it (see below), or a new list to
     /// search/descend.
     ///
-    /// # Browsing an `Action` item invokes it -- it does not open a menu
-    ///
-    /// Confirmed by `tests/mock_servers/roon_core.rs::handle_browse`'s own
-    /// "Invoking an action does not produce a list" case (its comment there
-    /// records that nothing in this repo read `BrowseResult::action` before
-    /// #545, so this was never caught): a `hint: action` item's browse
-    /// response carries `action: none`/`message`, not `action: list`, and
-    /// the load-bearing fact is which *response* came back, not the item's
-    /// own `hint` -- a `hint: action_list` item behaves the same way once
-    /// its own children resolve to a single directly-invokable action.
+    /// An `action_list` sometimes invokes directly instead of opening a
+    /// submenu. A known terminal `action` goes through `invoke_leaf`: a list
+    /// returned after that write is not permission to send another one.
     /// Checking `browse_result.action` here, instead of unconditionally
     /// calling `load()` afterward the way this method's predecessor did, is
     /// what fixes #545's play-matcher bug: the old code always reloaded and
@@ -4066,11 +4083,48 @@ impl RoonAdapter {
 
     async fn invoke_leaf(&self, session: &str, zone: &str, item: &BrowseItem) -> Result<()> {
         let key = item.item_key.as_deref().context("Action has no item_key")?;
+        let reply = self
+            .browse(BrowseOpts {
+                multi_session_key: Some(session.into()),
+                item_key: Some(key.into()),
+                zone_or_output_id: Some(zone.into()),
+                ..Default::default()
+            })
+            .await?;
         anyhow::ensure!(
-            self.enter_item(session, zone, key).await?.is_none(),
-            "Roon returned another menu instead of invoking the action."
+            !matches!(reply.action, BrowseAction::List),
+            "Roon returned another menu after the action."
         );
         Ok(())
+    }
+
+    /// Only an action_list can wrap another verb (e.g. Play Album → Play Now).
+    async fn invoke_match(
+        &self,
+        session: &str,
+        zone: &str,
+        item: &BrowseItem,
+        action: PlayAction,
+        title: &str,
+    ) -> Result<String> {
+        if matches!(item.hint, Some(ItemHint::Action)) {
+            self.invoke_leaf(session, zone, item).await?;
+        } else {
+            let key = item.item_key.as_deref().context("Action has no item_key")?;
+            if let Some(items) = self.enter_item(session, zone, key).await? {
+                let Some(inner) = find_action_item(&items, action) else {
+                    let available: Vec<_> = items.iter().map(|i| &i.title).collect();
+                    anyhow::bail!(
+                        "Action '{}' not available. Available: {:?}",
+                        action.canonical_verb(),
+                        available
+                    );
+                };
+                self.invoke_leaf(session, zone, inner).await?;
+                return Ok(format!("{}: {}", inner.title, item.title));
+            }
+        }
+        Ok(format!("{}: {title}", item.title))
     }
 
     /// Shared body of [`Self::play_item`] and [`Self::play_ref`]: browse into
@@ -4109,38 +4163,9 @@ impl RoonAdapter {
             };
 
             if let Some(matched) = find_action_item(&items, action) {
-                let verb = matched.title.clone();
-                let key = matched
-                    .item_key
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-
-                match self.enter_item(session_key, bare_zone_id, &key).await? {
-                    // `matched` was itself directly invokable (the common
-                    // case: a `hint: action` row like "Play Playlist", or a
-                    // `hint: action_list` row whose own browse turns out to
-                    // invoke rather than list -- Roon does not promise which,
-                    // so this is decided by the response either way).
-                    None => return Ok(format!("{verb}: {container_title}")),
-                    // `matched` was an `action_list` wrapper needing one more
-                    // descent (the "double-nested action_list" case: e.g.
-                    // "Play Album" opens a menu of "Play Now"/"Queue"/"Start
-                    // Radio"). Search that menu for the same intent and
-                    // invoke it, requiring a terminal response.
-                    Some(inner_items) => {
-                        let Some(inner_matched) = find_action_item(&inner_items, action) else {
-                            let available: Vec<_> = inner_items.iter().map(|i| &i.title).collect();
-                            return Err(anyhow::anyhow!(
-                                "Action '{}' not available. Available: {:?}",
-                                action.canonical_verb(),
-                                available
-                            ));
-                        };
-                        self.invoke_leaf(session_key, bare_zone_id, inner_matched)
-                            .await?;
-                        return Ok(format!("{}: {verb}", inner_matched.title));
-                    }
-                }
+                return self
+                    .invoke_match(session_key, bare_zone_id, matched, action, &container_title)
+                    .await;
             }
 
             // No row at this level directly names the requested intent --
@@ -4212,11 +4237,7 @@ impl RoonAdapter {
 
     /// Invoke the action row at `item_key` (`item_title` is that row's own
     /// title, e.g. "Play Album"), matching `action`'s intent rather than an
-    /// exact literal. Shared by `search_and_play`'s fallbacks below --
-    /// `resolve_item_key` above inlines the same `enter_item`+
-    /// [`find_action_item`] steps itself, since it also needs to thread a
-    /// human-readable container title through that this method's older,
-    /// narrower call sites never had.
+    /// exact literal. Shared by `search_and_play`'s fallbacks.
     async fn execute_play_action(
         &self,
         session_key: &str,
@@ -4241,31 +4262,8 @@ impl RoonAdapter {
                 available
             ));
         };
-        let verb = matched.title.clone();
-        let key = matched
-            .item_key
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Action has no item_key"))?;
-
-        match self.enter_item(session_key, zone_id, &key).await? {
-            None => Ok(format!("{verb}: {item_title}")),
-            // Double-nested action_list: `matched` was itself a wrapper
-            // (e.g. an inner "Play Album" opening "Play Now"/"Queue"/"Start
-            // Radio") -- search that menu for the same intent.
-            Some(inner_items) => {
-                let Some(inner_matched) = find_action_item(&inner_items, action) else {
-                    let available: Vec<_> = inner_items.iter().map(|i| &i.title).collect();
-                    return Err(anyhow::anyhow!(
-                        "Action '{}' not available. Available: {:?}",
-                        action.canonical_verb(),
-                        available
-                    ));
-                };
-                self.invoke_leaf(session_key, zone_id, inner_matched)
-                    .await?;
-                Ok(format!("{}: {verb}", inner_matched.title))
-            }
-        }
+        self.invoke_match(session_key, zone_id, matched, action, item_title)
+            .await
     }
 }
 
@@ -5053,6 +5051,26 @@ enum CoreConnect {
     Direct { ip: std::net::IpAddr, port: String },
 }
 
+async fn retire_core(
+    state: &Arc<RwLock<RoonState>>,
+    bridge: Option<&RoonRuntimeBridge>,
+    bus: &SharedBus,
+) {
+    if let Some(zones) = clear_roon_runtime_state(state).await {
+        for key in zones.into_keys() {
+            let zone_id = PrefixedZoneId::roon(key);
+            if let Some(bridge) = bridge {
+                if let Err(error) = bridge.publish_removed(zone_id).await {
+                    tracing::warn!(%error, "Roon Core-loss projection removal failed");
+                }
+            } else {
+                bus.publish(BusEvent::ZoneRemoved { zone_id });
+            }
+        }
+        bus.publish(BusEvent::RoonDisconnected);
+    }
+}
+
 /// Main Roon event loop
 #[allow(clippy::too_many_arguments)]
 async fn run_roon_loop(
@@ -5238,6 +5256,8 @@ async fn run_roon_loop(
 
             let Some((event, msg)) = event_result else {
                 drop(history.take());
+                supplemental_registration.take();
+                retire_core(&state_for_events, runtime_bridge_for_events.as_deref(), &bus_for_events).await;
                 // Channel closed - exit gracefully to allow reconnection
                 tracing::info!("Roon event channel closed, exiting handler");
                 restart_needed_for_events.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5248,11 +5268,18 @@ async fn run_roon_loop(
                 #[cfg(feature = "standalone")]
                 CoreEvent::Discovered(core, _) if identity.id == PHONE_EXTENSION_ID => {
                     let mut state = state_for_events.write().await;
-                    if !state.connected {
+                    if !state.connected && state.awaiting_registration.is_none() {
+                        // The SDK keeps Core.id private, but supplies the matching registry
+                        // response with this event. Never trust a host-provided address here.
+                        let direct = runtime_bridge_for_events.as_ref()
+                            .and_then(|bridge| bridge.direct.as_ref())
+                            .zip(msg.as_ref().and_then(|(raw, _)| raw["body"]["core_id"].as_str()))
+                            .and_then(|(host, id)| host.offer(id, &shutdown_for_events));
                         let server = core.display_name;
                         state.awaiting_registration = Some(PendingRegistration {
                             server: server.clone(),
                             retry: registration_retry.clone(),
+                            direct,
                         });
                         state.handshake.notify_waiters();
                         drop(state);
@@ -5265,6 +5292,15 @@ async fn run_roon_loop(
                     }
                 }
                 CoreEvent::Registered(mut core, token) => {
+                    // Never run two command owners or let a late direct removal
+                    // erase a newly subscribed extension room.
+                    #[cfg(feature = "standalone")]
+                    {
+                        let pending = state_for_events.write().await.awaiting_registration.take();
+                        if let Some(offer) = pending.and_then(|p| p.direct) {
+                            offer.retire().await;
+                        }
+                    }
                     supplemental_registration = runtime_bridge_for_events.as_ref().and_then(|bridge| {
                         bridge.supplemental.registered(&shutdown_for_events, &token)
                     });
@@ -5314,7 +5350,6 @@ async fn run_roon_loop(
                         s.connected = true;
                         #[cfg(feature = "standalone")]
                         {
-                            s.awaiting_registration = None;
                             s.handshake.notify_waiters();
                         }
                         s.core_name = Some(core_name.clone());
@@ -5342,6 +5377,7 @@ async fn run_roon_loop(
                     // Revoke the native session and history before extension callbacks.
                     drop(history.take());
                     supplemental_registration.take();
+                    retire_core(&state_for_events, runtime_bridge_for_events.as_deref(), &bus_for_events).await;
                     if let Some(active) = active_queue.take() {
                         active.finish(Err(anyhow::anyhow!("Roon disconnected during queue read"))).await;
                     }
@@ -5768,21 +5804,8 @@ async fn run_roon_loop(
         }
     }
 
-    // Both CoreEvent::Lost and a closed SDK event channel end the same session.
-    // Clear operational state and retire its canonical zones before notifying hosts.
-    if let Some(zones) = clear_roon_runtime_state(&state).await {
-        for key in zones.into_keys() {
-            let zone_id = PrefixedZoneId::roon(key);
-            if let Some(bridge) = runtime_bridge.as_ref() {
-                if let Err(error) = bridge.publish_removed(zone_id).await {
-                    tracing::warn!(%error, "Roon Core-loss projection removal failed");
-                }
-            } else {
-                bus.publish(BusEvent::ZoneRemoved { zone_id });
-            }
-        }
-        bus.publish(BusEvent::RoonDisconnected);
-    }
+    // An explicit registration retry or task exit also ends the session.
+    retire_core(&state, runtime_bridge.as_deref(), &bus).await;
 
     // Check if restart is needed
     if restart_needed.load(std::sync::atomic::Ordering::SeqCst) {

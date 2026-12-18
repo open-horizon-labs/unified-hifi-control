@@ -73,6 +73,7 @@ public:
     Q_INVOKABLE void disconnectLocal();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void retryApproval();
+    Q_INVOKABLE void useDirectRoon(QString directID, bool enabled);
     Q_INVOKABLE void loadDevices();
     Q_INVOKABLE void link(QString deviceID);
     Q_INVOKABLE void loadHistory(QVariantMap filters);
@@ -134,6 +135,7 @@ private:
     void resetSelections();
     void resetLibrarySelection();
     bool libraryReady() const;
+    bool catalogPlayback() const;
     bool currentAlbum(const QString &id) const;
     bool currentPreview(const QVariantList &tracks) const;
     void callRoom(QJsonObject request, Embedded::Reply callback);

@@ -92,7 +92,19 @@ pub(crate) async fn native(
     operation: &str,
     zone: &str,
     action: &str,
+    args: Value,
+) -> Result<CallToolResult, CallToolError> {
+    native_at_epoch(state, tool, operation, zone, action, args, None).await
+}
+
+pub(crate) async fn native_at_epoch(
+    state: &AppState,
+    tool: &'static str,
+    operation: &str,
+    zone: &str,
+    action: &str,
     mut args: Value,
+    epoch: Option<u64>,
 ) -> Result<CallToolResult, CallToolError> {
     let target = ZoneTarget::classify(zone);
     let family = FAMILIES
@@ -185,7 +197,7 @@ pub(crate) async fn native(
         confirm_by: now + Duration::from_secs(20),
     };
     match gateway
-        .request_roon_native(&state.aggregator, request, deadlines)
+        .request_roon_at_epoch(&state.aggregator, request, deadlines, epoch)
         .await
         .and_then(|mut response| {
             references::publish(&mut response.data, zone)?;

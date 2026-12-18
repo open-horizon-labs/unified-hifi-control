@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -18,13 +17,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -66,7 +59,6 @@ fun ModelSettings(dj: DJSession) {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Current(models)
         if (models.problem.isNotEmpty()) {
             Text(
                 models.problem,
@@ -75,67 +67,50 @@ fun ModelSettings(dj: DJSession) {
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
-        Section("On this phone")
         Column(Modifier.selectableGroup()) {
+            Section("On this phone")
             Option(models, ModelChoice.Nano, "Built into Android. Requests stay on this phone.") { NanoDetails(models) }
-            Option(models, ModelChoice.Gemma, "Google’s open model, a ${gigabytes(GemmaAsset.SIZE)} download. Requests stay on this phone.") {
-                GemmaDetails(models)
+            val gemmaDetail = when (models.gemmaState) {
+                GemmaState.Installed -> "Installed. Requests stay on this phone."
+                GemmaState.Missing -> "${gigabytes(GemmaAsset.SIZE)} download. Requests stay on this phone."
+                else -> "Requests stay on this phone."
             }
-        }
-        // A paused or running Gemma download stays reachable while another model is chosen.
-        if (models.choice != ModelChoice.Gemma && models.gemmaState !is GemmaState.Missing && models.gemmaState != GemmaState.Installed) {
-            Indented { GemmaDetails(models) }
-        }
-        Section("Remote models")
-        val host = Endpoint.host(models.endpoint)
-        Column(Modifier.selectableGroup()) {
+            Option(models, ModelChoice.Gemma, gemmaDetail) { GemmaDetails(models) }
+            // Keep a paused or running download reachable after changing models.
+            if (!models.supports(ModelChoice.Gemma) && models.gemmaState == GemmaState.Installed) {
+                Indented { GemmaDetails(models) }
+            } else if (models.choice != ModelChoice.Gemma && models.gemmaState != GemmaState.Missing && models.gemmaState != GemmaState.Installed) {
+                Indented { GemmaDetails(models) }
+            }
+            Section("Remote models")
+            val host = Endpoint.host(models.endpoint)
             Option(models, ModelChoice.Luna, "Quick picks and answers from $host.") { RemoteDetails(models, ModelChoice.Luna) }
             Option(models, ModelChoice.Sol, "Deeper, slower picks from $host.") { RemoteDetails(models, ModelChoice.Sol) }
         }
-        Spacer(Modifier.size(4.dp))
-        Hint("Search, browsing and playback controls work without a model. The model suggests music; HiPhi finds it in your library and plays only what you asked for.")
+        Hint("Search and playback work without a model.")
     }
-}
-
-@Composable
-private fun Current(models: Models) {
-    val ready = models.available
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
-            .semantics(mergeDescendants = true) {},
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Icon(
-            if (ready) Icons.Outlined.CheckCircle else Icons.Outlined.Info,
-            contentDescription = null,
-            tint = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(models.label, style = MaterialTheme.typography.titleMedium)
-            Text(models.status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-    HorizontalDivider()
 }
 
 @Composable
 private fun Option(models: Models, option: ModelChoice, detail: String, content: @Composable () -> Unit) {
-    val selected = models.choice == option
+    val supported = models.supports(option)
+    val selected = supported && models.choice == option
+    val enabled = supported && !models.savingSettings
+    val colors = MaterialTheme.colorScheme
     Row(
         Modifier
             .fillMaxWidth()
-            .selectable(selected = selected, enabled = !models.savingSettings, role = Role.RadioButton, onClick = { models.select(option) })
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = { models.select(option) })
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        RadioButton(selected = selected, onClick = null, enabled = !models.savingSettings)
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(option.label, style = MaterialTheme.typography.bodyLarge)
-            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(option.label, style = MaterialTheme.typography.bodyLarge,
+                color = if (supported) colors.onSurface else colors.onSurface.copy(alpha = 0.6f))
+            Text(if (supported) detail else "Unavailable on this phone",
+                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         }
     }
     if (selected) Indented(content)
@@ -173,8 +148,7 @@ private fun Progress(done: Long, total: Long, description: String) {
 private fun NanoDetails(models: Models) {
     when (val state = models.nanoState) {
         NanoState.Checking -> Progress(0, 0, "Checking")
-        NanoState.Ready -> Hint("Answers come from Android’s on-device model. Nothing is sent to a server.")
-        NanoState.Unsupported -> Hint("This phone doesn’t offer Gemini Nano. Gemma 4 runs here after a download.")
+        NanoState.Ready, NanoState.Unsupported -> Unit
         NanoState.Downloadable -> {
             Hint("Android downloads Gemini Nano once and keeps it up to date. The size depends on the phone.")
             Actions { Button(onClick = models::downloadNano) { Text("Download Gemini Nano") } }
@@ -202,7 +176,7 @@ private fun GemmaDetails(models: Models) {
     val total = gigabytes(GemmaAsset.SIZE)
     when (val state = models.gemmaState) {
         GemmaState.Missing -> {
-            Hint("Downloads $total from Hugging Face. Use Wi-Fi if your data plan is limited. HiPhi checks the file before using it.")
+            Hint("HiPhi downloads the model from Hugging Face and checks the file before use.")
             MemoryHint(models)
             Actions { Button(onClick = models::downloadGemma) { Text("Download Gemma 4") } }
         }
@@ -229,7 +203,7 @@ private fun GemmaDetails(models: Models) {
         }
         GemmaState.Installed -> {
             if (models.gemmaLoading) Progress(0, 0, "Loading Gemma 4")
-            Hint("Uses $total of storage. The first request after opening HiPhi takes a moment while Gemma 4 loads.")
+            Hint("Uses $total of storage.")
             MemoryHint(models)
             Actions { TextButton(onClick = { confirming = true }) { Text("Remove Gemma 4") } }
         }
@@ -242,7 +216,7 @@ private fun GemmaDetails(models: Models) {
         }
     }
     if (confirming) {
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = { confirming = false },
             title = { Text("Remove Gemma 4?") },
             text = { Text("This frees storage on this phone. Using Gemma 4 again means downloading $total.") },

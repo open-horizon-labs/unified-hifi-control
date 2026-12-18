@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
+import com.google.mlkit.genai.common.GenAiException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -65,7 +66,14 @@ class Models(context: Context, private val vault: Vault) {
     val memory: Long = (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)
         .let { manager -> ActivityManager.MemoryInfo().also(manager::getMemoryInfo).totalMem }
 
-    val label: String get() = choice.label
+    // Keep the saved preference if device support changes. Never substitute another model.
+    private var gemmaSupported by mutableStateOf(true)
+    fun supports(option: ModelChoice): Boolean = when (option) {
+        ModelChoice.Nano -> nanoState != NanoState.Unsupported
+        ModelChoice.Gemma -> gemmaSupported
+        ModelChoice.Luna, ModelChoice.Sol -> true
+    }
+    val label: String get() = if (supports(choice)) choice.label else "None selected"
     val available: Boolean get() = readiness().available
     val status: String get() = readiness().status
 
@@ -101,8 +109,11 @@ class Models(context: Context, private val vault: Vault) {
 
     fun consented(option: ModelChoice): Boolean = consentKey(option, endpoint) in consents
 
-    private fun readiness() = if (savingSettings) Readiness(false, "Updating model settings…")
-        else readiness(choice, nanoState, gemmaState, gemmaLoading, hasKey, consented(choice), endpoint)
+    private fun readiness() = when {
+        savingSettings -> Readiness(false, "Updating model settings…")
+        choice == ModelChoice.Gemma && !gemmaSupported -> Readiness(false, "Gemma 4 isn’t available on this phone.")
+        else -> readiness(choice, nanoState, gemmaState, gemmaLoading, hasKey, consented(choice), endpoint)
+    }
 
     /**
      * Answers [prompt] with the chosen option. Throws [ModelFailure] with a message safe to show when the
@@ -116,9 +127,22 @@ class Models(context: Context, private val vault: Vault) {
         requests.run(picked) {
             try {
                 when (picked) {
-                    ModelChoice.Nano -> nano.generate(prompt)
-                    ModelChoice.Gemma -> gemma.generate(prompt) { busy ->
-                        withContext(Dispatchers.Main.immediate + NonCancellable) { gemmaLoading = busy }
+                    ModelChoice.Nano -> try {
+                        nano.generate(prompt)
+                    } catch (e: GenAiException) {
+                        val failure = nanoFailure(e.errorCode)
+                        if (failure == NanoState.Unsupported) withContext(Dispatchers.Main.immediate) {
+                            nanoState = failure
+                        }
+                        throw ModelFailure(failure.text)
+                    }
+                    ModelChoice.Gemma -> try {
+                        gemma.generate(prompt) { busy ->
+                            withContext(Dispatchers.Main.immediate + NonCancellable) { gemmaLoading = busy }
+                        }
+                    } catch (_: LinkageError) {
+                        withContext(Dispatchers.Main.immediate) { gemmaSupported = false }
+                        throw ModelFailure("Gemma 4 isn’t available on this phone.")
                     }
                     ModelChoice.Luna, ModelChoice.Sol -> {
                         val key = vault.read(Endpoint.credentialSlot(target))?.takeIf(String::isNotEmpty)
@@ -163,6 +187,8 @@ class Models(context: Context, private val vault: Vault) {
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: GenAiException) {
+                nanoState = nanoFailure(e.errorCode)
             } catch (_: Exception) {
                 nanoState = NanoState.Problem("Couldn’t check Gemini Nano. Try again.")
             }
@@ -187,7 +213,7 @@ class Models(context: Context, private val vault: Vault) {
                     }
                     is DownloadStatus.DownloadProgress -> nanoState = NanoState.Downloading(step.totalBytesDownloaded, total)
                     is DownloadStatus.DownloadCompleted -> nanoState = NanoState.Ready
-                    is DownloadStatus.DownloadFailed -> nanoState = NanoState.Problem(nanoProblem(step.e.errorCode))
+                    is DownloadStatus.DownloadFailed -> nanoState = nanoFailure(step.e.errorCode)
                 }
             }
             if (nanoState is NanoState.Downloading) {
@@ -195,6 +221,8 @@ class Models(context: Context, private val vault: Vault) {
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: GenAiException) {
+            nanoState = nanoFailure(e.errorCode)
         } catch (_: Exception) {
             nanoState = NanoState.Problem("Gemini Nano couldn’t download. Try again later.")
         }

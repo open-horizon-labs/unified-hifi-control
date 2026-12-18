@@ -251,9 +251,28 @@ pub async fn handle_control(
     let native_seconds = seek_value
         .filter(|v| (0.0..=f64::from(u32::MAX)).contains(v) && v.fract() == 0.0)
         .map(|v| v as u32);
+    // Standalone DJ reserves native for capabilities the approved extension
+    // lacks. Server routing remains an independent owner policy.
+    #[cfg(feature = "standalone")]
+    let use_extension_or_temporary = target == ZoneTarget::Roon
+        && state.roon.is_phone()
+        && matches!(
+            backend_action,
+            "play" | "pause" | "play_pause" | "next" | "previous" | "seek"
+        );
+    #[cfg(feature = "standalone")]
+    let epoch = if use_extension_or_temporary {
+        state.roon.direct_epoch().await
+    } else {
+        None
+    };
+    #[cfg(not(feature = "standalone"))]
+    let (use_extension_or_temporary, epoch) = (false, None);
     if target == ZoneTarget::Roon
         && (backend_action != "seek" || native_seconds.is_some())
-        && crate::music_actions::ready(state, &args.zone_id).await == Some(true)
+        && (epoch.is_some()
+            || (!use_extension_or_temporary
+                && crate::music_actions::ready(state, &args.zone_id).await == Some(true)))
     {
         let (action, params) = match backend_action {
             "repeat_off" => ("set_repeat", json!({"mode": "off"})),
@@ -264,13 +283,14 @@ pub async fn handle_control(
             "seek" => ("seek", json!({"seconds": native_seconds})),
             action => (action, json!({})),
         };
-        return crate::music_actions::native(
+        return crate::music_actions::native_at_epoch(
             state,
             "hifi_control",
             backend_action,
             &args.zone_id,
             action,
             params,
+            epoch,
         )
         .await;
     }

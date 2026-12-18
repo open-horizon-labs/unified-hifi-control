@@ -41,7 +41,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -229,7 +230,7 @@ private fun HqpPanelView(
         }
     }
     pendingProfile?.let { profile ->
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = { pendingProfile = null },
             title = { Text("Restart HQPlayer and load “$profile”?") },
             text = { Text("Playback will stop while HQPlayer restarts.") },
@@ -245,7 +246,7 @@ private fun HqpPanelView(
         )
     }
     panel.error?.let { message ->
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = { panel.error = null },
             title = { Text("HQPlayer") },
             text = { Text(message) },
@@ -632,7 +633,13 @@ private fun ChoiceSheet(list: HqpChoice, onDismiss: () -> Unit, onSelect: (Strin
             term.isEmpty() || it.contains(term, ignoreCase = true) || hqpChoiceLabel(list.setting, it).contains(term, ignoreCase = true)
         }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val spanned = LocalHinge.current != null
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        modifier = detailOverlay(),
+        sheetMaxWidth = if (spanned) androidx.compose.ui.unit.Dp.Unspecified else BottomSheetDefaults.SheetMaxWidth,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = spanned),
+    ) {
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(list.title, style = MaterialTheme.typography.titleMedium)
             if (list.choices.size > 6) {

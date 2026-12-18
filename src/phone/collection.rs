@@ -51,7 +51,7 @@ fn scope(room: &str, profile: &str) -> Result<()> {
 // The shared music layer authenticates the opaque token against the room and
 // checks the session and object type. Also reject stale UI selections locally
 // after switching rooms or listeners, even on the same Core.
-fn selection<'a>(room: &str, profile: &str, id: &'a str) -> Result<(&'a str, &'a str)> {
+pub(super) fn selection<'a>(room: &str, profile: &str, id: &'a str) -> Result<(&'a str, &'a str)> {
     scope(room, profile)?;
     id.strip_prefix(room)
         .and_then(|id| id.strip_prefix('|'))
@@ -95,7 +95,13 @@ fn text(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty())
 }
 
-fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Result<Value> {
+pub(super) fn media(
+    room: &str,
+    profile: &str,
+    kind: &str,
+    row: &Value,
+    album: &Value,
+) -> Result<Value> {
     let token = text(&row["item_ref"]).context("Roon did not return an exact item reference.")?;
     let title = text(&row["Title"])
         .or_else(|| text(&row["title"]))
@@ -108,6 +114,15 @@ fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Re
     static CREDIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\[\[\d+\|([^\]]*)\]\]").expect("valid Roon credit pattern")
     });
+    Ok(json!({
+        "id":format!("{room}|{profile}|{kind}|{token}"), "kind":kind,
+        "title":title, "artist":CREDIT.replace_all(artist, "$1"),
+        "album":text(&album["Title"]).or_else(|| text(&album["title"])),
+    }))
+}
+
+fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Result<Value> {
+    let mut item = media(room, profile, kind, row, album)?;
     let version = text(&row["Version"])
         .or_else(|| text(&album["Version"]))
         .or_else(|| {
@@ -123,14 +138,21 @@ fn item(room: &str, profile: &str, kind: &str, row: &Value, album: &Value) -> Re
                 _ => None,
             }
         });
-    Ok(json!({
-        "id":format!("{room}|{profile}|{kind}|{token}"), "kind":kind,
-        "title":title, "artist":CREDIT.replace_all(artist, "$1"),
-        "album":text(&album["Title"]).or_else(|| text(&album["title"])), "version":version,
-    }))
+    item["version"] = json!(version);
+    Ok(item)
 }
 
 pub(super) async fn catalog(
+    state: &AppState,
+    room: &str,
+    profile: &str,
+    query: &str,
+) -> Result<Value> {
+    let data = catalog_data(state, room, profile, query).await?;
+    catalog_page(&data, room, profile)
+}
+
+pub(super) async fn catalog_data(
     state: &AppState,
     room: &str,
     profile: &str,
@@ -140,7 +162,7 @@ pub(super) async fn catalog(
     ensure!(!query.trim().is_empty(), "Enter a search term.");
     // UnifiedSearch has no offset. Request its full supported count per group,
     // rather than the smaller default used for conversational search.
-    let data = payload(
+    payload(
         music_actions::native(
             state,
             "hifi_search",
@@ -150,8 +172,7 @@ pub(super) async fn catalog(
             json!({"profile_id":profile, "terms":query, "count":50}),
         )
         .await,
-    )?;
-    catalog_page(&data, room, profile)
+    )
 }
 
 fn page(items: Vec<Value>, next: Option<u64>) -> Value {
@@ -160,7 +181,17 @@ fn page(items: Vec<Value>, next: Option<u64>) -> Value {
     result
 }
 
-fn catalog_page<'a>(data: &'a Value, room: &str, profile: &str) -> Result<Value> {
+fn catalog_page(data: &Value, room: &str, profile: &str) -> Result<Value> {
+    let items = catalog_items(data, |kind, row| {
+        item(room, profile, kind, row, &row["Album"])
+    })?;
+    Ok(page(items, None))
+}
+
+pub(super) fn catalog_items<'a>(
+    data: &'a Value,
+    project: impl Fn(&str, &Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     for (kind, key, id, tops, fields) in [
         (
@@ -187,7 +218,7 @@ fn catalog_page<'a>(data: &'a Value, room: &str, profile: &str) -> Result<Value>
                     return Ok(());
                 }
             }
-            items.push(item(room, profile, kind, row, &row["Album"])?);
+            items.push(project(kind, row)?);
             Ok(())
         };
         let groups = data[key]
@@ -219,7 +250,7 @@ fn catalog_page<'a>(data: &'a Value, room: &str, profile: &str) -> Result<Value>
             }
         }
     }
-    Ok(page(items, None))
+    Ok(items)
 }
 
 enum Operation<'a> {

@@ -70,6 +70,7 @@ struct RoonCollections: View {
 
     private struct Connection: Equatable {
         let server: String?
+        let directID: String?
         let room: String
         let status: LibraryStatus
     }
@@ -82,7 +83,8 @@ struct RoonCollections: View {
         let attempt: Int
     }
     private var connection: Connection {
-        Connection(server: session.settings.roonServerID, room: room.id, status: session.libraryStatus)
+        Connection(server: session.settings.roonServerID, directID: session.roonConnection?.activeDirectID,
+                   room: room.id, status: session.libraryStatus)
     }
 
     private var selection: Selection {
@@ -109,11 +111,14 @@ struct RoonCollections: View {
                     if profiles.count == 1, let listener {
                         LabeledContent("Roon profile", value: listener.name ?? listener.id)
                     } else {
-                        Picker("Roon profile", selection: $session.roonListenerID) {
+                        Picker("Roon profile", selection: Binding(
+                            get: { session.roonListenerID }, set: session.chooseRoonListener
+                        )) {
                             if listener == nil { Text("Choose a profile").tag("") }
                             ForEach(profiles) { Text($0.name ?? $0.id).tag($0.id) }
                         }
                         .pickerStyle(.menu)
+                        .disabled(session.busy)
                         if listener == nil {
                             Text("Each profile has its own Favorites and Listen Later.").foregroundStyle(.secondary)
                         }
@@ -183,7 +188,7 @@ struct RoonCollections: View {
         } header: {
             Text("Roon library")
         } footer: {
-            if session.libraryStatus == .readOnly { Text("Read-only. Reconnect to edit your Roon library.") }
+            if session.libraryStatus == .readOnly { Text("Favorites and Listen Later are read-only.") }
         }
         .task(id: selection) {
             let key = selection
@@ -249,13 +254,15 @@ struct RoonCollections: View {
                 let result = try await session.lan.listeners(in: room)
                 guard selection == key, !Task.isCancelled, session.room?.id == room.id else { return }
                 guard !result.isEmpty else {
-                    session.roonListenerID = ""
+                    session.chooseRoonListener("")
                     throw DJError("No profiles found. Check your profiles in Roon.")
                 }
                 profiles = result
                 validated = key.connection
                 if !result.contains(where: { $0.id == key.profile }) {
-                    session.roonListenerID = result.count == 1 ? result[0].id : ""
+                    // A direct connection must not switch listeners just by opening Library.
+                    let automatic = key.connection.directID == nil && result.count == 1
+                    session.chooseRoonListener(automatic ? result[0].id : "")
                     return
                 }
             }
@@ -313,6 +320,10 @@ private struct LibraryItem: View {
         session.room?.id == room.id && session.settings.roonServerID == server && session.roonListenerID == listener.id
     }
     private var writable: Bool { !loading && isCurrent && session.libraryStatus == .ready }
+    private var canPlay: Bool {
+        writable || (!loading && isCurrent && session.libraryStatus == .readOnly &&
+                     session.roonConnection?.directOption?.status == .ready)
+    }
 
     var body: some View {
         Form {
@@ -325,13 +336,13 @@ private struct LibraryItem: View {
             } else if let reason = session.libraryStatus.reason {
                 Text(reason)
             } else {
-                if session.libraryStatus == .readOnly {
+                if session.libraryStatus == .readOnly && session.roonConnection?.directOption?.status != .ready {
                     Text("Reconnect to play music or edit this library.")
                 } else {
                     Section("Play in \(room.name)") {
                         Button("Play now", systemImage: "play.fill") { Task { await play(false) } }
                         Button("Add to queue", systemImage: "text.append") { Task { await play(true) } }
-                    }.disabled(!writable)
+                    }.disabled(!canPlay)
                 }
                 if let notice { Text(notice) }
                 if let alert { Text(alert).foregroundStyle(.red) }
@@ -402,7 +413,7 @@ private struct LibraryItem: View {
     }
 
     private func play(_ enqueue: Bool) async {
-        guard writable else { return }
+        guard canPlay else { return }
         loading = true
         writing = true
         defer { loading = false; writing = false }

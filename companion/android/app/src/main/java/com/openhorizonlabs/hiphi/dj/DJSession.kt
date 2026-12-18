@@ -2,6 +2,7 @@ package com.openhorizonlabs.hiphi.dj
 
 import android.app.Application
 import android.os.SystemClock
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -76,6 +77,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         private set
     var notice by mutableStateOf("")
         private set
+    val acknowledgements = SnackbarHostState()
     private val entries = mutableStateListOf<String>()
     val logs: List<String> get() = entries
     var rooms by mutableStateOf<List<JSONObject>>(emptyList())
@@ -198,6 +200,13 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     /** Show a notice. Notices can carry provider text, so they never reach the diagnostics log. */
     fun tell(text: String) {
         notice = text
+    }
+
+    /** Brief feedback for actions whose effect isn't already visible on the deck. */
+    fun acknowledge(text: String) {
+        if (!foregrounded || text.isBlank()) return
+        acknowledgements.currentSnackbarData?.dismiss()
+        viewModelScope.launch { acknowledgements.showSnackbar(text) }
     }
 
     /** Diagnostics: pass fixed labels and counts only, never provider text, prompts or titles. */
@@ -404,6 +413,19 @@ class DJSession(app: Application) : AndroidViewModel(app) {
 
     fun selectListener(id: String) {
         if (id == listener || switching) return
+        val request = connection.directListenerRequest(id)
+        if (request == null) {
+            applyListener(id)
+        } else {
+            launchCommand(false) {
+                engine(request)
+                applyListener(id)
+                true
+            }
+        }
+    }
+
+    private fun applyListener(id: String) {
         director.reset()
         listener = id
         searchSeed = ""
@@ -438,6 +460,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
     fun background() {
         if (!foregrounded) return
         foregrounded = false
+        acknowledgements.currentSnackbarData?.dismiss()
         foregroundRevision++
         dropFeedback()
         if (observing || (performing && !previewing) || confirmation.isNotEmpty()) stopSteering()
@@ -483,8 +506,9 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         launchCommand(false, onComplete) {
             restored.await()
             if (engineLease?.let(sessionEngine::owns) == true && running && sameJson(next, config)) {
-                if (!savePlayers(next)) tell(UNSAVED)
-                return@launchCommand true
+                val saved = savePlayers(next)
+                if (!saved) tell(UNSAVED)
+                return@launchCommand saved
             }
             director.reset()
             restart(next, save = true, server = server)
@@ -520,14 +544,29 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Bind the tap to the handshake shown on screen, never to a newer approval request. */
+    internal fun useDirectRoon(directID: String, enabled: Boolean) {
+        val direct = connection.directRoon() ?: return
+        if (!running || connection.str("directID") != directID || direct.optedIn == enabled) return
+        launchCommand(false) {
+            val request = obj("op" to "useDirectRoon", "directID" to directID, "enabled" to enabled)
+            if (enabled) request.put("listener", listener)
+            engine(request)
+            updateStatus()
+            true
+        }
+    }
+
     fun retryApproval(onComplete: (Boolean) -> Unit = {}) {
-        if (!running || connection.str("state") != "authorizing") return onComplete(false)
+        if (!running || connection.str("state") != "authorizing" || connection.directRoon()?.optedIn == true) {
+            return onComplete(false)
+        }
         launchCommand(false, onComplete) {
             engine(obj("op" to "retryRoonRegistration"))
             statusRevision++
             statusPending = false
             statusAgain = false
-            connection = JSONObject(connection.toString()).put("state", "connecting")
+            connection = obj("state" to "connecting")
             updateStatus()
             true
         }
@@ -644,7 +683,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
             log(if (saved) "Players connected" else "Players connected; settings not saved")
             up(status)
             tell(if (saved) roonIssue else UNSAVED)
-            return true
+            return saved
         } finally {
             switching = false
         }
@@ -730,6 +769,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
 
     /** Drop authority on a lost projection without forgetting which room the listener pinned. */
     private fun relinquishRoom() {
+        acknowledgements.currentSnackbarData?.dismiss()
         stopSteering()
         director.reset()
         searchSeed = ""
@@ -1026,11 +1066,16 @@ class DJSession(app: Application) : AndroidViewModel(app) {
             if (was != active) log(if (active) "DJ: set running" else "DJ: set released")
             if (observed && was && !active) director.reset()
         }
-        if (!observed) reply.optJSONArray("tracks")?.let { preview = it.rows() }
+        if (!writes) reply.optJSONArray("tracks")?.let { preview = it.rows() }
         // Stage names are fixed in Rust; details can hold titles and provider text, so they stay out.
         if (seq == sequence) for (step in reply.rows("trace")) log("DJ step: ${step.str("stage").substringBefore(" · ")}")
-        val text = reply.str("notice")
-        if (text.isNotBlank() && (!observed || seq == sequence)) tell(text)
+        if (observed && seq != sequence) return
+        when (reply.str("receipt")) {
+            "playing" -> Unit
+            "queued" -> if (!observed) acknowledge("Added to queue")
+            "finished" -> acknowledge("End of set. No more matches.")
+            else -> reply.str("notice").takeIf(String::isNotBlank)?.let(::tell)
+        }
     }
 
     /** A passive check of the running set. Rust refills, or lets go after someone else's change. */
@@ -1089,7 +1134,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
                 return@async describe(error)
             }
             if (reply != null && interrupted(reply)) return@async "Playback changed before the DJ could stop."
-            if (announce && owned == scope) reply?.str("notice")?.takeIf(String::isNotBlank)?.let(::tell)
+            if (announce && owned == scope) reply?.str("notice")?.let(::acknowledge)
             null
         }
         ending = job
@@ -1165,7 +1210,7 @@ class DJSession(app: Application) : AndroidViewModel(app) {
             drain()
             writeEngine(obj("op" to "clearJournal"), expected)
             log("Listening history cleared")
-            tell("Listening history cleared.")
+            acknowledge("Listening history cleared.")
             true
         }
     }

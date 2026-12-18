@@ -54,7 +54,8 @@ gradle -p companion/android :app:assembleDebug
 adb -s DEVICE_SERIAL install -r companion/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Join the player’s Wi-Fi. Open **Players**, turn on **Roon**, then **Connect**.
+Join the player’s Wi-Fi. Open **Players** and turn on **Roon**. Discovery starts
+automatically. For manual entries, tap **Done** on the keyboard to finish editing.
 If more than one server answers, choose yours. In Roon, open **Settings → Extensions**
 and enable **HiPhi DJ (Android)**. This is separate from iPhone, Linux and NAS approval.
 Pin the room you want. Turn on **Roon library** and choose your Roon profile to
@@ -68,6 +69,28 @@ Luna and Sol need a compatible service, your API key and permission to send
 requests to that service. A local model failure never sends a request to the cloud.
 Dictation uses Android’s speech app, which may use its own network service.
 Review the text before sending.
+
+#### Play on this Android device with HiPhi Endpoint
+
+For a personal build, add `-PpersonalRoonBridge=true` to the Gradle command above.
+This requires `gh` access to the private Android audio projects listed in
+`companion/android/endpoint/prepare.sh`, plus `curl`, `tar`, `unzip` and `sha256sum`.
+The standard build has no installer or permission to install apps. Neither build
+includes Roon software.
+
+Open **Players → HiPhi Endpoint** and choose **Download and prepare**. This device
+downloads Roon Bridge from Roon Labs, checks the files and signs a separate app locally.
+Choose **Install HiPhi Endpoint** and confirm in Android. Keep DJ and its app data:
+the key for updating HiPhi Endpoint lives there. Never share the resulting APK.
+[Roon’s guidance to RoPieee](https://community.roonlabs.com/t/introducing-ropieee-a-roonbridge-to-go-image-for-the-raspberry-pi/24868/26)
+recommends downloading at install time rather than distributing a copy. It does
+not address Android packaging. See [Roon’s terms](https://roon.app/en/termsandconditions).
+
+Open HiPhi Endpoint once for setup, then return to DJ to choose an output. Enable the
+device in **Roon → Settings → Audio**, separately from extension approval.
+Direct output never falls back to the Android mixer. Choose **Android audio**
+explicitly for speakers or Bluetooth. HiPhi Endpoint runs its own playback service;
+you can close DJ. After a reboot, open HiPhi Endpoint again.
 
 ## Apple Music companion
 

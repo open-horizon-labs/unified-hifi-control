@@ -66,6 +66,17 @@ private slots:
         QVERIFY(!app.notice().isEmpty());
         QCOMPARE(app.settings().value("lmsHost").toString(), "127.0.0.1");
         QVERIFY(app.settings().value("lmsPasswordSaved").toBool());
+        app.connectLocal({{"lms", false}, {"lmsHost", "unfinished/host"},
+                          {"hqplayer", true}, {"hqpHost", "127.0.0.1"}, {"hqpPort", 1}});
+        QTRY_VERIFY_WITH_TIMEOUT(!app.busy(), 6000);
+        QVERIFY(app.running());
+        QVERIFY(!app.settings().value("lms").toBool());
+        QCOMPARE(app.settings().value("lmsHost").toString(), "127.0.0.1");
+        QVERIFY(app.settings().value("lmsPasswordSaved").toBool());
+        app.connectLocal({{"lms", true}, {"lmsHost", "127.0.0.1"}, {"lmsPort", 1}});
+        QTRY_VERIFY_WITH_TIMEOUT(!app.busy(), 6000);
+        QVERIFY(app.settings().value("lms").toBool());
+        QVERIFY(app.settings().value("lmsPasswordSaved").toBool());
         app.connectLocal({{"lms", true}, {"lmsHost", "127.0.0.1"}, {"lmsPort", 2}});
         QTRY_VERIFY_WITH_TIMEOUT(!app.busy(), 6000);
         QVERIFY(app.running());

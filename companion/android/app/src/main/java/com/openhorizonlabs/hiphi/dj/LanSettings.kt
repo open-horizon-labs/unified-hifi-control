@@ -2,6 +2,28 @@ package com.openhorizonlabs.hiphi.dj
 
 import org.json.JSONObject
 
+internal enum class DirectRoon {
+    Available, Connecting, Ready, Unavailable;
+
+    val optedIn get() = this != Available
+}
+
+internal fun JSONObject.directRoon(): DirectRoon? {
+    if (str("state") != "authorizing" || str("directID").isBlank()) return null
+    return when (str("direct")) {
+        "available" -> DirectRoon.Available
+        "connecting" -> DirectRoon.Connecting
+        "ready" -> DirectRoon.Ready
+        "unavailable" -> DirectRoon.Unavailable
+        else -> null
+    }
+}
+
+internal fun JSONObject.directListenerRequest(listener: String): JSONObject? {
+    if (directRoon()?.optedIn != true) return null
+    return obj("op" to "directRoonListener", "directID" to str("directID"), "listener" to listener)
+}
+
 /**
  * Editable, non-secret view of the local-player settings. Ports stay text while the
  * user types; [LanSettings.wire] is the only place they become numbers.
@@ -292,6 +314,10 @@ internal object LanSettings {
     fun hqpSaved(saved: JSONObject) =
         saved.flag("hqplayer") && saved.text("hqpUsername").isNotBlank() && saved.text("hqpPassword").isNotEmpty()
 
+    fun dropsCredential(saved: JSONObject, next: JSONObject): Boolean =
+        (lmsSaved(saved) && !lmsSaved(next)) || (maSaved(saved) && !maSaved(next)) ||
+            (hqpSaved(saved) && !hqpSaved(next))
+
     private fun lmsPassword(d: LanDraft, s: LanSecrets, saved: JSONObject): String = when {
         !d.lms || s.clearLmsPassword -> ""
         s.lmsPassword.isNotEmpty() -> s.lmsPassword
@@ -471,9 +497,17 @@ internal object LanSettings {
         val server = connection.text("server").trim()
         return when (connection.text("state")) {
             "connected" -> if (server.isEmpty()) "Roon is connected." else "Roon is connected to $server."
-            "authorizing" ->
-                if (server.isEmpty()) "In Roon, open Settings → Extensions and tap Enable next to $extension."
-                else "In Roon on $server, open Settings → Extensions and tap Enable next to $extension."
+            "authorizing" -> {
+                val target = server.ifEmpty { "Roon Server" }
+                when (connection.directRoon()) {
+                    DirectRoon.Available -> "Waiting for approval on $target."
+                    DirectRoon.Connecting -> "Connecting directly to $target…"
+                    DirectRoon.Ready -> "Connected directly to $target."
+                    DirectRoon.Unavailable -> "Couldn’t connect directly to $target."
+                    null -> if (server.isEmpty()) "In Roon, open Settings → Extensions and tap Enable next to $extension."
+                        else "In Roon on $server, open Settings → Extensions and tap Enable next to $extension."
+                }
+            }
             "offline" -> "Can't reach Roon Server. Check your network and Roon Server, then refresh."
             "connecting" -> "Connecting to Roon…"
             else -> "Checking the Roon connection…"

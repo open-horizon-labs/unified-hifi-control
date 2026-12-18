@@ -61,7 +61,8 @@ ApplicationWindow {
     readonly property bool localMode: dj.local
     readonly property bool localRunning: dj.running
     readonly property var roon: dj.connection
-    readonly property bool authorizing: localMode && roon.state === "authorizing"
+    readonly property string direct: localMode && roon.state === "authorizing" && roon.directID ? roon.direct ?? "" : ""
+    readonly property bool authorizing: localMode && roon.state === "authorizing" && !direct
     readonly property bool connected: localMode || backend.url !== ""
     readonly property bool chat: backend.signedIn
     readonly property bool roonRoom: backend.zoneId.startsWith("roon:")
@@ -136,13 +137,13 @@ ApplicationWindow {
 
     property string panel: ""
     property var backStack: []
-    // Panels in their own files, created only while open.
+    // Settings drafts can outlive a visit to the Players panel.
     readonly property var panelFiles: ({
-        details: "TrackPanel.qml", network: "NetworkPanel.qml", library: "LibraryPanel.qml",
+        details: "TrackPanel.qml", library: "LibraryPanel.qml",
         search: "SearchPanel.qml", history: "HistoryPanel.qml", diagnostics: "DiagnosticsPanel.qml",
         queue: "QueuePanel.qml", hqp: "HqpPanel.qml"
     })
-    readonly property bool filePanel: panelFiles[panel] !== undefined
+    readonly property bool filePanel: panel === "network" || panelFiles[panel] !== undefined
     property string trackTab: "info"
     property string searchQuery: ""
     property bool searchMix: false
@@ -153,11 +154,17 @@ ApplicationWindow {
         feedbackMenu?.close()
     }
     onPanelChanged: {
+        if (panel === "network") {
+            if (!networkLoader.item)
+                networkLoader.setSource(Qt.resolvedUrl("NetworkPanel.qml"), { host: win })
+        } else {
+            networkLoader.item?.leavePanel()
+        }
         const file = panelFiles[panel]
         if (file)
-            panelLoader.setSource(Qt.resolvedUrl(file), { host: win })
+            detailLoader.setSource(Qt.resolvedUrl(file), { host: win })
         else
-            panelLoader.source = ""
+            detailLoader.source = ""
     }
     readonly property string currentProfile: backend.profile
     readonly property string currentUrl: backend.url
@@ -435,6 +442,8 @@ ApplicationWindow {
     onClosing: event => {
         if (backend.recording)
             backend.cancel()
+        if (panel === "network")
+            networkLoader.item?.leavePanel()
         event.accepted = false
         hide()
     }
@@ -990,8 +999,11 @@ ApplicationWindow {
                     wrapMode: Text.NoWrap
                 }
 
-                ComboBox {
+                DeckComboBox {
                     id: zonePicker
+                    host: win
+                    menuWidth: Math.max(width, Math.min(244, win.width - 2 * deck.anchors.margins))
+                    menuTopMargin: deck.anchors.margins + parent.y + y + height + 4
                     visible: win.stageView || win.panel === "settings"
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: Math.min(214, win.width * 0.36)
@@ -1015,7 +1027,7 @@ ApplicationWindow {
                     background: Rectangle {
                         radius: win.corner
                         color: zonePicker.hovered || zonePicker.down ? win.hoverSurface : win.surface
-                        border.color: zonePicker.visualFocus || (zonePicker.count > 0 && win.zoneIndex < 0)
+                        border.color: zonePicker.down || zonePicker.visualFocus || (zonePicker.count > 0 && win.zoneIndex < 0)
                             ? win.accent : win.rule
                     }
                     contentItem: RowLayout {
@@ -1043,7 +1055,7 @@ ApplicationWindow {
                     indicator: Glyph {
                         x: zonePicker.mirrored ? 5 : zonePicker.width - width - 5
                         y: Math.round((zonePicker.height - height) / 2)
-                        drawing: "M4.5 6.5 L8 10 L11.5 6.5"
+                        drawing: zonePicker.down ? "M4.5 10 L8 6.5 L11.5 10" : "M4.5 6.5 L8 10 L11.5 6.5"
                     }
                 }
 
@@ -1290,7 +1302,10 @@ ApplicationWindow {
                                 : !win.connected
                                 ? qsTr("HiPhi plays Roon, Lyrion, Music Assistant, HQPlayer, OpenHome and UPnP players directly. No account or server needed.")
                                 : zonePicker.count === 0
-                                ? (!win.localMode ? qsTr("No rooms found. Check the bridge address and reconnect in Settings.")
+                                ? (win.direct === "available" || win.direct === "unavailable"
+                                    ? qsTr("Open Players & network for Roon connection options while you wait for approval.")
+                                    : win.direct === "connecting" ? qsTr("Connecting directly to %1…").arg(win.roon.serverName)
+                                    : !win.localMode ? qsTr("No rooms found. Check the bridge address and reconnect in Settings.")
                                     : win.roon.state === "connected" ? qsTr("Roon is authorized. Enable a zone in Roon under Settings → Audio.")
                                     : win.localRunning ? qsTr("Rooms appear here as your players answer.")
                                     : win.dj.busy ? qsTr("Starting HiPhi on this computer…")
@@ -1560,6 +1575,11 @@ ApplicationWindow {
                         Menu {
                             id: feedbackMenu
                             y: feedbackButton.height
+                            background: Rectangle {
+                                color: win.color
+                                border.color: win.rule
+                                radius: win.smallCorner
+                            }
                             property string revision: ""
                             function rate(vote) {
                                 if (win.canRate && revision === win.trackRevision)
@@ -2289,7 +2309,8 @@ ApplicationWindow {
                                 objectName: "playersStatus"
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: win.authorizing ? qsTr("Waiting for approval in Roon")
+                                text: win.direct === "ready" ? qsTr("Connected directly to %1").arg(win.roon.serverName)
+                                    : win.authorizing || win.direct ? qsTr("Waiting for approval in Roon")
                                     : win.localMode && win.localRunning && win.roon.state === "connected"
                                         ? qsTr("Playing on this network · Roon: %1").arg(win.roon.serverName || win.roon.name || "")
                                     : win.localMode && win.localRunning ? qsTr("Playing on this network")
@@ -2640,18 +2661,29 @@ ApplicationWindow {
 
             // Panels in their own files (see panelFiles). Each sets implicitHeight
             // and scrolls inside the height it gets here.
-            Loader {
+            Item {
                 id: panelLoader
                 objectName: "panelLoader"
-                readonly property var panel: item
+                readonly property var panel: win.panel === "network" ? networkLoader.item : detailLoader.item
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumWidth: 0
                 Layout.preferredWidth: 0
                 Layout.preferredHeight: panel ? Math.min(520, Math.ceil(panel.implicitHeight)) : 0
                 Layout.minimumHeight: panel ? Math.min(140, Math.ceil(panel.implicitHeight)) : 0
-                visible: win.filePanel && !win.interviewing && status === Loader.Ready
+                visible: win.filePanel && !win.interviewing && panel !== null
                 clip: true
+
+                Loader {
+                    id: networkLoader
+                    anchors.fill: parent
+                    visible: win.panel === "network"
+                }
+                Loader {
+                    id: detailLoader
+                    anchors.fill: parent
+                    visible: win.panel !== "network"
+                }
             }
 
             Flickable {

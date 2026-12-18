@@ -1,5 +1,7 @@
 package com.openhorizonlabs.hiphi.dj
 
+import android.content.Intent
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,17 +11,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -35,17 +39,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -87,17 +96,29 @@ private class LanForm(private val dj: DJSession) {
     var inventoryRevision by mutableStateOf(0)
         private set
 
-    private var connectAfterChoice = false
+    var pending by mutableStateOf(false)
+        private set
+    var retry by mutableStateOf(false)
+        private set
+    var confirmingRemoval by mutableStateOf(false)
+        private set
     private var disposed = false
 
     val dirty: Boolean get() = draft != base || !secrets.empty
     val issues: Map<String, String> get() = LanSettings.issues(draft, secrets, dj.config)
     val inventory: JSONObject? get() = amplifierInventory.takeIf { inventoryEpoch == dj.epoch }
 
-    fun close() {
+    fun close(leaving: Boolean) {
+        // Back can remove the editor before Compose delivers its focus change.
+        if (leaving && pending && issues.isEmpty()) submit()
         disposed = true
         secrets = LanSecrets()
-        connectAfterChoice = false
+    }
+
+    private fun changed() {
+        clearMessages()
+        retry = false
+        pending = dirty
     }
 
     private fun clearMessages() {
@@ -117,9 +138,9 @@ private class LanForm(private val dj: DJSession) {
         draft = next
         if (!next.roon || next.manual != before.manual) {
             choices = emptyList()
-            connectAfterChoice = false
+            chosenServer = null
         }
-        clearMessages()
+        changed()
     }
 
     fun setManual(manual: Boolean) = edit {
@@ -136,7 +157,7 @@ private class LanForm(private val dj: DJSession) {
 
     fun editSecrets(change: (LanSecrets) -> LanSecrets) {
         secrets = change(secrets)
-        clearMessages()
+        changed()
     }
 
     fun serverName(id: String): String =
@@ -152,29 +173,25 @@ private class LanForm(private val dj: DJSession) {
         edit { it.copy(roonServerID = id, roonBrokerID = if (id == it.roonServerID) it.roonBrokerID else LanSettings.brokerFor(id, base)) }
         chosenServer = server
         choices = emptyList()
-        val connect = connectAfterChoice
-        connectAfterChoice = false
-        if (connect) submit(server)
+        submit()
     }
 
-    fun discover(thenConnect: Boolean = false) {
+    fun discover() {
         if (dj.busy || findingServer || !draft.roon || draft.manual) return
         choices = emptyList()
         clearMessages()
         findingServer = true
-        connectAfterChoice = thenConnect
+        pending = false
         dj.discover completed@{ succeeded ->
             if (disposed) return@completed
             findingServer = false
             if (!draft.roon || draft.manual) return@completed
             if (!succeeded) {
-                connectAfterChoice = false
                 failed("Couldn't look for Roon Server. Try again or enter its IP address.")
                 return@completed
             }
             when (val pick = LanSettings.pick(dj.servers, draft.roonServerID)) {
                 LanChoice.None -> {
-                    connectAfterChoice = false
                     failure = "No Roon Server found. Check your network, or enter the server's IP address."
                 }
                 is LanChoice.Auto -> selectServer(pick.server)
@@ -183,21 +200,35 @@ private class LanForm(private val dj: DJSession) {
         }
     }
 
-    fun submit(server: JSONObject? = null) {
-        if (dj.busy || confirmingDisconnect || findingServer || choices.isNotEmpty()) return
-        attempted = true
+    fun submit(removeCredentials: Boolean = false) {
+        if (disposed || dj.busy || confirmingDisconnect || findingServer || choices.isNotEmpty()) return
+        val retrying = retry
+        pending = false
+        retry = false
+        confirmingRemoval = false
+        if (!dirty && !retrying) return
         val settings = LanSettings.wire(draft, secrets, dj.config)
         if (settings == null) {
-            if (draft.roonServerID.isBlank() && issues.keys == setOf("roonServer")) discover(thenConnect = true)
+            when {
+                draft.roon && !draft.manual && draft.roonServerID.isBlank() -> discover()
+                "providers" in issues && dj.config.length() > 0 -> confirmingDisconnect = true
+                else -> attempted = true
+            }
+            return
+        }
+        if (!retrying && dj.running && sameJson(settings, dj.config)) {
+            resetDraft()
+            return
+        }
+        if (!removeCredentials && LanSettings.dropsCredential(dj.config, settings)) {
+            confirmingRemoval = true
             return
         }
         clearMessages()
-        dj.connect(settings, server = server) { succeeded ->
+        dj.connect(settings, server = chosenServer) { succeeded ->
             if (disposed) return@connect
-            if (succeeded) {
-                resetDraft()
-                result = if (dj.config.optBoolean("roon")) "" else "Player settings applied."
-            } else {
+            if (succeeded) resetDraft() else {
+                retry = true
                 failed("Couldn't apply the player settings.")
             }
         }
@@ -241,7 +272,10 @@ private class LanForm(private val dj: DJSession) {
         secrets = LanSecrets()
         attempted = false
         choices = emptyList()
-        connectAfterChoice = false
+        pending = false
+        retry = false
+        confirmingRemoval = false
+        confirmingDisconnect = false
     }
 
     fun revert() {
@@ -356,7 +390,7 @@ fun Players(dj: DJSession) {
     val local = saved.length() > 0
     val running = dj.running
     val busy = dj.busy
-    val on = !busy && !form.findingServer && !form.confirmingDisconnect
+    val on = !busy && !form.findingServer && !form.confirmingDisconnect && !form.confirmingRemoval
     val d = form.draft
     val issues = form.issues
     val connection = dj.connection
@@ -364,10 +398,22 @@ fun Players(dj: DJSession) {
     val applied = remember(saved) { LanSettings.draft(saved) }
     val scroll = rememberScrollState()
 
-    DisposableEffect(form) { onDispose { form.close() } }
+    val view = LocalView.current
+    val focus = LocalFocusManager.current
+    var editing by remember { mutableStateOf(false) }
+    val keyboard = WindowInsets.isImeVisible
+    var hadKeyboard by remember { mutableStateOf(false) }
+    DisposableEffect(form) { onDispose { form.close(leaving = view.hasWindowFocus()) } }
     LaunchedEffect(saved) { form.syncSaved() }
-    // Connect is at the bottom of the form. Reveal the next step without
-    // taking the user back there on every connection poll.
+    LaunchedEffect(keyboard) {
+        if (hadKeyboard && !keyboard && editing) focus.clearFocus()
+        hadKeyboard = keyboard
+    }
+    // A group focus change is delivered after the handoff between two text fields.
+    // Never send a partially typed host, port or credential on a timer.
+    LaunchedEffect(form.pending, editing, on) {
+        if (form.pending && !editing && on) form.submit()
+    }
     val approval = local && running && applied.roon && connection.str("state") == "authorizing"
     LaunchedEffect(approval, form.failure, form.result) {
         if (approval || form.failure.isNotEmpty() || form.result.isNotEmpty()) scroll.scrollTo(0)
@@ -378,9 +424,14 @@ fun Players(dj: DJSession) {
     }
 
     Box(Modifier.fillMaxSize().verticalScroll(scroll).imePadding(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(16.dp)
+                .onFocusChanged { editing = it.hasFocus }.focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             if (form.failure.isNotEmpty()) LanMessage(form.failure, error = true)
             if (form.result.isNotEmpty()) LanMessage(form.result, error = false)
+            if (form.retry) OutlinedButton(onClick = { form.submit() }, enabled = on) { Text("Try again") }
 
             // ---- connection -------------------------------------------------
             Section("Connection")
@@ -398,6 +449,18 @@ fun Players(dj: DJSession) {
             }
             if (local && running && applied.roon) {
                 LanRoonStatus(dj, form, connection, extension, on)
+            }
+
+            val setup = remember(view) {
+                val context = view.context
+                Intent().setClassName(context, "com.openhorizonlabs.hiphi.dj.BridgeSetupActivity")
+                    .takeIf { context.packageManager.resolveActivity(it, 0) != null }
+            }
+            if (setup != null) {
+                HorizontalDivider()
+                Section("Play on this device")
+                Hint("Make this device a Roon zone, even when HiPhi DJ is closed.")
+                OutlinedButton(onClick = { view.context.startActivity(setup) }) { Text("HiPhi Endpoint") }
             }
 
             // ---- HQPlayer pairing ------------------------------------------
@@ -431,14 +494,7 @@ fun Players(dj: DJSession) {
             HorizontalDivider()
             LanHqpSettings(form, d, issues, saved, on)
 
-            if (form.attempted) issues["providers"]?.let { LanMessage(it, error = true) }
-
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val label = if (!local) "Connect" else if (!running && !form.dirty) "Reconnect" else "Apply"
-                Button(
-                    onClick = { if (local && !running && !form.dirty) form.reconnect() else form.submit() },
-                    enabled = on && form.choices.isEmpty() && (form.dirty || !local || !running),
-                ) { Text(label) }
                 if (form.dirty) OutlinedButton(onClick = form::revert, enabled = busy.not()) { Text("Revert edits") }
                 if (local) {
                     OutlinedButton(
@@ -451,9 +507,21 @@ fun Players(dj: DJSession) {
         }
     }
 
+    if (form.confirmingRemoval) {
+        PaneAlert(
+            onDismissRequest = form::revert,
+            title = { Text("Remove saved login?") },
+            text = { Text("This change removes a saved password or token. You’ll need to enter it again to reconnect.") },
+            confirmButton = { TextButton(onClick = { form.submit(removeCredentials = true) }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = form::revert) { Text("Cancel") } },
+        )
+    }
     if (form.confirmingDisconnect) {
-        AlertDialog(
-            onDismissRequest = { form.confirmingDisconnect = false },
+        fun cancelDisconnect() {
+            if ("providers" in form.issues) form.revert() else form.confirmingDisconnect = false
+        }
+        PaneAlert(
+            onDismissRequest = ::cancelDisconnect,
             title = { Text("Disconnect all local players?") },
             text = {
                 Text(
@@ -462,11 +530,11 @@ fun Players(dj: DJSession) {
                 )
             },
             confirmButton = { TextButton(onClick = form::disconnect) { Text("Disconnect") } },
-            dismissButton = { TextButton(onClick = { form.confirmingDisconnect = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = ::cancelDisconnect) { Text("Cancel") } },
         )
     }
     form.pendingAmplifier?.takeIf { it.epoch == dj.epoch && it.edit.roomId == dj.roomId }?.let { choice ->
-        AlertDialog(
+        PaneAlert(
             onDismissRequest = { form.pendingAmplifier = null },
             title = { Text("Control amplifier volume from this room?") },
             text = { Text("Volume for ${choice.roomName} will use ${choice.deviceName}. The input won't change.") },
@@ -483,23 +551,44 @@ private fun JSONObject?.lanStr(key: String, fallback: String = ""): String =
     if (this == null) fallback else str(key, fallback)
 
 @Composable
+internal fun DirectRoonButton(dj: DJSession, connection: JSONObject, on: Boolean) {
+    val direct = connection.directRoon() ?: return
+    val directID = connection.str("directID")
+    if (direct == DirectRoon.Unavailable) Hint("DJ will try again automatically.")
+    key(directID, direct.optedIn) {
+        OutlinedButton(onClick = { dj.useDirectRoon(directID, !direct.optedIn) }, enabled = on) {
+            Text(if (direct.optedIn) "Stop direct connection" else "Use direct while waiting for approval")
+        }
+    }
+}
+
+@Composable
 private fun LanRoonStatus(dj: DJSession, form: LanForm, connection: JSONObject, extension: String, on: Boolean) {
     val state = connection.str("state")
+    val direct = connection.directRoon()
+    val connected = state == "connected" || direct == DirectRoon.Ready
     val headline = LanSettings.roonHeadline(connection, extension)
     Text(headline, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     if (state == "authorizing") {
-        Hint("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
-        OutlinedButton(onClick = form::retryApproval, enabled = on) { Text("Request approval again") }
+        if (direct == null) {
+            Hint("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
+        } else {
+            Hint("We recommend enabling $extension in Roon → Settings → Extensions. DJ will use the direct connection only for features the extension doesn’t support.")
+            DirectRoonButton(dj, connection, on)
+        }
+        if (direct?.optedIn != true) {
+            OutlinedButton(onClick = form::retryApproval, enabled = on) { Text("Request approval again") }
+        }
     }
-    if (state == "connected" && dj.rooms.none { it.str("id").startsWith("roon:") }) {
+    if (connected && dj.rooms.none { it.str("id").startsWith("roon:") }) {
         Hint("No Roon rooms yet. Check Settings → Audio in Roon.")
     }
     val library = dj.libraryStatus
-    if (dj.config.str("roonCoreID").isNotBlank()) {
+    if (dj.config.str("roonCoreID").isNotBlank() && !(state == "authorizing" && library == "pairing")) {
         LanSettings.libraryText(library, extension).takeIf { it.isNotEmpty() }?.let { Hint(it) }
     }
     OutlinedButton(onClick = form::reconnect, enabled = on) {
-        Text(if (state == "connected") "Refresh rooms" else "Refresh connection")
+        Text(if (connected) "Refresh rooms" else "Refresh connection")
     }
 }
 
@@ -599,7 +688,6 @@ private fun LanRoonSection(form: LanForm, d: LanDraft, issues: Map<String, Strin
     Column(Modifier.padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         LanSwitch("Enter address manually", d.manual, on) { form.setManual(it) }
         if (!d.manual) {
-            if (d.roonServerID.isEmpty()) Hint("Connect finds Roon Server on your network. If you have more than one, choose yours.")
             if (d.roonServerID.isNotEmpty()) {
                 val name = form.serverName(d.roonServerID).ifEmpty { connected }.ifEmpty { "Saved Roon Server" }
                 Text("Roon Server: $name", style = MaterialTheme.typography.bodyMedium)
@@ -616,7 +704,7 @@ private fun LanRoonSection(form: LanForm, d: LanDraft, issues: Map<String, Strin
                     else OutlinedButton(onClick = { form.choose(server) }, enabled = on, modifier = Modifier.fillMaxWidth()) { Text(label) }
                 }
             }
-            if (show) issues["roonServer"]?.let { LanMessage(it, error = true) }
+            if (show && d.roonServerID.isNotBlank()) issues["roonServer"]?.let { LanMessage(it, error = true) }
         } else {
             LanAddress(
                 host = d.roonHost, port = d.roonPort, hostLabel = "Roon Server IP address", hostHint = "192.168.1.20",
@@ -754,8 +842,12 @@ private fun LanMessage(text: String, error: Boolean) {
 
 @Composable
 private fun LanSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    val focus = LocalFocusManager.current
     Row(
-        Modifier.fillMaxWidth().toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+        Modifier.fillMaxWidth().toggleable(value = checked, enabled = enabled, role = Role.Switch) {
+            focus.clearFocus()
+            onChange(it)
+        }
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -778,6 +870,7 @@ private fun LanField(
     onChange: (String) -> Unit,
 ) {
     var visible by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
     val note = error.ifEmpty { hint }
     OutlinedTextField(
         value = value,
@@ -791,8 +884,10 @@ private fun LanField(
         keyboardOptions = KeyboardOptions(
             capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
             autoCorrectEnabled = false,
+            imeAction = ImeAction.Done,
             keyboardType = if (secret) KeyboardType.Password else keyboard,
         ),
+        keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
         visualTransformation = if (secret && !visible) PasswordVisualTransformation() else VisualTransformation.None,
         trailingIcon = if (!secret) null else ({
             IconButton(onClick = { visible = !visible }) {

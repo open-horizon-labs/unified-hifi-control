@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -50,7 +52,6 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,10 +74,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -160,9 +163,9 @@ private fun Idle(dj: DJSession) {
     Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val rooms = dj.rooms
-        if (rooms.isEmpty() && dj.connection.str("state") == "authorizing") {
-            Text("Waiting for Roon", style = MaterialTheme.typography.titleLarge)
-            Hint("Your rooms will appear here after approval.")
+        if (rooms.isEmpty() && dj.connection.str("state") == "authorizing" && dj.connection.directRoon() != DirectRoon.Ready) {
+            Text("No rooms yet", style = MaterialTheme.typography.titleLarge)
+            Hint("Keep HiPhi DJ open while you wait for rooms.")
             return@Column
         }
         Text(
@@ -256,7 +259,7 @@ private fun Places(dj: DJSession, room: JSONObject) {
             TextButton(onClick = { more = true }, modifier = Modifier.heightIn(min = touch)) {
                 Icon(Icons.Filled.MoreVert, null); Spacer(Modifier.width(6.dp)); Text("More")
             }
-            DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+            PaneMenu(expanded = more, onDismissRequest = { more = false }) {
                 if (artist.isNotBlank()) {
                     DropdownMenuItem(text = { Text("Search for $artist") }, onClick = { more = false; find(artist) })
                     DropdownMenuItem(text = { Text("Mix from this artist") }, onClick = { more = false; dj.openMix(artist) })
@@ -553,12 +556,25 @@ private fun Request(dj: DJSession, room: JSONObject) {
     val toHqp = hqp && model && DirectorRules.addressesHqp(term)
     val canRequest = searchable || (hqp && model)
     val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    // A quick send can clear focus before Android delivers the IME's show request.
+    // Dismiss that keyboard when it arrives, never the next editor's.
+    var dismissKeyboard by remember(dj.page) { mutableStateOf(false) }
+    if (dismissKeyboard && WindowInsets.isImeVisible) {
+        LaunchedEffect(Unit) {
+            keyboard?.hide()
+            dismissKeyboard = false
+        }
+    }
 
     fun send(preview: Boolean) {
         if (term.isNotEmpty()) {
             director.submit(if (!searchable && hqp && !toHqp) "HQPlayer: $term" else term,
                 preview, searchOnly = !model)
-            if (director.draft.isEmpty()) focus.clearFocus()
+            if (director.draft.isEmpty()) {
+                dismissKeyboard = true
+                focus.clearFocus()
+            }
         }
     }
 
@@ -577,7 +593,8 @@ private fun Request(dj: DJSession, room: JSONObject) {
         }
         if (canRequest) OutlinedTextField(
             value = director.draft, onValueChange = { director.draft = it },
-            modifier = Modifier.fillMaxWidth(), maxLines = 4,
+            modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) dismissKeyboard = false },
+            maxLines = 4,
             label = { Text(if (!searchable) "Ask about HQPlayer" else if (model) "Music request" else "Search music") },
             placeholder = { Text(if (!searchable) "Question for HQPlayer" else if (model) "Song, artist or mood" else "Song, artist or album") },
             shape = RoundedCornerShape(12.dp),
@@ -621,7 +638,7 @@ private fun Request(dj: DJSession, room: JSONObject) {
             modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         )
         if (dj.preview.isNotEmpty()) TextButton(onClick = { dj.open(Page.Search) }, modifier = Modifier.heightIn(min = touch)) {
-            Text("Review ${dj.preview.size} picks")
+            Text(if (dj.preview.size == 1) "Review pick" else "Review ${dj.preview.size} picks")
         }
     }
 }

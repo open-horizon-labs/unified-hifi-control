@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Basic as Basic
-import QtQuick.Controls.Material as Styled
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -451,8 +450,9 @@ Item {
         Binding { target: combo; property: "currentIndex"; value: pick.value }
 
         Copy { text: pick.label }
-        Styled.ComboBox {
+        DeckComboBox {
             id: combo
+            host: root.host
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             implicitHeight: 36

@@ -2,11 +2,16 @@ package com.openhorizonlabs.hiphi.dj
 
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.window.layout.FoldingFeature
+import androidx.window.testing.layout.FoldingFeature as testHinge
+import androidx.window.testing.layout.TestWindowLayoutInfo
+import androidx.window.testing.layout.WindowLayoutInfoPublisherRule
 import java.io.Closeable
 import java.io.File
 import java.net.DatagramPacket
@@ -33,10 +38,16 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
+import org.junit.rules.TestRule
 
 /** Run only on an isolated test network with a fresh installation, never on a listener's saved setup. */
 class StandaloneTest {
-    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    // Only override WindowInfoTracker on a simulated Duo. Hardware runs use the real posture.
+    private val layouts = if (InstrumentationRegistry.getArguments().getString("simulateDuo") == "true")
+        WindowLayoutInfoPublisherRule() else null
+    private val ui = createAndroidComposeRule<MainActivity>()
+    @get:Rule val rules: TestRule = layouts?.let { RuleChain.outerRule(it).around(ui) } ?: ui
     private val dj get() = ViewModelProvider(ui.activity)[DJSession::class.java]
 
     private fun await(predicate: (DJSession) -> Boolean) {
@@ -55,6 +66,65 @@ class StandaloneTest {
         shot.recycle()
     }
 
+    @Test fun noticesDoNotMoveBottomNavigation() {
+        val tab = ui.onNode(hasText("DJ") and isSelectable())
+        val bottom = tab.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom
+        for (message in listOf("Connected", "A long status message. ".repeat(60))) {
+            ui.runOnIdle { dj.tell(message) }
+            ui.onNodeWithText(message).assertIsDisplayed()
+            assertEquals(bottom, tab.fetchSemanticsNode().boundsInRoot.bottom, 1f)
+            ui.onNodeWithText("Connect local players").performScrollTo().assertIsDisplayed()
+        }
+        ui.runOnIdle { dj.tell("") }
+        assertEquals(bottom, tab.fetchSemanticsNode().boundsInRoot.bottom, 1f)
+    }
+
+    @Test fun unsupportedNanoIsNotAChoice() {
+        ui.runOnIdle { dj.open(Page.Models) }
+        await { !it.models.savingSettings && it.models.nanoState != NanoState.Checking }
+        assumeTrue(ui.runOnIdle { dj.models.nanoState == NanoState.Unsupported })
+        ui.onNodeWithText("Gemini Nano").assertIsNotEnabled().assertIsNotSelected()
+            .assert(hasText("Unavailable on this phone"))
+        ui.onNode(hasText("Gemma 4") and isSelectable()).assertIsEnabled()
+        capture("models")
+    }
+
+    @Test fun directNeedsATapAndFailureDoesNotPreventApproval() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) }
+        // Only a loopback extension socket. No discovery, native listener or real Roon Server.
+        Studio(music = false, loopback = true).use { studio ->
+            try {
+                ui.runOnIdle {
+                    dj.connect(obj("roon" to true, "roonHost" to "127.0.0.1", "roonPort" to studio.port))
+                }
+                await { it.connection.str("direct") == "available" && !it.busy }
+                val useDirect = "Use direct while waiting for approval"
+                ui.onNodeWithText(useDirect).performScrollTo().performClick()
+                await { it.connection.str("direct") == "unavailable" && !it.busy }
+                ui.runOnIdle {
+                    assertTrue(dj.rooms.isEmpty())
+                    dj.open(Page.Players)
+                }
+                ui.onNodeWithText("Couldn’t connect directly to Studio Server.").assertExists()
+                ui.onNodeWithText("We recommend enabling HiPhi DJ (Android)", substring = true).assertExists()
+                ui.onNodeWithText("Request approval again").assertDoesNotExist()
+                ui.onNodeWithText("Stop direct connection").performScrollTo().performClick()
+                await { it.connection.str("direct") == "available" && !it.busy }
+                ui.onNodeWithText(useDirect).performScrollTo().assertIsEnabled()
+                ui.onNodeWithText("Request approval again").performScrollTo().performClick()
+                await { it.connection.str("state") == "connected" && it.rooms.any { r -> r.str("id") == "roon:studio-1" } }
+                ui.onNodeWithText(useDirect).assertDoesNotExist()
+                ui.onNodeWithText("Request approval again").assertDoesNotExist()
+                ui.onNodeWithText("Refresh rooms").assertExists()
+            } finally {
+                await { !it.busy }
+                ui.runOnIdle { dj.disconnect() }
+                await { !it.running && !it.busy && it.config.length() == 0 }
+            }
+        }
+    }
+
     @Test fun discoveryApprovalPinAndPause() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
         ui.waitForIdle()
@@ -66,7 +136,7 @@ class StandaloneTest {
                 ui.onNodeWithText("Connect local players").performScrollTo().performClick()
                 ui.onNodeWithText("Roon").performScrollTo().performClick()
                 ui.onNodeWithText("Enter address manually").assertIsOff()
-                ui.onNodeWithText("Connect").performScrollTo().performClick()
+                ui.onNodeWithText("Connect").assertDoesNotExist()
                 await { it.connection.str("state") == "authorizing" && !it.busy }
                 ui.runOnIdle { assertEquals(studio.id, dj.config.str("roonServerID")) }
                 ui.onNodeWithText("Settings → Extensions", substring = true).assertIsDisplayed()
@@ -74,6 +144,22 @@ class StandaloneTest {
                 ui.onNodeWithText("Request approval again").performScrollTo().performClick()
                 await { it.rooms.any { row -> row.str("id") == "roon:studio-1" } && !it.busy }
                 assertEquals("HiPhi DJ (Android)", studio.extension)
+                // An incomplete edit must not replace a working connection.
+                ui.onNodeWithText("Lyrion Music Server (LMS)").performScrollTo().performClick()
+                ui.onNodeWithText("Server").performScrollTo().performTextInput("http://")
+                ui.onNodeWithText(LanSettings.HOST).assertExists()
+                ui.runOnIdle { assertFalse(dj.config.optBoolean("lms")); assertTrue(dj.running) }
+                ui.onNodeWithText("Lyrion Music Server (LMS)").performScrollTo().performClick()
+                ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+                await { it.config.optBoolean("openhome") && !it.busy }
+                ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+                await { !it.config.optBoolean("openhome") && !it.busy && it.rooms.any { row -> row.str("id") == "roon:studio-1" } }
+                ui.onNodeWithText("Apply").assertDoesNotExist()
+                ui.onNodeWithText("Roon").performScrollTo().performClick()
+                ui.onNodeWithText("Disconnect all local players?").assertIsDisplayed()
+                ui.onNodeWithText("Cancel").performClick()
+                ui.onNodeWithText("Roon").assertIsOn()
+                ui.runOnIdle { assertTrue(dj.running); assertEquals(studio.id, dj.config.str("roonServerID")) }
                 // A one-room household can already have a pin. Exercise the actual picker either way.
                 ui.onNodeWithContentDescription("Pin room").performClick()
                 ui.onNodeWithText("Study · ", substring = true).performClick()
@@ -118,6 +204,71 @@ class StandaloneTest {
         }
     }
 
+    @Test fun hingedMenusAndConfirmationsStayOnTheirPanels() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        val publisher = layouts ?: return assumeTrue(false)
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) }
+        val window = ui.onRoot().fetchSemanticsNode().size
+        val vertical = window.width > window.height
+        val feature = testHinge(ui.activity, size = 66, state = FoldingFeature.State.FLAT,
+            orientation = if (vertical) FoldingFeature.Orientation.VERTICAL else FoldingFeature.Orientation.HORIZONTAL)
+        publisher.overrideWindowLayoutInfo(TestWindowLayoutInfo(listOf(feature)))
+        ui.waitForIdle()
+        fun checkPane(node: SemanticsNodeInteraction, primary: Boolean) {
+            val coordinates = node.assertIsDisplayed().fetchSemanticsNode().layoutInfo.coordinates
+            ui.runOnIdle {
+                val point = coordinates.positionOnScreen()
+                val start = if (vertical) point.x else point.y
+                val end = start + if (vertical) coordinates.size.width else coordinates.size.height
+                val gap = feature.bounds
+                val inside = if (primary) end <= (if (vertical) gap.left else gap.top)
+                    else start >= (if (vertical) gap.right else gap.bottom)
+                assertTrue("Control $start..$end overlaps or crosses $gap", inside)
+            }
+        }
+        ui.onNodeWithContentDescription("More options").performClick()
+        checkPane(ui.onNodeWithText("Listening preferences"), true)
+        checkPane(ui.onNodeWithText("Unified Hi-Fi Control"), true)
+        ui.onNodeWithText("Models").performClick()
+        checkPane(ui.onNodeWithContentDescription("Back"), false)
+        ui.onNodeWithContentDescription("Back").performClick()
+        try {
+            ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+            await { it.running && !it.busy }
+            ui.onNodeWithText("OpenHome").performScrollTo().performClick()
+            checkPane(ui.onNodeWithText("Disconnect all local players?"), false)
+            checkPane(ui.onNodeWithText("Cancel"), false)
+            ui.onNodeWithText("Cancel").performClick()
+            ui.onNodeWithText("OpenHome").assertIsOn()
+        } finally {
+            await { !it.busy }
+            ui.runOnIdle { dj.disconnect() }
+            await { !it.running && !it.busy && it.config.length() == 0 }
+        }
+    }
+
+    @Test fun manualSettingsWaitForEditingToFinish() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) }
+        try {
+            ui.onNodeWithText("Connect local players").performScrollTo().performClick()
+            ui.onNodeWithText("Lyrion Music Server (LMS)").performScrollTo().performClick()
+            ui.onNodeWithText("Server").performScrollTo().performTextInput("127.0.0.1")
+            ui.onNodeWithText("Username").performScrollTo().performTextInput("listener")
+            ui.runOnIdle { assertFalse(dj.running); assertFalse(dj.busy) }
+            ui.onNodeWithText("Username").performImeAction()
+            await { it.running && !it.busy && it.config.str("lmsUser") == "listener" }
+            ui.onNodeWithText("Server").performScrollTo().performTextReplacement("http://")
+            ui.onNodeWithText("Server").performImeAction()
+            ui.onNodeWithText(LanSettings.HOST).assertExists()
+            ui.runOnIdle { assertEquals("127.0.0.1", dj.config.str("lmsHost")); assertTrue(dj.running) }
+        } finally {
+            await { !it.busy }
+            ui.runOnIdle { dj.disconnect() }
+            await { !it.running && !it.busy && it.config.length() == 0 }
+        }
+    }
+
     /** Opt-in, isolated device with verified weights. A plausible JSON plan alone isn't a pass. */
     private fun steerWithGemma(studio: Studio) {
         val prior = ui.runOnIdle { dj.models.choice }
@@ -126,6 +277,36 @@ class StandaloneTest {
             await { it.models.choice == ModelChoice.Gemma && it.models.available }
             ui.onNodeWithContentDescription("Play").performScrollTo().performClick()
             await { it.room?.optBoolean("playing") == true && !it.busy }
+            val hinge = layouts?.let { publisher ->
+                val window = ui.onRoot().fetchSemanticsNode().size
+                val orientation = if (window.width > window.height) FoldingFeature.Orientation.VERTICAL
+                    else FoldingFeature.Orientation.HORIZONTAL
+                val feature = testHinge(ui.activity, size = 84, state = FoldingFeature.State.FLAT, orientation = orientation)
+                publisher.overrideWindowLayoutInfo(TestWindowLayoutInfo(listOf(feature)))
+                ui.waitForIdle()
+                feature
+            }
+            val controls = ui.onNode(hasText("Controls") and isSelectable())
+            val bottom = controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom
+            fun checkPlayerRestored() {
+                ui.onNode(hasSetTextAction()).assertIsNotFocused()
+                ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
+                // The deck is the playback confirmation. A sent track isn't a draft to review.
+                ui.onNodeWithContentDescription("Dismiss message").assertDoesNotExist()
+                ui.onNodeWithText("Review ", substring = true).assertDoesNotExist()
+                assertEquals(bottom, controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom, 1f)
+                if (hinge != null) {
+                    val deck = ui.onNodeWithContentDescription("More options").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val panel = ui.onNode(hasText("Controls") and !isSelectable()).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val search = ui.onNode(hasText("Search") and isSelectable()).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val gap = hinge.bounds
+                    if (hinge.orientation == FoldingFeature.Orientation.VERTICAL) {
+                        assertTrue(deck.right <= gap.left && panel.left >= gap.right && search.left >= gap.right)
+                    } else {
+                        assertTrue(deck.bottom <= gap.top && panel.top >= gap.bottom && search.top >= gap.bottom)
+                    }
+                }
+            }
             ui.onNode(hasSetTextAction()).performScrollTo()
                 .performTextInput("Something more lively than this EDM stuff. Rock maybe")
             ui.onNodeWithContentDescription("Play request").performScrollTo().performClick()
@@ -140,12 +321,26 @@ class StandaloneTest {
             assertTrue(played.all { it.second in studio.rock })
             assertNotEquals(played.first().second, played.last().second)
             await { it.room?.optJSONObject("current")?.str("title") == played.first().second.first && it.active }
-            ui.onNode(hasSetTextAction()).assertIsNotFocused()
+            checkPlayerRestored()
             // The second pane also shows the title in the room list. Check the deck's title and credit.
             val (title, artist) = played.first().second
             ui.onNode(hasText(title) and hasText(artist)).assertIsDisplayed()
-            ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
             capture("rock")
+
+            // Redirect an active set. The Core publishes the change but returns
+            // another menu: neither guessing from the reply nor resending is safe.
+            studio.menuAfterWrite = true
+            ui.onNode(hasSetTextAction()).performScrollTo().performTextInput("Sting with an xmas vibe")
+            ui.onNodeWithContentDescription("Play request").performScrollTo().performClick()
+            ui.waitUntil(180_000) {
+                ui.runOnUiThread { dj.director.draft.isEmpty() && !dj.director.working && !dj.busy }
+            }
+            val seasonal = studio.selected.toList().drop(played.size)
+            assertEquals(ui.runOnIdle { dj.notice }, listOf("play", "queue"), seasonal.map { it.first })
+            assertEquals(studio.seasonal.toSet(), seasonal.map { it.second }.toSet())
+            await { it.room?.optJSONObject("current")?.str("title") == seasonal.first().second.first && it.active }
+            checkPlayerRestored()
+            capture("seasonal")
         } finally {
             ui.runOnIdle { dj.models.select(prior) }
             await { it.models.choice == prior && !it.models.savingSettings }
@@ -154,7 +349,7 @@ class StandaloneTest {
 }
 
 /** An actual SOOD reply and WebSocket exchange. No substitute implementation of the player or JNI. */
-private class Studio(music: Boolean) : Closeable {
+private class Studio(music: Boolean, loopback: Boolean = false) : Closeable {
     val opening = if (music) "One More Time" to "Daft Punk" else "Spring" to "The Studio Trio"
     val rock = listOf(
         "Everlong" to "Foo Fighters", "The Pretender" to "Foo Fighters",
@@ -169,6 +364,12 @@ private class Studio(music: Boolean) : Closeable {
         "Mr. Brightside" to "The Killers", "Somebody Told Me" to "The Killers",
         "Basket Case" to "Green Day", "American Idiot" to "Green Day",
     )
+    val seasonal = listOf(
+        "Christmas at Sea" to "Sting, Mary Macmaster",
+        "Silent Night (Christmas Is Coming)" to "Sting, Shaggy",
+    )
+    private val catalog = rock + listOf("Fields of Gold" to "Sting", "Christmas" to "Another singer") + seasonal
+    @Volatile var menuAfterWrite = false
     val selected = LinkedBlockingQueue<Pair<String, Pair<String, String>>>()
     val searches = AtomicInteger()
     val id = "c15245cb-7696-49de-be0a-af0a8f6c4f98"
@@ -176,17 +377,20 @@ private class Studio(music: Boolean) : Closeable {
     val levels = LinkedBlockingQueue<String>()
     @Volatile var extension = ""
     private val registration = AtomicBoolean()
-    private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
-        .first { it is Inet4Address && it.isSiteLocalAddress }
-    private val socket = DatagramSocket(9003, address)
+    private val address = if (loopback) java.net.InetAddress.getByName("127.0.0.1")
+        else NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .first { it is Inet4Address && it.isSiteLocalAddress }
+    private val socket = if (loopback) null else DatagramSocket(9003, address)
     private val server = MockWebServer()
+    val port get() = server.port
     private val heartbeat = Timer("Studio ping", true)
-    private val responder: Thread
+    private val responder: Thread?
 
     init {
-        repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(Core())) }
+        // Registration, approval, then two automatic provider changes.
+        repeat(4) { server.enqueue(MockResponse().withWebSocketUpgrade(Core())) }
         server.start(address, 0)
-        responder = thread(isDaemon = true) {
+        responder = if (socket == null) null else thread(isDaemon = true) {
             while (!socket.isClosed) {
                 val input = DatagramPacket(ByteArray(2048), 2048)
                 try { socket.receive(input) } catch (closed: SocketException) {
@@ -207,8 +411,8 @@ private class Studio(music: Boolean) : Closeable {
 
     override fun close() {
         heartbeat.cancel()
-        socket.close()
-        responder.join()
+        socket?.close()
+        responder?.join()
         server.shutdown()
     }
 
@@ -277,9 +481,10 @@ private class Studio(music: Boolean) : Closeable {
                         "search" -> {
                             val term = DirectorRules.key(body.getString("input"))
                             searches.incrementAndGet()
-                            rock.mapIndexedNotNull { i, (title, artist) ->
-                                if (term != "rock" && term != DirectorRules.key(artist) &&
-                                    !DirectorRules.key("$artist $title").contains(term)) null
+                            val words = term.split(' ')
+                            catalog.mapIndexedNotNull { i, (title, artist) ->
+                                val text = DirectorRules.key("$artist $title")
+                                if (!(term == "rock" && i < rock.size) && words.none { text.contains(it) }) null
                                 else row(title, "track:$i", "action_list").put("subtitle", "Track by $artist")
                             }
                         }
@@ -287,13 +492,16 @@ private class Studio(music: Boolean) : Closeable {
                             row("Queue", key.replace("track:", "queue:"), "action"))
                         "play", "queue" -> {
                             check(body.str("zone_or_output_id") == "studio-1")
-                            val song = rock[key.substringAfter(':').toInt()]
+                            val song = catalog[key.substringAfter(':').toInt()]
                             if (action == "play") { songs.clear(); paused = false }
                             songs.add(song)
                             selected.add(action to song)
                             subscription?.let { respond("CONTINUE Changed", zones().replace("\"zones\":", "\"zones_changed\":"), it) }
-                            respond("COMPLETE Success", """{"action":"none"}""")
-                            return
+                            if (!menuAfterWrite) {
+                                respond("COMPLETE Success", """{"action":"none"}""")
+                                return
+                            }
+                            listOf(row("Play Now", key, "action"))
                         }
                         else -> error("Unexpected selection")
                     }

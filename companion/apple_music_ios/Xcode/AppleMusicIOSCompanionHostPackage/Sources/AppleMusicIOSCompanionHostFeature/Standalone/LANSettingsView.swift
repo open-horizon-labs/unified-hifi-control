@@ -1,43 +1,53 @@
-import HiPhiDJ
-import Network
 import SwiftUI
 
 @MainActor
 struct LANSettingsView: View {
+    private typealias Player = LANSettings.Player
+    private enum Field: Hashable {
+        case roonHost, roonPort, roonCore, roonBroker
+        case lmsHost, lmsPort, lmsUser, lmsPassword
+        case maHost, maPort, maToken
+        case hqpHost, hqpPort, hqpWebPort, hqpUser, hqpPassword
+    }
+
+    private struct Update {
+        var settings: LANSettings
+        var completed: Set<Player>
+        var server: RoonServer?
+        var close: Bool
+        var resetLogin: Set<Player> = []
+    }
+
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var session: DJSession
+    @FocusState private var field: Field?
     @State private var draft: LANSettings
-    @State private var confirmingDisconnect = false
-    @State private var connectionError: String?
+    @State private var pending: Set<Player> = []
+    @State private var fieldEdited = false
     @State private var manualRoon: Bool
     @State private var collections: Bool
     @State private var findingRoon = false
+    @State private var discoverRoon = false
+    @State private var discoveryError: String?
     @State private var choices: [RoonServer] = []
+    @State private var attemptedServer: RoonServer?
     @State private var choosingServer = false
+    @State private var applying = false
+    @State private var validationErrors: [Player: String] = [:]
+    @State private var connectionError: String?
+    @State private var disconnectError: String?
+    @State private var showingConnectionError = false
+    @State private var confirmingDisconnect = false
+    @State private var confirmingEndpointChange = false
+    @State private var endpointUpdate: Update?
 
-    private var busy: Bool { session.busy || findingRoon }
+    private var busy: Bool { session.busy || applying }
 
     init(session: DJSession) {
         self.session = session
-        var settings = session.settings
-        if settings.roonPort.isEmpty { settings.roonPort = "9330" }
-        _draft = State(initialValue: settings)
-        _manualRoon = State(initialValue: !settings.roonHost.isEmpty)
-        _collections = State(initialValue: !settings.roonCoreID.isEmpty)
-    }
-
-    private var canConnect: Bool {
-        if draft.roon && manualRoon {
-            if IPv4Address(draft.roonHost) == nil && IPv6Address(draft.roonHost) == nil { return false }
-            if collections && draft.roonCoreID.isEmpty { return false }
-        }
-        if draft.lms && draft.lmsHost.isEmpty { return false }
-        if draft.musicAssistant && draft.maHost.isEmpty { return false }
-        if draft.hqplayer {
-            if draft.hqpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
-            if (draft.hqpUsername ?? "").isEmpty != (draft.hqpPassword ?? "").isEmpty { return false }
-        }
-        return draft.roon || draft.hasOtherPlayers
+        _draft = State(initialValue: session.settings)
+        _manualRoon = State(initialValue: !session.settings.roonHost.isEmpty)
+        _collections = State(initialValue: session.settings.hasRoonLibrary)
     }
 
     var body: some View {
@@ -46,205 +56,421 @@ struct LANSettingsView: View {
                 Section {
                     Text("Allow Local Network access so HiPhi DJ can find your players.")
                         .foregroundStyle(.secondary)
+                    if applying && !findingRoon { ProgressView("Updating local players…") }
+                    if let connectionError {
+                        Text(connectionError)
+                        Button("Retry") { submit(selected: attemptedServer) }
+                    }
                 }
                 Section {
-                    Toggle("Roon", isOn: $draft.roon)
+                    Toggle("Roon", isOn: toggle(\.roon, for: .roon))
+                    Toggle("Enter address manually", isOn: Binding(get: { manualRoon }, set: { value in
+                        manualRoon = value
+                        discoverRoon = draft.roon && !value
+                        discoveryError = nil
+                        attemptedServer = nil
+                        choices = []
+                        if draft.roon { changed(.roon, submit: true) }
+                    }))
                     if draft.roon {
-                        Toggle("Enter address manually", isOn: $manualRoon)
                         if manualRoon {
-                            address(host: $draft.roonHost, port: $draft.roonPort, hostPrompt: "IP address")
+                            address(host: edited(\.roonHost, for: .roon), port: edited(\.roonPort, for: .roon),
+                                    hostField: .roonHost, portField: .roonPort, hostPrompt: "IP address")
                         } else if findingRoon {
                             ProgressView("Finding Roon Server…")
+                        } else if let discoveryError {
+                            Text(discoveryError)
+                            Button("Retry Roon discovery") {
+                                self.discoveryError = nil
+                                submit()
+                            }
+                        } else if !choices.isEmpty {
+                            Button("Choose a Roon Server") { choosingServer = true }
+                        } else {
+                            Button("Find Roon Server") {
+                                discoverRoon = true
+                                attemptedServer = nil
+                                changed(.roon, submit: true)
+                            }
                         }
-                        Toggle("Roon library", isOn: $collections)
+                        Toggle("Roon library", isOn: Binding(get: { collections }, set: { value in
+                            collections = value
+                            changed(.roon, submit: true)
+                        }))
                         if collections && manualRoon {
-                            TextField("Paired Core ID", text: $draft.roonCoreID)
+                            TextField("Paired Core ID", text: edited(\.roonCoreID, for: .roon))
+                                .focused($field, equals: .roonCore)
                             if UUID(uuidString: draft.roonCoreID) == nil && !draft.roonCoreID.isEmpty {
-                                TextField("Broker ID", text: $draft.roonBrokerID)
+                                TextField("Broker ID", text: edited(\.roonBrokerID, for: .roon))
+                                    .focused($field, equals: .roonBroker)
                             }
                         }
                     }
                 } footer: {
                     if draft.roon {
+                        if let error = validationErrors[.roon] { Text(error) }
                         if !manualRoon { Text("HiPhi DJ finds Roon Server on your Wi-Fi.") }
-                        Text("In Roon, go to Settings → Extensions and enable HiPhi DJ (iOS).")
                         if collections {
                             Text("Roon library adds track details and available lyrics. Choose a profile to edit Favorites and Listen Later.")
                         }
                     }
                 }
+                if session.roonConnection?.activeDirectID != nil || (draft.roon && !pending.contains(.roon)) {
+                    RoonApprovalSection(session: session)
+                }
                 Section {
-                    Toggle("Lyrion Music Server (LMS)", isOn: $draft.lms)
+                    Toggle("Lyrion Music Server (LMS)", isOn: toggle(\.lms, for: .lms))
                     if draft.lms {
-                        address(host: $draft.lmsHost, port: $draft.lmsPort)
-                        TextField("Username", text: $draft.lmsUser).textContentType(.username)
-                        SecureField("Password", text: $draft.lmsPassword).textContentType(.password)
+                        address(host: edited(\.lmsHost, for: .lms), port: edited(\.lmsPort, for: .lms),
+                                hostField: .lmsHost, portField: .lmsPort)
+                        TextField("Username", text: edited(\.lmsUser, for: .lms)).textContentType(.username)
+                            .focused($field, equals: .lmsUser)
+                        SecureField("Password", text: edited(\.lmsPassword, for: .lms)).textContentType(.password)
+                            .focused($field, equals: .lmsPassword)
                     }
                 } footer: {
-                    if draft.lms { Text("Enter a username and password only if your server requires them. Use a trusted network.") }
+                    if draft.lms {
+                        if let error = validationErrors[.lms] { Text(error) }
+                        Text("Enter a username and password only if your server requires them. Use a trusted network.")
+                    }
                 }
                 Section {
-                    Toggle("Music Assistant", isOn: $draft.musicAssistant)
+                    Toggle("Music Assistant", isOn: toggle(\.musicAssistant, for: .musicAssistant))
                     if draft.musicAssistant {
-                        address(host: $draft.maHost, port: $draft.maPort)
-                        Toggle("Use TLS", isOn: $draft.maTLS)
-                        SecureField("Access token", text: $draft.maToken)
+                        address(host: edited(\.maHost, for: .musicAssistant), port: edited(\.maPort, for: .musicAssistant),
+                                hostField: .maHost, portField: .maPort)
+                        Toggle("Use TLS", isOn: toggle(\.maTLS, for: .musicAssistant))
+                        SecureField("Access token", text: edited(\.maToken, for: .musicAssistant))
+                            .focused($field, equals: .maToken)
                     }
                 } footer: {
-                    if draft.musicAssistant && !draft.maTLS {
-                        Text("With TLS off, anyone who can read your network traffic can see the token. Use a trusted network.")
+                    if draft.musicAssistant {
+                        if let error = validationErrors[.musicAssistant] { Text(error) }
+                        if !draft.maTLS {
+                            Text("With TLS off, anyone who can read your network traffic can see the token. Use a trusted network.")
+                        }
                     }
                 }
                 Section {
-                    Toggle("OpenHome", isOn: $draft.openhome)
-                    Toggle("UPnP", isOn: $draft.upnp)
-                    Toggle("Amplifiers", isOn: $draft.devices)
+                    Toggle("OpenHome", isOn: toggle(\.openhome, for: .discovery))
+                    Toggle("UPnP", isOn: toggle(\.upnp, for: .discovery))
+                    Toggle("Amplifiers", isOn: toggle(\.devices, for: .discovery))
                 } header: {
                     Text("Network discovery")
                 }
                 Section {
-                    Toggle("HQPlayer", isOn: $draft.hqplayer)
+                    Toggle("HQPlayer", isOn: toggle(\.hqplayer, for: .hqplayer))
                     if draft.hqplayer {
                         LabeledContent("Server") {
-                            TextField("HQPlayer host", text: $draft.hqpHost, prompt: Text("Host or IP address"))
+                            TextField("HQPlayer host", text: edited(\.hqpHost, for: .hqplayer), prompt: Text("Host or IP address"))
                                 .accessibilityIdentifier("HQPlayer host")
                                 .keyboardType(.URL).multilineTextAlignment(.trailing)
+                                .focused($field, equals: .hqpHost)
                         }
                         LabeledContent("Control port") {
-                            TextField("HQPlayer port", text: $draft.hqpPort)
+                            TextField("HQPlayer port", text: edited(\.hqpPort, for: .hqplayer))
                                 .accessibilityIdentifier("HQPlayer port")
                                 .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                                .focused($field, equals: .hqpPort)
                         }
                         DisclosureGroup("Web access for profiles") {
                             LabeledContent("Web port") {
-                                TextField("HQPlayer web port", text: Binding(
-                                    get: { draft.hqpWebPort ?? "8088" }, set: { draft.hqpWebPort = $0 }))
+                                TextField("HQPlayer web port", text: hqp(\.hqpWebPort, default: "8088"))
                                     .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                                    .focused($field, equals: .hqpWebPort)
                             }
-                            TextField("Username", text: Binding(
-                                get: { draft.hqpUsername ?? "" }, set: { draft.hqpUsername = $0 }))
-                                .textContentType(.username)
-                            SecureField("Password", text: Binding(
-                                get: { draft.hqpPassword ?? "" }, set: { draft.hqpPassword = $0 }))
-                                .textContentType(.password)
-                            Text("Use your HQPlayer Embedded login on a trusted network. Changing the server or either port clears the login.")
+                            TextField("Username", text: hqp(\.hqpUsername)).textContentType(.username)
+                                .focused($field, equals: .hqpUser)
+                            SecureField("Password", text: hqp(\.hqpPassword)).textContentType(.password)
+                                .focused($field, equals: .hqpPassword)
+                            Text("Use your HQPlayer Embedded login on a trusted network. Logins are saved for one server and set of ports.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
                 } footer: {
                     if draft.hqplayer {
+                        if let error = validationErrors[.hqplayer] { Text(error) }
                         Text("Pin a room and choose Pair HQPlayer in Controls. Pairing doesn’t change the audio route.")
                     }
                 }
-                if session.lanEnabled {
+                if session.settings != LANSettings() || session.lanEnabled {
                     Section {
+                        if let disconnectError { Text(disconnectError) }
                         Button("Disconnect local players", role: .destructive) { confirmingDisconnect = true }
                     }
                 }
             }
             .disabled(busy)
-            .interactiveDismissDisabled(busy)
+            .interactiveDismissDisabled(busy || fieldEdited || field != nil)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .scrollDismissesKeyboard(.interactively)
             .hiPhiSurface()
             .navigationTitle("Local network")
             .navigationBarTitleDisplayMode(.inline)
+            .submitLabel(.done)
+            .onSubmit { field = nil }
+            .onChange(of: field) { old, new in
+                // Moving between fields is still editing; finish once the keyboard is dismissed.
+                if old != nil && new == nil && fieldEdited && !confirmingDisconnect { submit() }
+            }
+            .onChange(of: session.settings) { old, settings in
+                guard pending.isEmpty, draft == old else { return }
+                draft = settings
+                manualRoon = !settings.roonHost.isEmpty
+                collections = settings.hasRoonLibrary
+            }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .disabled(busy)
-                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(session.lanEnabled ? "Apply" : "Connect") {
-                        Task { await connect() }
+                    Button("Done") {
+                        if fieldEdited { submit(close: true) }
+                        else { dismiss() }
                     }
-                    .disabled(!canConnect || busy)
+                    .disabled(busy)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { field = nil }
                 }
             }
             .confirmationDialog("Choose a Roon Server", isPresented: $choosingServer, titleVisibility: .visible) {
                 ForEach(choices) { server in
-                    Button("\(server.name) · \(server.host)") {
-                        Task { await apply(server) }
-                    }
+                    Button("\(server.name) · \(server.host)") { submit(selected: server) }
                 }
             }
-            .alert("Couldn’t connect", isPresented: Binding(
-                get: { connectionError != nil },
-                set: { if !$0 { connectionError = nil } }
-            )) {
+            .alert("Change connection and clear saved login?", isPresented: $confirmingEndpointChange, presenting: endpointUpdate) { update in
+                Button("Change connection", role: .destructive) { applyConfirmed(update) }
+                Button("Cancel", role: .cancel) { cancelEndpointChange(update) }
+            } message: { _ in
+                Text("The saved login won’t be reused with these connection settings. You can enter a login after the change.")
+            }
+            .alert("Couldn’t update local players", isPresented: $showingConnectionError) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(connectionError ?? "")
             }
             .alert("Disconnect all local players?", isPresented: $confirmingDisconnect) {
-                Button("Disconnect", role: .destructive) {
-                    dismiss()
-                    Task { await session.disconnectLAN() }
-                }
+                Button("Disconnect", role: .destructive, action: disconnect)
                 Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes their saved addresses and credentials.")
             }
         }
     }
 
-    private func connect() async {
-        guard draft.roon && !manualRoon else {
-            await apply(nil)
+    private func changed(_ player: Player, submit immediately: Bool = false) {
+        pending.insert(player)
+        if immediately { submit() }
+    }
+
+    private func toggle(_ key: WritableKeyPath<LANSettings, Bool>, for player: Player) -> Binding<Bool> {
+        Binding(get: { draft[keyPath: key] }, set: { value in
+            draft[keyPath: key] = value
+            if key == \LANSettings.roon {
+                discoverRoon = value && !manualRoon
+                discoveryError = nil
+                attemptedServer = nil
+                choices = []
+            }
+            changed(player, submit: true)
+        })
+    }
+
+    private func edited(_ key: WritableKeyPath<LANSettings, String>, for player: Player) -> Binding<String> {
+        Binding(get: { draft[keyPath: key] }, set: { value in
+            draft[keyPath: key] = value
+            fieldEdited = true
+            changed(player)
+        })
+    }
+
+    private func hqp(_ key: WritableKeyPath<LANSettings, String?>, default fallback: String = "") -> Binding<String> {
+        Binding(get: { draft[keyPath: key] ?? fallback }, set: { value in
+            draft[keyPath: key] = value
+            fieldEdited = true
+            changed(.hqplayer)
+        })
+    }
+
+    private func submit(close: Bool = false, selected: RoonServer? = nil) {
+        guard !busy else { return }
+        guard !pending.isEmpty else {
+            if close { dismiss() }
             return
         }
-        findingRoon = true
-        defer { findingRoon = false }
-        do {
-            let servers = try await session.lan.discoverRoon()
-            guard let first = servers.first else {
-                connectionError = "No Roon Server found. Check Wi-Fi and Local Network access, or enter the server’s IP address."
-                return
+        applying = true
+        fieldEdited = false
+        field = nil
+        connectionError = nil
+        validationErrors.removeAll()
+
+        Task {
+            defer { applying = false }
+            let previous = session.settings
+            var server = selected
+            if pending.contains(.roon), draft.roon, !manualRoon, discoverRoon,
+               server == nil, choices.isEmpty, discoveryError == nil {
+                findingRoon = true
+                do {
+                    let servers = try await session.lan.discoverRoon()
+                    server = LANSettings.automaticRoonChoice(from: servers, knownID: previous.knownRoonServerID)
+                    if server == nil {
+                        if servers.isEmpty {
+                            discoveryError = "No Roon Server found. Check Wi-Fi and Local Network access, or enter the server’s IP address."
+                        } else {
+                            choices = servers
+                            findingRoon = false
+                            choosingServer = true
+                            return
+                        }
+                    }
+                } catch {
+                    discoveryError = error.localizedDescription
+                }
+                findingRoon = false
             }
-            if servers.count == 1 && (draft.roonServerID == nil || draft.roonServerID == first.id) {
-                await apply(first)
+
+            attemptedServer = server
+            var update = Update(settings: previous, completed: [], server: server, close: close)
+            for player in Player.allCases where pending.contains(player) {
+                if player == .roon && draft.roon && !manualRoon && discoverRoon && server == nil { continue }
+                do {
+                    try update.settings.complete(player, from: draft, manualRoon: manualRoon, collections: collections, server: server)
+                    update.completed.insert(player)
+                } catch {
+                    validationErrors[player] = error.localizedDescription
+                }
+            }
+
+            update.resetLogin = update.settings.changedCredentialEndpoints(from: previous)
+            if !update.resetLogin.isEmpty {
+                endpointUpdate = update
+                confirmingEndpointChange = true
             } else {
-                choices = servers
-                choosingServer = true
+                await apply(update)
             }
-        } catch {
-            connectionError = error.localizedDescription
         }
     }
 
-    private func apply(_ server: RoonServer?) async {
-        var settings = draft
-        if settings.roon {
-            settings.roonServerID = server?.id
-            if let server {
-                // Persist identity only. The address and advertised port belong to this connection.
-                settings.roonHost = ""
-                settings.roonPort = "9330"
-                settings.roonCoreID = collections ? server.id : ""
-                settings.roonBrokerID = ""
-            } else if !collections {
-                settings.roonCoreID = ""
-                settings.roonBrokerID = ""
+    private func applyConfirmed(_ candidate: Update) {
+        guard !busy else { return }
+        var update = candidate
+        update.settings.clearCredentials(for: update.resetLogin)
+        endpointUpdate = nil
+        applying = true
+        Task {
+            defer { applying = false }
+            if await apply(update) { draft.clearCredentials(for: update.resetLogin) }
+        }
+    }
+
+    private func cancelEndpointChange(_ update: Update) {
+        endpointUpdate = nil
+        draft.restoreCredentialPlayers(update.resetLogin, from: session.settings)
+        pending.subtract(update.resetLogin)
+        submit(selected: update.server)
+    }
+
+    @discardableResult
+    private func apply(_ update: Update) async -> Bool {
+        if !update.completed.isEmpty,
+           !(await session.connectLAN(update.settings, server: update.server)) {
+            connectionError = session.message ?? "Check the player settings and try again."
+            showingConnectionError = true
+            return false
+        }
+        pending.subtract(update.completed)
+        if update.completed.contains(.roon) {
+            discoverRoon = false
+            attemptedServer = nil
+            choices = []
+            if update.server != nil && draft.roonHost.isEmpty {
+                draft.roonCoreID = update.settings.roonCoreID
+                draft.roonBrokerID = update.settings.roonBrokerID
             }
         }
-        await session.connectLAN(settings, server: server)
-        if let message = session.message {
-            connectionError = message
-        } else {
-            dismiss()
+        if update.close && connectionError == nil && validationErrors.isEmpty && pending.isEmpty { dismiss() }
+        return true
+    }
+
+    private func disconnect() {
+        applying = true
+        field = nil
+        disconnectError = nil
+        Task {
+            defer { applying = false }
+            if await session.disconnectLAN() { dismiss() }
+            else { disconnectError = session.message ?? "Couldn’t disconnect local players. Try again." }
         }
     }
 
     @ViewBuilder
-    private func address(host: Binding<String>, port: Binding<String>, hostPrompt: String = "Host or IP address") -> some View {
+    private func address(host: Binding<String>, port: Binding<String>, hostField: Field, portField: Field,
+                         hostPrompt: String = "Host or IP address") -> some View {
         LabeledContent("Server") {
             TextField("Server", text: host, prompt: Text(hostPrompt))
                 .keyboardType(.URL)
                 .multilineTextAlignment(.trailing)
+                .focused($field, equals: hostField)
         }
         LabeledContent("Port") {
             TextField("Port", text: port)
                 .keyboardType(.numberPad)
                 .multilineTextAlignment(.trailing)
+                .focused($field, equals: portField)
+        }
+    }
+}
+
+@MainActor
+struct RoonApprovalSection: View {
+    @ObservedObject var session: DJSession
+
+    var body: some View {
+        if let connection = session.roonConnection, connection.state == .authorizing,
+           let server = connection.server, let name = connection.extension {
+            Section {
+                if let option = connection.directOption {
+                    switch option.status {
+                    case .available:
+                        Label("Waiting for approval on \(server)", systemImage: "person.badge.key.fill")
+                            .font(.headline)
+                    case .connecting:
+                        ProgressView("Connecting directly to \(server)…")
+                    case .ready:
+                        Label("Connected directly to \(server)", systemImage: "checkmark.circle")
+                    case .unavailable:
+                        Label("Couldn’t connect directly to \(server). DJ will try again.", systemImage: "wifi.exclamationmark")
+                    }
+                    Text("We recommend enabling **\(name)** in **Roon → Settings → Extensions**. DJ will use the direct connection only for features the extension doesn’t support.")
+                        .font(.subheadline)
+                    if option.optedIn {
+                        Button("Stop direct connection") {
+                            Task { await session.useDirectRoon(false, directID: option.id) }
+                        }
+                    } else {
+                        Button("Use direct while waiting for approval") {
+                            Task { await session.useDirectRoon(true, directID: option.id) }
+                        }
+                        .id(option.id)
+                    }
+                } else {
+                    Label("Authorize in Roon", systemImage: "person.badge.key.fill")
+                        .font(.headline)
+                    Text("In Roon on **\(server)**, open **Settings → Extensions**. Tap **Enable** next to **\(name)**.")
+                }
+                if connection.activeDirectID == nil {
+                    Button("Request approval again") {
+                        Task { await session.requestRoonApprovalAgain() }
+                    }
+                }
+                if let issue = session.approvalIssue { Text(issue) }
+            } footer: {
+                if connection.activeDirectID == nil {
+                    Text("Keep HiPhi DJ open until your rooms appear. You can approve it from another device.")
+                }
+            }
+            .disabled(session.busy)
         }
     }
 }
