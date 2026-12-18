@@ -18,7 +18,10 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
     private let cover: Data?
     private let pause: XCTestExpectation?
 
-    init(cover: Data? = nil, pause: XCTestExpectation? = nil) throws {
+    private let startPlayback: Bool
+
+    init(cover: Data? = nil, pause: XCTestExpectation? = nil, startPlayback: Bool = true) throws {
+        self.startPlayback = startPlayback
         self.cover = cover
         self.pause = pause
         let params = NWParameters.tcp
@@ -110,10 +113,13 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
             case "MOO/1 REQUEST com.roonlabs.browse:1/browse":
                 let body = header.last ?? ""
                 if body.contains("play-key"), body.contains("studio-1") {
-                    songs = ["Autumn"]
-                    paused = false
-                    publish(connection)
-                    response = ("COMPLETE Success", #"{"action":"none"}"#)
+                    if startPlayback {
+                        songs = ["Autumn"]
+                        paused = false
+                        publish(connection)
+                    }
+                    // A room update can prove playback even if browse returns another list.
+                    response = ("COMPLETE Success", #"{"action":"list","list":{"level":3,"count":1,"title":"Music"}}"#)
                 } else {
                     browseLevel = body.contains("song-key") ? 3 : body.contains("tracks-key") ? 2 : body.contains("library-key") ? 1 : 0
                     response = ("COMPLETE Success", #"{"action":"list","list":{"level":\#(browseLevel),"count":1,"title":"Music"}}"#)
@@ -328,11 +334,17 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 12))
         XCTAssertFalse(app.buttons["Continue"].exists)
         XCTAssertFalse(app.buttons["Add to end"].exists)
+        XCTAssertTrue(app.staticTexts["Autumn"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'another menu'")).firstMatch.exists)
         capture("DJ surprise playback")
         app.buttons["Settings"].firstMatch.tap()
         app.buttons["DJ diagnostics"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["DJ diagnostics"].waitForExistence(timeout: 5))
+        // The reply and its readback can fall below the first screen of the trace.
+        app.swipeUp()
         XCTAssertTrue(app.staticTexts["Playback confirmed"].waitForExistence(timeout: 6))
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn'")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'another menu'")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn is playing in Study'")).firstMatch.exists)
         capture("DJ diagnostics")
         app.buttons["Clear diagnostics"].tap()
         XCTAssertTrue(app.staticTexts["No DJ request yet"].waitForExistence(timeout: 5))
@@ -342,6 +354,42 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.navigationBars.buttons["Local network settings"].firstMatch.tap()
         XCTAssertTrue(app.textFields["Server"].waitForExistence(timeout: 5))
+        app.swipeUp()
+        app.buttons["Disconnect local players"].tap()
+        app.alerts.buttons["Disconnect"].tap()
+    }
+
+    @MainActor
+    func testDJWhenRoonReturnsAMenuAndPlaybackDoesNotChange() throws {
+        let cover = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20)).pngData { _ in }
+        let core = try ApprovalServer(cover: cover, startPlayback: false)
+        defer { core.listener.cancel() }
+        let ready = expectation(description: "Study is playing")
+        core.start(ready: ready)
+        wait(for: [ready], timeout: 5)
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["Connect local players"].waitForExistence(timeout: 10))
+        connectToLoopback(app, port: try XCTUnwrap(core.listener.port).rawValue)
+        let study = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Study'")).firstMatch
+        XCTAssertTrue(study.waitForExistence(timeout: 12))
+        study.tap()
+        let surprise = app.buttons["Surprise me"].firstMatch
+        XCTAssertTrue(surprise.waitForExistence(timeout: 5))
+        surprise.tap()
+        let notice = app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Autumn' AND label CONTAINS 'Now Playing'")).firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 18))
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'another menu'")).firstMatch.exists)
+        let diagnostics = app.buttons["DJ diagnostics"].firstMatch
+        XCTAssertTrue(diagnostics.isHittable)
+        XCTAssertLessThanOrEqual(diagnostics.frame.maxY, surprise.frame.minY)
+        let snap = XCTAttachment(screenshot: app.screenshot())
+        snap.name = "Unconfirmed playback"
+        snap.lifetime = .keepAlways
+        add(snap)
+        app.buttons["Dismiss"].firstMatch.tap()
+        XCTAssertFalse(notice.exists)
+        app.navigationBars.buttons["Local network settings"].firstMatch.tap()
         app.swipeUp()
         app.buttons["Disconnect local players"].tap()
         app.alerts.buttons["Disconnect"].tap()

@@ -24,6 +24,46 @@ final class DJPerformanceTests: XCTestCase {
         XCTAssertEqual(player.queue.last?.artist, "Guest")
     }
 
+    func testOpenerCanStartWithoutGivingDJControlOfTheRestOfTheQueue() async {
+        let player = PerformanceRig()
+        player.keepTail = true
+        player.queue = [player.foreign]
+        let set = DJPerformance(director: player)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy"])
+        XCTAssertEqual(player.queue, [player.foreign])
+        XCTAssertFalse(set.active)
+        XCTAssertTrue(set.trace.report.contains("Playback confirmed"))
+        XCTAssertFalse(set.trace.report.contains("Stopped"))
+        XCTAssertTrue(set.notice?.contains(player.foreign.title) == true)
+    }
+
+    func testTroubleChoosingNextDoesNotSoundLikeTheFirstSongFailed() async {
+        let player = PerformanceRig()
+        let set = DJPerformance(director: player)
+        player.moreError = URLError(.cannotConnectToHost)
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy", "choose more"])
+        XCTAssertEqual(player.current.title, rock.title)
+        XCTAssertTrue(set.notice?.contains("next") == true)
+        XCTAssertFalse(set.active)
+        XCTAssertTrue(set.trace.report.contains("Playback confirmed"))
+        XCTAssertTrue(set.trace.report.contains(player.moreError!.localizedDescription))
+    }
+
+    func testUnexpectedReplyAfterAddingNextDoesNotStopTheSetOrDuplicateTheSong() async {
+        let player = PerformanceRig()
+        let set = DJPerformance(director: player)
+        player.uncertainQueue = true
+        await set.request(cue, in: player.room, history: [], preferences: "", player: player).value
+        XCTAssertEqual(player.log, ["play Lonely Boy", "choose more", "queue Tick Tick Boom"])
+        XCTAssertEqual(player.queue.map(\.title), ["Tick Tick Boom"])
+        XCTAssertEqual(set.next?.title, "Tick Tick Boom")
+        XCTAssertTrue(set.trace.report.contains("Queue confirmed"))
+        XCTAssertTrue(set.trace.report.contains("Unexpected menu"))
+        XCTAssertNil(set.notice)
+    }
+
     func testPlayNowTakesOverExistingQueueButQuestionsAndPreviewsNeverWrite() async {
         let player = PerformanceRig()
         let set = DJPerformance(director: player)
@@ -503,6 +543,9 @@ final class DJPerformanceTests: XCTestCase {
     var queue = [DJTrack]()
     var playing = true
     var readable = true
+    var keepTail = false
+    var moreError: Error?
+    var uncertainQueue = false
     var log = [String]()
     var startSearch: (() -> Void)?
     var searchContinuation: CheckedContinuation<Void, Never>?
@@ -517,7 +560,16 @@ final class DJPerformanceTests: XCTestCase {
     func upcoming(in room: DJRoom) async throws -> [DJTrack]? { readable ? queue : nil }
     func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
         log.append((enqueue ? "queue " : "play ") + track.title)
-        if enqueue { queue.append(track) } else { current = track; queue = []; playing = true }
+        if enqueue {
+            queue.append(track)
+            if uncertainQueue {
+                throw DJError("Check the queue.", playerReply: "Unexpected menu", unconfirmedWrite: true)
+            }
+        } else {
+            current = track
+            if !keepTail { queue = [] }
+            playing = true
+        }
     }
     func control(_ action: DJAction, in room: DJRoom) async throws { XCTFail() }
     var queries = [String]()
@@ -540,6 +592,7 @@ final class DJPerformanceTests: XCTestCase {
     }
     func more(for plan: DJPlan, room: DJRoom, history: [DJEvent], excluding: [DJTrack]) async throws -> [DJRecording] {
         log.append("choose more")
+        if let moreError { throw moreError }
         let next = current.title == "Lonely Boy" ? DJRecording(title: "Tick Tick Boom", artist: "The Hives") : DJRecording(title: "Have Love Will Travel", artist: "The Sonics")
         catalog = [DJTrack(id: next.title, title: next.title, artist: next.artist)]
         return [next]
