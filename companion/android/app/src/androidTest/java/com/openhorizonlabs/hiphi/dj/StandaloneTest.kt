@@ -7,6 +7,10 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.window.layout.FoldingFeature
+import androidx.window.testing.layout.FoldingFeature as testHinge
+import androidx.window.testing.layout.TestWindowLayoutInfo
+import androidx.window.testing.layout.WindowLayoutInfoPublisherRule
 import java.io.Closeable
 import java.io.File
 import java.net.DatagramPacket
@@ -33,10 +37,16 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
+import org.junit.rules.TestRule
 
 /** Run only on an isolated test network with a fresh installation, never on a listener's saved setup. */
 class StandaloneTest {
-    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    // Only override WindowInfoTracker on a simulated Duo. Hardware runs use the real posture.
+    private val layouts = if (InstrumentationRegistry.getArguments().getString("simulateDuo") == "true")
+        WindowLayoutInfoPublisherRule() else null
+    private val ui = createAndroidComposeRule<MainActivity>()
+    @get:Rule val rules: TestRule = layouts?.let { RuleChain.outerRule(it).around(ui) } ?: ui
     private val dj get() = ViewModelProvider(ui.activity)[DJSession::class.java]
 
     private fun await(predicate: (DJSession) -> Boolean) {
@@ -134,12 +144,32 @@ class StandaloneTest {
             await { it.models.choice == ModelChoice.Gemma && it.models.available }
             ui.onNodeWithContentDescription("Play").performScrollTo().performClick()
             await { it.room?.optBoolean("playing") == true && !it.busy }
+            val hinge = layouts?.let { publisher ->
+                val window = ui.onRoot().fetchSemanticsNode().size
+                val orientation = if (window.width > window.height) FoldingFeature.Orientation.VERTICAL
+                    else FoldingFeature.Orientation.HORIZONTAL
+                val feature = testHinge(ui.activity, size = 84, state = FoldingFeature.State.FLAT, orientation = orientation)
+                publisher.overrideWindowLayoutInfo(TestWindowLayoutInfo(listOf(feature)))
+                ui.waitForIdle()
+                feature
+            }
             val controls = ui.onNode(hasText("Controls") and isSelectable())
             val bottom = controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom
             fun checkPlayerRestored() {
                 ui.onNode(hasSetTextAction()).assertIsNotFocused()
                 ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
                 assertEquals(bottom, controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom, 1f)
+                if (hinge != null) {
+                    val deck = ui.onNodeWithContentDescription("More options").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val panel = ui.onNode(hasText("Controls") and !isSelectable()).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val search = ui.onNode(hasText("Search") and isSelectable()).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val gap = hinge.bounds
+                    if (hinge.orientation == FoldingFeature.Orientation.VERTICAL) {
+                        assertTrue(deck.right <= gap.left && panel.left >= gap.right && search.left >= gap.right)
+                    } else {
+                        assertTrue(deck.bottom <= gap.top && panel.top >= gap.bottom && search.top >= gap.bottom)
+                    }
+                }
             }
             ui.onNode(hasSetTextAction()).performScrollTo()
                 .performTextInput("Something more lively than this EDM stuff. Rock maybe")
