@@ -44,31 +44,22 @@ struct ModelTransferTests {
         }
     }
 
-    @Test(arguments: ["hold", "full-hold"])
+    @Test(.timeLimit(.minutes(1)), arguments: ["hold", "full-hold"])
     func cancellingWhileWaitingForTheBodyLeavesThePrefixForTheOwner(reply: String) async throws {
         try await withPartial { file in
-            let (events, report) = AsyncStream<ModelTransfer.Event>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            let job = transfer(reply, file) { _ = report.yield($0) }
-            let running = Task { try await job.run() }
-            defer {
-                running.cancel()
-                report.finish()
+            // Cancel after URLSession accepts the headers, not on a simulator startup deadline.
+            let (offsets, report) = AsyncStream<Int64>.makeStream()
+            let job = transfer(reply, file) { event in
+                if case .received(let count) = event { report.yield(count) }
             }
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    for await event in events {
-                        if case .received = event { return }
-                    }
-                    throw URLError(.cannotDecodeContentData)
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(5))
-                    throw URLError(.timedOut)
-                }
-                defer { group.cancelAll() }
-                _ = try await group.next()
+            let running = Task {
+                defer { report.finish() }
+                return try await job.run()
             }
+            var iterator = offsets.makeAsyncIterator()
+            let offset = await iterator.next()
             running.cancel()
+            #expect(offset == Int64(ModelServer.prefix.count))
             await #expect(throws: CancellationError.self) { try await running.value }
             let contents = try Data(contentsOf: file)
             #expect(contents == ModelServer.prefix)

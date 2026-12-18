@@ -420,7 +420,7 @@ private fun Feedback(dj: DJSession, target: TrackFeedback, modifier: Modifier) {
                 null -> Icon(Icons.Filled.ThumbsUpDown, "DJ feedback", Modifier.size(24.dp))
             }
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        PaneMenu(expanded = open, onDismissRequest = { open = false }) {
             if (favorite != null && favorite.issue.isNotBlank() && action != "profile") Text(
                 favorite.issue, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).width(220.dp),

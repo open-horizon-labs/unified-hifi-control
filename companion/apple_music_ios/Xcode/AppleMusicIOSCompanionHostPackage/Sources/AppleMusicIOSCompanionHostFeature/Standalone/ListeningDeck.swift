@@ -133,7 +133,7 @@ struct ListeningDeck: View {
             Menu {
                 Section("Choose a Roon profile") {
                     ForEach(listeners) { listener in
-                        Button(listener.name ?? listener.id) { session.roonListenerID = listener.id }
+                        Button(listener.name ?? listener.id) { session.chooseRoonListener(listener.id) }
                     }
                 }
                 feedback

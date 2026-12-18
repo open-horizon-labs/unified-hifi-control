@@ -82,10 +82,11 @@ private nonisolated final class ApprovalServer: @unchecked Sendable {
     private let coreID: String
     private let cover: Data?
     private let pause: XCTestExpectation?
-
     private let startPlayback: Bool
 
-    init(cover: Data? = nil, pause: XCTestExpectation? = nil, startPlayback: Bool = true) throws {
+    init(coreID: String = "studio", cover: Data? = nil, pause: XCTestExpectation? = nil,
+         startPlayback: Bool = true) throws {
+        self.coreID = coreID
         self.startPlayback = startPlayback
         self.cover = cover
         self.pause = pause
@@ -348,11 +349,11 @@ final class AppleMusicIOSCompanionHostUITests: XCTestCase {
         app.launch()
         app.buttons["Connect local players"].tap()
         app.switches["Lyrion Music Server (LMS)"].firstMatch.switches.firstMatch.tap()
-        app.textFields["Server"].tap()
-        app.textFields["Server"].typeText("127.0.0.1")
         app.textFields["Port"].doubleTap()
         app.textFields["Port"].typeText(String(try XCTUnwrap(server.listener.port).rawValue))
-        app.buttons["Connect"].tap()
+        app.textFields["Server"].tap()
+        app.textFields["Server"].typeText("127.0.0.1")
+        app.navigationBars["Local network"].buttons["Done"].tap()
         let room = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Studio'")).firstMatch
         XCTAssertTrue(room.waitForExistence(timeout: 12))
         room.tap()

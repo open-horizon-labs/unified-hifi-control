@@ -112,7 +112,8 @@ struct RoonCollections: View {
                         LabeledContent("Roon profile", value: listener.name ?? listener.id)
                     } else {
                         Picker("Roon profile", selection: Binding(
-                            get: { session.roonListenerID }, set: session.chooseRoonListener
+                            get: { session.roonListenerID },
+                            set: { session.chooseRoonListener($0) }
                         )) {
                             if listener == nil { Text("Choose a profile").tag("") }
                             ForEach(profiles) { Text($0.name ?? $0.id).tag($0.id) }

@@ -43,7 +43,7 @@ private const val VOLUME_READBACK_MS = 8_000L
 private val SECRET_KEYS = listOf("lmsPassword", "maToken", "hqpPassword")
 private val RESERVED = setOf(
     "start", "stop", "changes", "discoverRoon", "tools", "tool", "rooms",
-    "refreshRoon", "roonConnection", "libraryStatus", "retryRoonRegistration",
+    "refreshRoon", "roonConnection", "libraryStatus", "retryRoonRegistration", "useDirectRoon", "directRoonListener",
     "play", "control", "volume", "feedback", "favoriteCurrent", "clearJournal",
 )
 private val ROOM_WRITES = setOf("playCatalog", "hqpSet", "hqpLoad", "hqpControl", "hqpLink", "link")
