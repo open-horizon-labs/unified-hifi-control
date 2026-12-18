@@ -56,6 +56,9 @@ pub struct StandaloneConfig {
     pub hqplayer: bool,
     pub hqp_host: String,
     pub hqp_port: u16,
+    pub hqp_web_port: u16,
+    pub hqp_username: Option<String>,
+    pub hqp_password: Option<String>,
     pub devices: bool,
 }
 
@@ -83,6 +86,9 @@ impl Default for StandaloneConfig {
             hqplayer: false,
             hqp_host: String::new(),
             hqp_port: 4321,
+            hqp_web_port: 8088,
+            hqp_username: None,
+            hqp_password: None,
             devices: false,
         }
     }
@@ -170,6 +176,9 @@ impl StandaloneConfig {
             );
             ensure!(port != 0, "Enter a valid port for {provider}");
         }
+        if self.hqplayer {
+            ensure!(self.hqp_web_port != 0, "Enter a valid HQPlayer web port");
+        }
         if !self.roon {
             return Ok(None);
         }
@@ -184,9 +193,31 @@ impl StandaloneConfig {
     }
 }
 
+/// The manager uses its instance name as the durable zone identity. Never reuse the
+/// default name across phone configurations: that would silently move saved links.
+pub(crate) struct PhoneHqp {
+    pub name: String,
+    // FFI requests can overlap. Exclude link edits from admission through readback.
+    pub pairing: tokio::sync::RwLock<()>,
+}
+
+impl PhoneHqp {
+    fn new(config: &StandaloneConfig) -> Self {
+        use sha2::{Digest, Sha256};
+        let host = config.hqp_host.trim().to_ascii_lowercase();
+        let endpoint = format!("{host}:{}:{}", config.hqp_port, config.hqp_web_port);
+        let digest = Sha256::digest(endpoint.as_bytes());
+        Self {
+            name: format!("phone-{}", hex::encode(&digest[..16])),
+            pairing: tokio::sync::RwLock::new(()),
+        }
+    }
+}
+
 pub struct StandaloneEngine {
     /// Discovery can be unavailable when restoring settings away from home.
     pub roon_issue: Option<String>,
+    pub(crate) hqp: Option<PhoneHqp>,
     state: AppState,
     settings: AppSettings,
     tasks: JoinSet<()>,
@@ -244,7 +275,11 @@ impl StandaloneEngine {
                 commands.clone(),
             )),
         ));
-        let hqp = instances.get_default().await;
+        let phone_hqp = config.hqplayer.then(|| PhoneHqp::new(&config));
+        let hqp = match &phone_hqp {
+            Some(session) => instances.get_or_create(&session.name).await,
+            None => instances.get_default().await,
+        };
         let links = Arc::new(hqplayer::HqpZoneLinkService::new(instances.clone()));
         let (lms, cli) = lms::create_lms_session(
             bus.clone(),
@@ -356,17 +391,18 @@ impl StandaloneEngine {
             adapters.push(state.lms.clone());
         }
         if config.hqplayer {
+            // Configure the fresh named adapter in memory; manager.add_instance would
+            // also write the session's Keychain credentials into hqp-config.json.
             state
                 .hqplayer
                 .configure(
                     config.hqp_host.trim().to_owned(),
                     Some(config.hqp_port),
-                    None,
-                    None,
-                    None,
+                    Some(config.hqp_web_port),
+                    config.hqp_username.filter(|s| !s.is_empty()),
+                    config.hqp_password.filter(|s| !s.is_empty()),
                 )
                 .await;
-            state.hqp_zone_links.auto_correct_links().await;
             adapters.push(state.hqp_instances.clone());
         }
         if config.openhome {
@@ -406,6 +442,7 @@ impl StandaloneEngine {
         }
         let engine = Self {
             roon_issue,
+            hqp: phone_hqp,
             state,
             settings,
             tasks,

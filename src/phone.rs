@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 mod collection;
 mod history;
+mod hqp;
 mod playing;
 mod volume;
 
@@ -93,6 +94,37 @@ pub enum Request {
     Control {
         room: String,
         action: Control,
+    },
+    HqpLink {
+        room: String,
+        target: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        instance: Option<String>,
+    },
+    HqpStatus {
+        room: String,
+        target: String,
+    },
+    HqpProfiles {
+        room: String,
+        target: String,
+    },
+    HqpSet {
+        room: String,
+        target: String,
+        setting: String,
+        value: String,
+    },
+    HqpLoad {
+        room: String,
+        target: String,
+        profile: String,
+    },
+    HqpControl {
+        room: String,
+        target: String,
+        action: String,
+        value: Option<f64>,
     },
     Devices,
     Link {
@@ -379,11 +411,7 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
 pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Value> {
     let state = engine.state();
     let room = match &request {
-        Request::Rooms => {
-            return Ok(Value::Array(
-                engine.rooms().await.into_iter().map(room_view).collect(),
-            ))
-        }
+        Request::Rooms => return Ok(hqp::rooms(engine).await),
         Request::RoonConnection => return Ok(state.roon.phone_connection().await),
         Request::LibraryStatus => return Ok(json!(engine.roon_library_status().await)),
         Request::RetryRoonRegistration => {
@@ -397,6 +425,12 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             return Ok(json!(state.roon.refresh_rooms().await?));
         }
         Request::Devices => return Ok(crate::api::devices::device_inventory(state).await),
+        Request::HqpLink { .. }
+        | Request::HqpStatus { .. }
+        | Request::HqpProfiles { .. }
+        | Request::HqpSet { .. }
+        | Request::HqpLoad { .. }
+        | Request::HqpControl { .. } => return hqp::run(engine, request).await,
         Request::Link { room, .. }
         | Request::Volume { room, .. }
         | Request::Artwork { room, .. }
@@ -516,6 +550,12 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             payload(devices::handle_devices(state, args).await)
         }
         Request::Rooms
+        | Request::HqpLink { .. }
+        | Request::HqpStatus { .. }
+        | Request::HqpProfiles { .. }
+        | Request::HqpSet { .. }
+        | Request::HqpLoad { .. }
+        | Request::HqpControl { .. }
         | Request::RefreshRoon
         | Request::RoonConnection
         | Request::RetryRoonRegistration
