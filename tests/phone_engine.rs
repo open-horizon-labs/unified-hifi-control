@@ -22,6 +22,15 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     std::env::set_var("CONFIG_DIR", directory.path());
     std::env::set_var("UHC_CONFIG_DIR", directory.path());
     let mut library = roon_core::FakeLibrary::standard();
+    library
+        .search_results
+        .get_mut("Library")
+        .unwrap()
+        .extend((1..=513).map(|n| {
+            roon_core::FakeItem::action_list(&format!("Movement {n}"))
+                .with_subtitle("Track by Trio")
+                .with_children(roon_core::play_actions())
+        }));
     let tracks = roon_core::FakeItem::list("Tracks").with_children(vec![
         roon_core::FakeItem::action_list("Play All"),
         roon_core::FakeItem::action_list("Lonely Boy")
@@ -383,6 +392,26 @@ async fn check_browsing(
     );
     // Discovery works on the extension alone, not just when a native listener was selected.
     let room = "roon:zone_fake_1";
+    // Search on the phone isn't the short conversational MCP summary. A
+    // selection beyond the first load must still name that exact performance.
+    let hits = dispatch(
+        engine,
+        request(json!({"op":"search","room":room,"query":"Movement"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits[512]["title"], "Movement 513");
+    assert_eq!(hits[512]["artist"], "Trio");
+    dispatch(engine, play(room, hits[0]["id"].as_str().unwrap()))
+        .await
+        .unwrap();
+    dispatch(engine, play(room, hits[512]["id"].as_str().unwrap()))
+        .await
+        .unwrap();
+    assert!(core
+        .browsed_titles()
+        .await
+        .ends_with(&["Movement 513".into(), "Queue".into()]));
     let page = dispatch(
         engine,
         request(json!({"op":"discovery","room":room,"offset":0})),

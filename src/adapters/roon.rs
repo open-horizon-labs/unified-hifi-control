@@ -2541,6 +2541,51 @@ impl RoonAdapter {
         limit: Option<usize>,
         source: SearchSource,
     ) -> Result<(String, Vec<BrowseItem>)> {
+        let (session_key, total) = self.open_search(query, zone_id, source).await?;
+        let items = if total == 0 {
+            Vec::new()
+        } else {
+            self.load(LoadOpts {
+                multi_session_key: Some(session_key.clone()),
+                count: Some(limit.unwrap_or(DEFAULT_SEARCH_LIMIT)),
+                ..Default::default()
+            })
+            .await?
+            .items
+        };
+        Ok((session_key, items))
+    }
+
+    async fn search_level_key(&self, session: &str, title: &str, parent: &str) -> Result<String> {
+        let mut offset = 0;
+        loop {
+            let page = self
+                .load(LoadOpts {
+                    multi_session_key: Some(session.to_owned()),
+                    offset,
+                    count: Some(TRAIL_PAGE_SIZE),
+                    ..Default::default()
+                })
+                .await?;
+            let fetched = page.items.len();
+            if let Some(item) = page.items.into_iter().find(|row| row.title == title) {
+                return item
+                    .item_key
+                    .with_context(|| format!("{title} has no item_key"));
+            }
+            offset += fetched;
+            if fetched == 0 || offset >= page.list.count {
+                anyhow::bail!("{title} not found in {parent}");
+            }
+        }
+    }
+
+    async fn open_search(
+        &self,
+        query: &str,
+        zone_id: Option<&str>,
+        source: SearchSource,
+    ) -> Result<(String, usize)> {
         let session_key = format!(
             "search_{}",
             std::time::SystemTime::now()
@@ -2564,24 +2609,9 @@ impl RoonAdapter {
         };
         self.browse(root_opts).await?;
 
-        let root_load = LoadOpts {
-            multi_session_key: Some(session_key.clone()),
-            count: Some(10),
-            ..Default::default()
-        };
-        let root_items = self.load(root_load).await?;
-
-        // Find source item
-        let source_item = root_items
-            .items
-            .iter()
-            .find(|item| item.title == source_name)
-            .ok_or_else(|| anyhow::anyhow!("{} not found in browse root", source_name))?;
-
-        let source_key = source_item
-            .item_key
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("{} has no item_key", source_name))?;
+        let source_key = self
+            .search_level_key(&session_key, source_name, "browse root")
+            .await?;
 
         // Step 2: Browse into source
         let source_opts = BrowseOpts {
@@ -2592,24 +2622,9 @@ impl RoonAdapter {
         };
         self.browse(source_opts).await?;
 
-        let source_load = LoadOpts {
-            multi_session_key: Some(session_key.clone()),
-            count: Some(10),
-            ..Default::default()
-        };
-        let source_items = self.load(source_load).await?;
-
-        // Find Search item
-        let search_item = source_items
-            .items
-            .iter()
-            .find(|item| item.title == "Search")
-            .ok_or_else(|| anyhow::anyhow!("Search not found in {}", source_name))?;
-
-        let search_key = search_item
-            .item_key
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Search has no item_key"))?;
+        let search_key = self
+            .search_level_key(&session_key, "Search", source_name)
+            .await?;
 
         // Step 3: Search with query
         let search_opts = BrowseOpts {
@@ -2621,20 +2636,7 @@ impl RoonAdapter {
         };
         let search_result = self.browse(search_opts).await?;
 
-        // Step 4: Load search results
-        if let Some(list) = &search_result.list {
-            if list.count > 0 {
-                let load_opts = LoadOpts {
-                    multi_session_key: Some(session_key.clone()),
-                    count: Some(limit.unwrap_or(DEFAULT_SEARCH_LIMIT)),
-                    ..Default::default()
-                };
-                let load_result = self.load(load_opts).await?;
-                return Ok((session_key, load_result.items));
-            }
-        }
-
-        Ok((session_key, vec![]))
+        Ok((session_key, search_result.list.map_or(0, |list| list.count)))
     }
 
     // =========================================================================
@@ -4264,7 +4266,7 @@ impl LibraryAdapter for RoonAdapter {
 
     /// `operation` is one of `multiroom_status`, `multiroom_set_members`,
     /// `multiroom_ungroup`, `collections_browse`, `collections_playlists`,
-    /// `collections_radio`, `discovery_tracks`, or `collections_resolve_location`
+    /// `collections_radio`, `discovery_tracks`, `library_matches`, or `collections_resolve_location`
     /// (never `collections_favorites` -- Roon's favorites capability is not
     /// wired, see `crate::mcp::capabilities`). The collections response is
     /// this adapter's own shape, not `hifi_collections`' wire shape:
@@ -4334,6 +4336,37 @@ impl LibraryAdapter for RoonAdapter {
                     .map(ToOwned::to_owned)
                     .collect::<Vec<_>>();
                 self.ungroup_members(&members).await
+            }
+            #[cfg(feature = "standalone")]
+            "library_matches" => {
+                // A native search is a selectable list, not the MCP tool's short answer.
+                let zone = params["zone_id"].as_str().context("zone_id is required")?;
+                let query = params["query"].as_str().context("query is required")?;
+                let (session, total) = self
+                    .open_search(query, Some(strip_roon_prefix(zone)), SearchSource::Library)
+                    .await?;
+                let mut offset = 0;
+                let mut items = Vec::new();
+                while offset < total {
+                    let mut page = self
+                        .load(LoadOpts {
+                            multi_session_key: Some(session.clone()),
+                            offset,
+                            count: Some(TRAIL_PAGE_SIZE.min(total - offset)),
+                            ..Default::default()
+                        })
+                        .await?;
+                    let fetched = page.items.len();
+                    anyhow::ensure!(
+                        fetched > 0 && page.list.count == total,
+                        "Roon's results changed. Search again."
+                    );
+                    page.items.retain(|item| !is_ungrounded_grouping(item));
+                    self.map_collection_page(zone, &session, page.items, offset, false, &mut items)
+                        .await?;
+                    offset += fetched;
+                }
+                Ok(json!({"session_key":session, "items":items}))
             }
             "discovery_tracks" => {
                 // Use the extension's active library. A profile-specific native

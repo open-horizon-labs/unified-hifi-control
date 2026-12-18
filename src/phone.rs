@@ -310,6 +310,17 @@ async fn discovery(
             &json!({"zone_id":room, "offset":offset}),
         )
         .await?;
+    let tracks = roon_selections(state, room, &page, true).await?;
+    Ok(json!({"offset":page["offset"],"total":page["total"],
+              "consumed":page["consumed"],"tracks":tracks}))
+}
+
+async fn roon_selections(
+    state: &crate::api::AppState,
+    room: &str,
+    page: &Value,
+    tracks_only: bool,
+) -> Result<Vec<Value>> {
     let session = page["session_key"]
         .as_str()
         .ok_or_else(|| anyhow!("Missing Roon session."))?;
@@ -318,7 +329,7 @@ async fn discovery(
         .as_array()
         .ok_or_else(|| anyhow!("Missing Roon tracks."))?
     {
-        if hit["playable"] != true || hit["navigable"] != false {
+        if hit["playable"] != true || (tracks_only && hit["navigable"] != false) {
             continue;
         }
         let (Some(key), Some(title)) = (hit["item_key"].as_str(), hit["title"].as_str()) else {
@@ -338,12 +349,16 @@ async fn discovery(
                 title: title.into(),
             })
             .await;
-        let mut track = search_metadata(hit, title, Some("track"));
+        let kind = if tracks_only {
+            Some("track")
+        } else {
+            (hit["navigable"] == true).then_some("collection")
+        };
+        let mut track = search_metadata(hit, title, kind);
         track["id"] = format!("{room}|{token}").into();
         tracks.push(track);
     }
-    Ok(json!({"offset":page["offset"],"total":page["total"],
-              "consumed":page["consumed"],"tracks":tracks}))
+    Ok(tracks)
 }
 
 async fn search(state: &crate::api::AppState, room: &str, query: String) -> Result<Value> {
@@ -352,6 +367,17 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
     // them to a subtitle. Use the same mintability rules and play-ref handler.
     let mut rows = Vec::new();
     match ZoneTarget::classify(room) {
+        ZoneTarget::Roon => {
+            let page = state
+                .adapter_registry
+                .library_content(
+                    "roon",
+                    "library_matches",
+                    &json!({"zone_id":room,"query":query}),
+                )
+                .await?;
+            rows = roon_selections(state, room, &page, false).await?;
+        }
         ZoneTarget::Lms => {
             for hit in state.lms.search(&query, Some(room), None).await? {
                 let Some(target) = LmsPlayTarget::mintable(&hit) else {

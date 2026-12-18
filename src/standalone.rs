@@ -380,6 +380,12 @@ impl StandaloneEngine {
             Some(Arc::new(settings)),
         )
         .with_reliable_commands(commands.clone());
+        // Native lists can exceed the conversation cache. Keep every selection
+        // usable for the provider session's lifetime, purging expired refs on mint.
+        state.mcp_refs = crate::mcp::refs::RefTable::with_capacity_and_ttl(
+            usize::MAX,
+            crate::mcp::refs::DEFAULT_TTL,
+        );
 
         // Finish fallible configuration before spawning any adapter. Only selected clients
         // participate in lifecycle, including on shutdown or rollback after a partial start.
