@@ -134,6 +134,13 @@ class StandaloneTest {
             await { it.models.choice == ModelChoice.Gemma && it.models.available }
             ui.onNodeWithContentDescription("Play").performScrollTo().performClick()
             await { it.room?.optBoolean("playing") == true && !it.busy }
+            val controls = ui.onNode(hasText("Controls") and isSelectable())
+            val bottom = controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom
+            fun checkPlayerRestored() {
+                ui.onNode(hasSetTextAction()).assertIsNotFocused()
+                ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
+                assertEquals(bottom, controls.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.bottom, 1f)
+            }
             ui.onNode(hasSetTextAction()).performScrollTo()
                 .performTextInput("Something more lively than this EDM stuff. Rock maybe")
             ui.onNodeWithContentDescription("Play request").performScrollTo().performClick()
@@ -148,11 +155,10 @@ class StandaloneTest {
             assertTrue(played.all { it.second in studio.rock })
             assertNotEquals(played.first().second, played.last().second)
             await { it.room?.optJSONObject("current")?.str("title") == played.first().second.first && it.active }
-            ui.onNode(hasSetTextAction()).assertIsNotFocused()
+            checkPlayerRestored()
             // The second pane also shows the title in the room list. Check the deck's title and credit.
             val (title, artist) = played.first().second
             ui.onNode(hasText(title) and hasText(artist)).assertIsDisplayed()
-            ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
             capture("rock")
 
             // Redirect an active set. The Core publishes the change but returns
@@ -167,7 +173,7 @@ class StandaloneTest {
             assertEquals(ui.runOnIdle { dj.notice }, listOf("play", "queue"), seasonal.map { it.first })
             assertEquals(studio.seasonal.toSet(), seasonal.map { it.second }.toSet())
             await { it.room?.optJSONObject("current")?.str("title") == seasonal.first().second.first && it.active }
-            ui.onNodeWithContentDescription("Pause").assertIsDisplayed()
+            checkPlayerRestored()
             capture("seasonal")
         } finally {
             ui.runOnIdle { dj.models.select(prior) }

@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -69,10 +71,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -522,12 +526,25 @@ private fun Request(dj: DJSession, room: JSONObject) {
     val toHqp = hqp && model && DirectorRules.addressesHqp(term)
     val canRequest = searchable || (hqp && model)
     val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    // A quick send can clear focus before Android delivers the IME's show request.
+    // Dismiss that keyboard when it arrives, never the next editor's.
+    var dismissKeyboard by remember(dj.page) { mutableStateOf(false) }
+    if (dismissKeyboard && WindowInsets.isImeVisible) {
+        LaunchedEffect(Unit) {
+            keyboard?.hide()
+            dismissKeyboard = false
+        }
+    }
 
     fun send(preview: Boolean) {
         if (term.isNotEmpty()) {
             director.submit(if (!searchable && hqp && !toHqp) "HQPlayer: $term" else term,
                 preview, searchOnly = !model)
-            if (director.draft.isEmpty()) focus.clearFocus()
+            if (director.draft.isEmpty()) {
+                dismissKeyboard = true
+                focus.clearFocus()
+            }
         }
     }
 
@@ -546,7 +563,8 @@ private fun Request(dj: DJSession, room: JSONObject) {
         }
         if (canRequest) OutlinedTextField(
             value = director.draft, onValueChange = { director.draft = it },
-            modifier = Modifier.fillMaxWidth(), maxLines = 4,
+            modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) dismissKeyboard = false },
+            maxLines = 4,
             label = { Text(if (!searchable) "Ask about HQPlayer" else if (model) "Music request" else "Search music") },
             placeholder = { Text(if (!searchable) "Question for HQPlayer" else if (model) "Song, artist or mood" else "Song, artist or album") },
             shape = RoundedCornerShape(12.dp),
