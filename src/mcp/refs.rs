@@ -269,15 +269,17 @@ impl Inner {
     /// token at the front of `order` may already have been removed by a prior
     /// expiry-on-read, in which case it is skipped rather than counted.
     ///
-    /// Gated on `order.len()` as well as `entries.len()`: an entry expiring
-    /// on read (see `RefTable::resolve`) shrinks `entries` without touching
-    /// `order`, so a table that expires faster than it fills would never
-    /// trip an `entries.len()`-only check and `order` would grow one token
-    /// per mint forever. Popping while *either* is at capacity drains those
-    /// already-expired fronts on the next mint instead of leaving them
-    /// stranded.
+    /// `order` contains every entry, including tombstones from expiry on read.
+    /// Drain expired fronts even below capacity: native search results can be
+    /// much larger than the conversation cache and use the TTL as their bound.
     fn evict_to_capacity(&mut self) {
-        while self.entries.len() >= self.capacity || self.order.len() >= self.capacity {
+        while self.order.len() >= self.capacity
+            || self.order.front().is_some_and(|key| {
+                self.entries
+                    .get(key)
+                    .is_none_or(|record| record.minted_at.elapsed() > self.ttl)
+            })
+        {
             match self.order.pop_front() {
                 Some(oldest) => {
                     self.entries.remove(&oldest);
@@ -419,9 +421,8 @@ struct ImageInner {
 }
 
 impl ImageInner {
-    /// Same eviction policy as [`Inner::evict_to_capacity`]: insertion-order,
-    /// draining already-expired fronts opportunistically. See that method's
-    /// docs for why the loop checks both `entries` and `order`.
+    /// Evict in insertion order. Expiry on read leaves tombstones in `order`,
+    /// so the insertion-order queue must stay bounded too.
     fn evict_to_capacity(&mut self) {
         while self.entries.len() >= self.capacity || self.order.len() >= self.capacity {
             match self.order.pop_front() {

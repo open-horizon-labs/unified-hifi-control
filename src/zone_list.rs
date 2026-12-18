@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 /// Applies, in order: the adapter enable filter, the per-zone hide list, then a deterministic sort.
 /// This is what every zone list uses.
 pub async fn visible_zones(state: &AppState) -> Vec<Zone> {
-    visible_zones_from(&state.aggregator, &crate::api::load_app_settings()).await
+    visible_zones_from(&state.aggregator, &state.app_settings()).await
 }
 
 /// [`visible_zones`] for callers that hold the aggregator but not a whole
@@ -56,7 +56,7 @@ pub async fn visible_zones_from(aggregator: &ZoneAggregator, settings: &AppSetti
 /// a one-way door — if the only way to see a zone were [`visible_zones`], a hidden zone would be
 /// unreachable in the very UI meant to bring it back. Not for zone lists; use [`visible_zones`].
 pub async fn manageable_zones(state: &AppState) -> Vec<Zone> {
-    let settings = crate::api::load_app_settings();
+    let settings = state.app_settings();
     let zones = state.aggregator.get_zones().await;
     apply_adapter_filter_and_sort(zones, &settings)
 }
@@ -119,7 +119,7 @@ fn apply_custom_name(mut zone: Zone, settings: &AppSettings) -> Zone {
 ///
 /// An unknown prefix is still included: a zone from a provider this build predates is better
 /// shown than silently swallowed.
-fn adapter_enabled(zone_id: &str, settings: &AppSettings) -> bool {
+pub(crate) fn adapter_enabled(zone_id: &str, settings: &AppSettings) -> bool {
     match zone_id.split_once(':') {
         Some((prefix, _)) => settings.adapters.toggle(prefix).unwrap_or(true),
         None => true,

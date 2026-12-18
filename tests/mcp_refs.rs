@@ -240,6 +240,8 @@ fn search_args(query: &str) -> HifiSearchTool {
         query: query.to_string(),
         zone_id: None,
         source: None,
+        profile_id: None,
+        mode: None,
     }
 }
 
@@ -248,6 +250,9 @@ fn play_ref_args(r#ref: &str, zone_id: &str, action: Option<&str>) -> HifiPlayRe
         r#ref: r#ref.to_string(),
         zone_id: zone_id.to_string(),
         action: action.map(str::to_string),
+        profile_id: None,
+        kind: None,
+        album_ref: None,
     }
 }
 
@@ -482,6 +487,8 @@ async fn roon_search_result_with_zone_context_mints_both_ref_and_path() {
             query: "kind of blue".to_string(),
             zone_id: Some("roon:zone_fake_1".to_string()),
             source: None,
+            profile_id: None,
+            mode: None,
         },
     )
     .await;
@@ -532,6 +539,10 @@ async fn roon_collection_location_survives_core_session_loss() {
             path: None,
             location: None,
             media_type: None,
+            service: None,
+            section: None,
+            item_ref: None,
+            profile_id: None,
             limit: Some(20),
             offset: Some(0),
         },
@@ -565,6 +576,10 @@ async fn roon_collection_location_survives_core_session_loss() {
             path: None,
             location: Some(location.clone()),
             media_type: None,
+            service: None,
+            section: None,
+            item_ref: None,
+            profile_id: None,
             limit: Some(20),
             offset: Some(0),
         },
@@ -991,6 +1006,8 @@ async fn lms_search_mints_a_durable_ref_and_play_ref_resolves_it() {
             query: "kind of blue".to_string(),
             zone_id: Some(zone_id.clone()),
             source: None,
+            profile_id: None,
+            mode: None,
         },
     )
     .await;
@@ -1046,6 +1063,8 @@ async fn lms_stale_library_ref_is_refused_without_mutating_the_queue() {
             query: "kind of blue".to_string(),
             zone_id: Some(zone_id.clone()),
             source: None,
+            profile_id: None,
+            mode: None,
         },
     )
     .await;
@@ -1128,6 +1147,8 @@ async fn lms_a_valid_ref_beyond_the_validation_search_limit_still_resolves() {
             query: "Artist 60".to_string(),
             zone_id: Some(zone_id.clone()),
             source: None,
+            profile_id: None,
+            mode: None,
         },
     )
     .await;
@@ -1330,6 +1351,10 @@ fn collections_args(location: Option<&str>, offset: u32) -> HifiCollectionsTool 
         action: "browse".to_string(),
         path: None,
         location: location.map(ToOwned::to_owned),
+        service: None,
+        section: None,
+        item_ref: None,
+        profile_id: None,
         media_type: None,
         limit: Some(20),
         offset: Some(offset),

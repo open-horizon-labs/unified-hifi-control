@@ -14,6 +14,8 @@ use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(feature = "standalone")]
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +65,17 @@ const MAX_CONCURRENT_QUEUE_MODE_READS: usize = 4;
 /// `hifi_queue` has no pagination parameters, so keep the adapter response
 /// bounded while still returning a useful window of the active MA queue.
 const QUEUE_READ_ITEM_LIMIT: usize = 100;
+const MAX_CATALOG_SEARCH_LIMIT: usize = 50;
+const SEARCH_GROUPS: [&str; 8] = [
+    "tracks",
+    "albums",
+    "artists",
+    "playlists",
+    "radio",
+    "podcasts",
+    "audiobooks",
+    "sound_effects",
+];
 
 /// Configuration for a Music Assistant server.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,6 +284,13 @@ impl ReconfigurableMusicAssistant {
     /// the bearer token held in this configuration.
     pub async fn configuration(&self) -> Option<MusicAssistantConfig> {
         self.config.read().await.clone()
+    }
+
+    /// The embedded player needs the media type and recording metadata before
+    /// the public library projection reduces each result to a subtitle.
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn search_groups(&self, query: &str) -> Result<Value> {
+        self.adapter().await?.search_native_groups(query).await
     }
 
     async fn adapter(&self) -> Result<Arc<MusicAssistantAdapter>> {
@@ -618,15 +638,50 @@ impl MusicAssistantAdapter {
         self.read_active_queue(target_zone_id).await
     }
 
+    async fn search_groups(&self, query: &str, limit: usize) -> Result<Value> {
+        self.command(
+            "music/search",
+            Some(json!({
+                "search_query": query,
+                "limit": limit,
+            })),
+        )
+        .await
+    }
+
+    #[cfg(feature = "standalone")]
+    async fn search_native_groups(&self, query: &str) -> Result<Value> {
+        let mut limit = MAX_CATALOG_SEARCH_LIMIT;
+        let mut results = self.search_groups(query, limit).await?;
+
+        // MA's music/search returns up to `limit` items per media type, with no
+        // cursor or offset. Widen only when a playable group may be truncated.
+        let mut saturated = search_groups_saturated(&results, limit);
+        while saturated {
+            // The limit also reaches MA's SQLite-backed library search.
+            let wider = limit.saturating_mul(2).min(i64::MAX as usize);
+            if wider == limit {
+                break;
+            }
+            let expanded = match self.search_groups(query, wider).await {
+                Ok(expanded) => expanded,
+                Err(error) => {
+                    tracing::debug!(%error, "Music Assistant search could not widen");
+                    break;
+                }
+            };
+            saturated = search_groups_saturated(&expanded, wider);
+            if !append_new_search_items(&mut results, expanded) {
+                break;
+            }
+            limit = wider;
+        }
+        Ok(results)
+    }
+
     async fn search_catalog(&self, query: &str, limit: usize) -> Result<Vec<LibrarySearchResult>> {
-        let response: Value = self
-            .command(
-                "music/search",
-                Some(json!({
-                    "search_query": query,
-                    "limit": limit.clamp(1, 50),
-                })),
-            )
+        let response = self
+            .search_groups(query, limit.clamp(1, MAX_CATALOG_SEARCH_LIMIT))
             .await?;
         Ok(parse_search_results(&response, limit))
     }
@@ -646,6 +701,10 @@ impl MusicAssistantAdapter {
     }
 
     async fn read_active_queue(&self, zone_id: &str) -> Result<Value> {
+        self.queue_window(zone_id, None).await
+    }
+
+    async fn queue_window(&self, zone_id: &str, from_current: Option<u64>) -> Result<Value> {
         let queue_id = self.queue_id_for_zone(zone_id).await?;
         let queue: Value = self
             .command("player_queues/get", Some(json!({ "queue_id": queue_id })))
@@ -655,13 +714,20 @@ impl MusicAssistantAdapter {
                 "Music Assistant active queue {queue_id} was not found"
             ));
         }
+        // Companion pages start at the playing row, not at the beginning
+        // of the already-played portion of a group queue.
+        let current = queue["current_index"].as_u64().unwrap_or(0);
+        let offset = match from_current {
+            Some(index) => current.checked_add(index).context("Invalid queue offset")?,
+            None => 0,
+        };
         let items: Value = self
             .command(
                 "player_queues/items",
                 Some(json!({
                     "queue_id": queue_id,
                     "limit": QUEUE_READ_ITEM_LIMIT,
-                    "offset": 0,
+                    "offset": offset,
                 })),
             )
             .await?;
@@ -669,6 +735,15 @@ impl MusicAssistantAdapter {
             return Err(anyhow!(
                 "Music Assistant returned non-list queue items for active queue {queue_id}"
             ));
+        }
+        if from_current.is_some() {
+            let count = queue["items"]
+                .as_u64()
+                .context("Missing Music Assistant queue size")?;
+            let remaining = count
+                .checked_sub(current)
+                .context("Invalid Music Assistant queue position")?;
+            return Ok(json!({"count":remaining, "items":items}));
         }
         Ok(json!({ "queue": queue, "items": items }))
     }
@@ -791,7 +866,7 @@ impl MusicAssistantAdapter {
     /// is healthy, purely to correct for a missed or malformed event rather
     /// than to carry the adapter's normal latency path. This mirrors the LMS
     /// adapter's CLI-subscription/poll coordination pattern (`src/adapters/lms.rs`).
-    async fn run_safety_net_poll(&self, shutdown: CancellationToken, ws_active: Arc<AtomicBool>) {
+    async fn run_safety_net_poll(&self, shutdown: &CancellationToken, ws_active: &AtomicBool) {
         loop {
             let interval = if ws_active.load(Ordering::Acquire) {
                 self.safety_net_poll_interval
@@ -820,11 +895,7 @@ impl MusicAssistantAdapter {
     /// (re)connecting, so an MA restart mid-session — where the player list
     /// may change wholesale — resyncs correctly rather than trusting stale
     /// incremental state.
-    async fn run_event_session(
-        &self,
-        ctx: &AdapterContext,
-        ws_active: &Arc<AtomicBool>,
-    ) -> Result<()> {
+    async fn run_event_session(&self, ctx: &AdapterContext, ws_active: &AtomicBool) -> Result<()> {
         let (stream, _response) = tokio_tungstenite::connect_async(&self.ws_url)
             .await
             .context("connect Music Assistant websocket")?;
@@ -1085,42 +1156,72 @@ fn multiroom_status_from_players(players: &[PlayerSnapshot]) -> Value {
 /// library contract. Preserve MA's URI unchanged: it is the durable handle the
 /// documented `player_queues/play_media` command accepts.
 fn parse_search_results(value: &Value, limit: usize) -> Vec<LibrarySearchResult> {
-    const GROUPS: &[&str] = &[
-        "tracks",
-        "albums",
-        "artists",
-        "playlists",
-        "radio",
-        "podcasts",
-        "audiobooks",
-        "sound_effects",
-    ];
-    let mut results = Vec::new();
-    for group in GROUPS {
-        let Some(items) = value.get(*group).and_then(Value::as_array) else {
+    search_items(value)
+        .take(limit)
+        .map(|(_, item, uri)| LibrarySearchResult {
+            title: value_string(item, &["name", "title"]).unwrap_or_else(|| uri.to_string()),
+            subtitle: search_subtitle(item),
+            uri: uri.to_string(),
+        })
+        .collect()
+}
+
+fn search_item_uri(item: &Value) -> Option<&str> {
+    item["uri"].as_str().filter(|uri| !uri.is_empty())
+}
+
+pub(crate) fn search_items(value: &Value) -> impl Iterator<Item = (&'static str, &Value, &str)> {
+    SEARCH_GROUPS.into_iter().flat_map(move |group| {
+        value[group]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(move |item| {
+                Some((
+                    group.strip_suffix('s').unwrap_or(group),
+                    item,
+                    search_item_uri(item)?,
+                ))
+            })
+    })
+}
+
+#[cfg(feature = "standalone")]
+fn search_groups_saturated(groups: &Value, limit: usize) -> bool {
+    SEARCH_GROUPS.iter().any(|group| {
+        groups[*group]
+            .as_array()
+            .is_some_and(|items| items.len() >= limit)
+    })
+}
+
+#[cfg(feature = "standalone")]
+fn append_new_search_items(groups: &mut Value, mut expanded: Value) -> bool {
+    let mut grew = false;
+    for group in SEARCH_GROUPS {
+        let Some(incoming) = expanded.get_mut(group).and_then(Value::as_array_mut) else {
             continue;
         };
-        for item in items {
-            if results.len() >= limit {
-                return results;
-            }
-            let Some(uri) = item
-                .get("uri")
-                .and_then(Value::as_str)
-                .filter(|uri| !uri.is_empty())
-            else {
-                continue;
-            };
-            let title = value_string(item, &["name", "title"]).unwrap_or_else(|| uri.to_string());
-            let subtitle = search_subtitle(item);
-            results.push(LibrarySearchResult {
-                title,
-                subtitle,
-                uri: uri.to_string(),
-            });
+        // Keep records from earlier prefixes even if a streaming provider
+        // drops out of MA's wider response. Only new URIs count as progress.
+        let seen: HashSet<_> = groups[group]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(search_item_uri)
+            .collect();
+        incoming.retain(|item| search_item_uri(item).is_some_and(|uri| !seen.contains(uri)));
+        if incoming.is_empty() {
+            continue;
         }
+        if let Some(existing) = groups.get_mut(group).and_then(Value::as_array_mut) {
+            existing.append(incoming);
+        } else {
+            groups[group] = Value::Array(std::mem::take(incoming));
+        }
+        grew = true;
     }
-    results
+    grew
 }
 
 fn search_subtitle(item: &Value) -> Option<String> {
@@ -1228,9 +1329,8 @@ impl AdapterLogic for MusicAssistantAdapter {
 
     /// #506: MA's event stream, not a poll tick, drives normal updates.
     ///
-    /// This spawns a safety-net poll (see [`Self::run_safety_net_poll`]) for
-    /// the duration of one websocket session attempt, then runs that session
-    /// (see [`Self::run_event_session`]) to completion. A dropped or
+    /// A safety-net poll runs alongside one websocket session attempt and
+    /// ends when it does, including on cancellation. A dropped or
     /// never-established session returns `Err`, and reconnect-with-backoff is
     /// [`crate::adapters::AdapterHandle`]'s job, not this adapter's — retrying
     /// `run()` opens a fresh websocket connection and, on reconnect, a full
@@ -1241,19 +1341,26 @@ impl AdapterLogic for MusicAssistantAdapter {
             return Ok(());
         }
 
-        let ws_active = Arc::new(AtomicBool::new(false));
-        let safety_net = {
-            let adapter = self.clone();
-            let shutdown = ctx.shutdown.clone();
-            let ws_active = ws_active.clone();
-            tokio::spawn(async move { adapter.run_safety_net_poll(shutdown, ws_active).await })
+        let ws_active = AtomicBool::new(false);
+        let result = tokio::select! {
+            result = self.run_event_session(&ctx, &ws_active) => result,
+            () = self.run_safety_net_poll(&ctx.shutdown, &ws_active) => return Ok(()),
         };
-
-        let result = self.run_event_session(&ctx, &ws_active).await;
-        safety_net.abort();
 
         if ctx.shutdown.is_cancelled() {
             return Ok(());
+        }
+        if result.is_err() {
+            // A broken websocket alone does not prove the players are unreachable.
+            // Probe the same HTTP inventory used by the safety net before retiring
+            // rooms. That poll is no longer running, so it cannot republish old data.
+            match self.discover_players().await {
+                Ok(snapshots) => self.publish_snapshot(snapshots).await,
+                Err(error) => {
+                    tracing::debug!("Music Assistant fallback inventory failed: {error}");
+                    self.publish_snapshot(Vec::new()).await;
+                }
+            }
         }
         result
     }
@@ -1427,6 +1534,11 @@ impl LibraryAdapter for MusicAssistantAdapter {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("Music Assistant queue operation requires zone_id"))?;
+        #[cfg(feature = "standalone")]
+        if operation == "queue_read" {
+            let offset = params["offset"].as_u64().context("Missing queue offset")?;
+            return self.queue_window(zone_id, Some(offset)).await;
+        }
         let before = self.read_active_queue(zone_id).await?;
         let queue_id = before["queue"]["queue_id"]
             .as_str()
@@ -2199,6 +2311,28 @@ mod tests {
         assert!(wire.get("token").is_none());
     }
 
+    #[cfg(feature = "standalone")]
+    #[tokio::test]
+    async fn companion_queue_paging_starts_at_current_even_for_a_grouped_room() {
+        let (config, state, server) = mock_musicassistant_server().await;
+        let adapter = MusicAssistantAdapter::new(crate::bus::create_bus(), config).unwrap();
+        for offset in [0, 100, 200] {
+            let page = adapter
+                .content(
+                    "queue_read",
+                    &json!({"zone_id":"musicassistant:sonos-kitchen","offset":offset}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page["count"], 231);
+            let requests = state.requests.lock().unwrap();
+            let args = &requests.last().unwrap().body["args"];
+            assert_eq!(args["queue_id"], "group-living-room");
+            assert_eq!(args["offset"], offset + 3);
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn queue_read_resolves_grouped_player_active_queue_then_reads_bounded_items() {
         let (config, state, server) = mock_musicassistant_server().await;
@@ -2813,6 +2947,90 @@ mod tests {
         );
 
         adapter.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn music_assistant_withdraws_players_only_when_both_observation_paths_fail() {
+        let (config, state, server) = mock_musicassistant_server().await;
+        let bus = crate::bus::create_bus();
+        let adapter = MusicAssistantAdapter::new(bus.clone(), config).expect("adapter");
+        let mut events = bus.subscribe();
+        let run = || {
+            let adapter = adapter.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                AdapterLogic::run(
+                    &adapter,
+                    AdapterContext {
+                        bus,
+                        shutdown: CancellationToken::new(),
+                    },
+                )
+                .await
+            })
+        };
+        let wait_for_subscription = |count| {
+            let state = state.clone();
+            timeout(Duration::from_secs(2), async move {
+                while state.ws_messages.lock().unwrap().len() < count {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let first = run();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    events.recv().await.unwrap(),
+                    BusEvent::ZoneDiscovered { .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        wait_for_subscription(1).await.unwrap();
+        state.close_connected_websocket();
+        assert!(timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(adapter
+            .snapshot()
+            .await
+            .iter()
+            .any(|(id, _)| id == "sonos-kitchen"));
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, BusEvent::ZoneRemoved { .. }));
+        }
+
+        let second = run();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), BusEvent::ZoneUpdated { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        wait_for_subscription(2).await.unwrap();
+        *state.failure_response.lock().unwrap() =
+            Some((StatusCode::SERVICE_UNAVAILABLE, String::new()));
+        state.close_connected_websocket();
+        assert!(timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(adapter.snapshot().await.is_empty());
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event, BusEvent::ZoneRemoved { zone_id }
+                if zone_id.as_str() == "musicassistant:sonos-kitchen")
+        }));
         server.abort();
     }
 

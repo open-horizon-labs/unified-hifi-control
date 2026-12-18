@@ -4,7 +4,7 @@
 //! Dispatch only. Every arm delegates to a handler in [`crate::mcp::tools`] or
 //! [`crate::mcp::resources`]; no tool or resource behavior lives here.
 
-use crate::api::{load_app_settings, AppState};
+use crate::api::{AdapterSettings, AppState};
 use crate::mcp::envelope::{Envelope, Refusal};
 use crate::mcp::tools::{self, HifiTools};
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use rust_mcp_sdk::{
         ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
         ReadResourceRequestParams, RequestId, RpcError, ServerResult,
         SubscriptionsListenRequestParams, SubscriptionsListenResult,
-        SubscriptionsListenResultMetaObject,
+        SubscriptionsListenResultMetaObject, Tool,
     },
     McpServer, RequestContext,
 };
@@ -30,7 +30,20 @@ impl HifiMcpHandler {
     pub fn new(state: AppState) -> Self {
         Self { state }
     }
-    async fn call_tool(
+
+    /// The advertised tools. Settings are read per request: the operator can toggle the
+    /// HQPlayer adapter while the server is running, and the list has to follow.
+    pub fn list_tools(&self) -> Vec<Tool> {
+        let mut listed = tools::list_tools(self.state.app_settings().adapters.hqplayer);
+        if let Some(settings) = self.state.embedded_settings() {
+            listed.retain(|tool| embedded_tool_enabled(&settings.adapters, &tool.name));
+        }
+        listed
+    }
+
+    /// One `tools/call`, exactly as the MCP transports dispatch it. In-process hosts use
+    /// this so they share every tool's argument checks, envelopes and refusals.
+    pub async fn call_tool(
         &self,
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, CallToolError> {
@@ -41,8 +54,31 @@ impl HifiMcpHandler {
         // has to reach them too. `requested_tool_name` is captured first because
         // `try_from` consumes `params`.
         let requested = params.name.clone();
+        if let (Some(settings), Some(name)) = (
+            self.state.embedded_settings(),
+            tools::static_name(&requested),
+        ) {
+            if !embedded_tool_enabled(&settings.adapters, name) {
+                let detail = "This player adapter is disabled in Local network settings.";
+                return Envelope::read(name, "unavailable").refused(
+                    detail,
+                    Refusal::ProviderLimitation {
+                        operation: "unavailable".into(),
+                        alternatives: vec![],
+                        detail: detail.into(),
+                    },
+                );
+            }
+        }
         let tool: HifiTools = match HifiTools::try_from(params) {
             Ok(tool) => tool,
+            Err(_) if requested == tools::zone_metadata::TOOL_NAME => {
+                // Serde may quote malformed room notes in its error message.
+                let detail =
+                    "Expected zone_id and action strings; replace requires a metadata object with string values.";
+                return Envelope::read(tools::zone_metadata::TOOL_NAME, "parse_arguments")
+                    .refused(detail, Refusal::invalid_parameter("arguments", &[], detail));
+            }
             Err(e) => {
                 let error = CallToolError::new(e);
                 return Ok(match tools::static_name(&requested) {
@@ -61,11 +97,38 @@ impl HifiMcpHandler {
 
         match tool {
             HifiTools::HifiZonesTool(_) => tools::zones::handle_zones(state).await,
+            HifiTools::HifiAlbumTool(args) => {
+                crate::music_actions::domains::handle_album(state, args).await
+            }
+            HifiTools::HifiArtistTool(args) => {
+                crate::music_actions::domains::handle_artist(state, args).await
+            }
+            HifiTools::HifiLibraryTool(args) => {
+                crate::music_actions::domains::handle_library(state, args).await
+            }
+            HifiTools::HifiFavoritesTool(args) => {
+                crate::music_actions::domains::handle_favorites(state, args).await
+            }
+            HifiTools::HifiListenLaterTool(args) => {
+                crate::music_actions::domains::handle_listen_later(state, args).await
+            }
+            HifiTools::HifiPlaylistTool(args) => {
+                crate::music_actions::playlist::handle_playlist(state, args).await
+            }
+            HifiTools::HifiProfilesTool(args) => {
+                crate::music_actions::domains::handle_profiles(state, args).await
+            }
             HifiTools::HifiNowPlayingTool(args) => {
                 tools::zones::handle_now_playing(state, args).await
             }
+            HifiTools::HifiZoneMetadataTool(args) => {
+                tools::zone_metadata::handle_zone_metadata(state, args).await
+            }
             HifiTools::HifiMusicDetailsTool(args) => {
                 tools::music_details::handle_music_details(state, args).await
+            }
+            HifiTools::HifiListeningHistoryTool(args) => {
+                tools::listening_history::handle_listening_history(state, args).await
             }
             HifiTools::HifiControlTool(args) => tools::transport::handle_control(state, args).await,
             HifiTools::HifiDevicesTool(args) => tools::devices::handle_devices(state, args).await,
@@ -109,6 +172,17 @@ impl HifiMcpHandler {
     }
 }
 
+// The server's advertised tools and request semantics are unchanged. In a standalone
+// session a disabled adapter is unavailable even to a caller retaining an old tool list.
+fn embedded_tool_enabled(adapters: &AdapterSettings, name: &str) -> bool {
+    match name {
+        "hifi_devices" => adapters.devices,
+        "hifi_spotify" => adapters.spotify,
+        "hifi_apple_music" => adapters.applemusic,
+        _ => adapters.hqplayer || !name.starts_with("hifi_hqplayer"),
+    }
+}
+
 #[async_trait]
 impl ServerHandler for HifiMcpHandler {
     async fn handle_list_tools_request(
@@ -117,18 +191,13 @@ impl ServerHandler for HifiMcpHandler {
         _context: &RequestContext,
         _runtime: Arc<dyn McpServer>,
     ) -> Result<ListToolsResult, RpcError> {
-        // Read settings per request: the operator can toggle the HQPlayer
-        // adapter while the server is running, and the advertised tool list has
-        // to follow.
-        let settings = load_app_settings();
-
         Ok(ListToolsResult {
             cache_scope: rust_mcp_sdk::schema::ListToolsResultCacheScope::Private,
             result_type: "complete".into(),
             ttl_ms: 0,
             meta: None,
             next_cursor: None,
-            tools: tools::list_tools(settings.adapters.hqplayer),
+            tools: self.list_tools(),
         })
     }
 
@@ -150,7 +219,7 @@ impl ServerHandler for HifiMcpHandler {
         _context: &RequestContext,
         _runtime: Arc<dyn McpServer>,
     ) -> Result<ListResourcesResult, RpcError> {
-        let settings = load_app_settings();
+        let settings = self.state.app_settings();
         let resources =
             crate::mcp::resources::list_resources_for_aggregator(&self.state.aggregator, &settings)
                 .await;

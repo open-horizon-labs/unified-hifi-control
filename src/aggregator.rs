@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{oneshot, watch, RwLock};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::adapters::hqplayer::outputs::HqpOutputProjection;
 use crate::adapters::hqplayer::{
     HqpAdvancedOptionsSnapshot, HqpNativeObservation, HqpNativeObservationSink, HqpProfile,
 };
+use crate::adapters::roon::supplemental::{RoonSupplementalObservation, PROJECTION_KEY};
 use crate::bus::runtime::CommandId;
 #[cfg(test)]
 use crate::bus::runtime::ProjectionSource;
@@ -56,6 +58,9 @@ pub struct ZoneAggregator {
     provider_accounts: Arc<RwLock<HashMap<String, ProviderAccount>>>,
     adapter_errors: Arc<RwLock<HashMap<String, String>>>,
     observed_playback: PlaybackObservationHistory,
+    roon_native_write_grant: watch::Sender<Option<CancellationToken>>,
+    #[cfg(feature = "standalone")]
+    companion_updates: Option<watch::Sender<()>>,
     bus: SharedBus,
 }
 
@@ -81,6 +86,12 @@ struct AggregateState {
 }
 
 impl AggregateState {
+    /// A committed zone's broadcast events are compatibility hints. Applying
+    /// them again can roll back a newer snapshot while the subscriber catches up.
+    fn projected(&self, id: &str) -> bool {
+        has_zone_projection(&self.projection_entries, id)
+    }
+
     /// The zone as every surface should see it: the provider's zone, with `volume_control`
     /// owned by the linked device when there is one.
     ///
@@ -136,6 +147,40 @@ impl AggregateState {
     }
 }
 
+fn has_zone_projection(entries: &BTreeMap<String, (u64, ProjectionPayload)>, id: &str) -> bool {
+    entries.contains_key(&format!("zone:{id}"))
+}
+
+#[cfg(feature = "standalone")]
+fn companion_room_facts(zone: &Zone) -> impl PartialEq + '_ {
+    // Hosts interpolate seek position. Reliable adapters publish complete snapshots
+    // even for a seek tick, so compare room facts rather than the bus event kind.
+    (
+        &zone.zone_name,
+        zone.state,
+        &zone.volume_control,
+        zone.now_playing.as_ref().map(|track| {
+            (
+                &track.title,
+                &track.artist,
+                &track.album,
+                &track.image_key,
+                track.duration,
+                &track.metadata,
+                track.repeat_mode,
+                track.shuffle,
+            )
+        }),
+        &zone.source,
+        zone.is_controllable,
+        zone.is_seekable,
+        zone.is_play_allowed,
+        zone.is_pause_allowed,
+        zone.is_next_allowed,
+        zone.is_previous_allowed,
+    )
+}
+
 /// The device facts a linked zone surfaces. Two observations that agree on these need not be
 /// re-announced to linked zones.
 fn surfaced_facts(device: Option<&Device>) -> Option<impl PartialEq> {
@@ -159,13 +204,7 @@ struct ProjectionCursor {
 
 impl ZoneAggregator {
     pub fn new(bus: SharedBus) -> Self {
-        Self {
-            state: Arc::new(RwLock::new(AggregateState::default())),
-            provider_accounts: Arc::new(RwLock::new(HashMap::new())),
-            adapter_errors: Arc::new(RwLock::new(HashMap::new())),
-            observed_playback: PlaybackObservationHistory::from_config(),
-            bus,
-        }
+        Self::new_with_observation_history(bus, PlaybackObservationHistory::from_config())
     }
 
     pub fn new_with_observation_history(
@@ -177,16 +216,52 @@ impl ZoneAggregator {
             provider_accounts: Arc::new(RwLock::new(HashMap::new())),
             adapter_errors: Arc::new(RwLock::new(HashMap::new())),
             observed_playback,
+            roon_native_write_grant: watch::Sender::new(None),
+            #[cfg(feature = "standalone")]
+            companion_updates: None,
             bus,
         }
     }
 
-    pub async fn observed_playback_history(
+    /// Private invalidation for projections that have no authoritative public bus event.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn with_companion_updates(mut self, updates: watch::Sender<()>) -> Self {
+        self.companion_updates = Some(updates);
+        self
+    }
+
+    #[cfg(feature = "standalone")]
+    fn notify_companion(&self) {
+        if let Some(updates) = &self.companion_updates {
+            updates.send_modify(|_| {});
+        }
+    }
+
+    pub fn observed_playback_history(
         &self,
         zone_id: &str,
         limit: usize,
     ) -> Vec<crate::mcp::observation_history::PlaybackObservation> {
-        self.observed_playback.recent(zone_id, limit).await
+        self.observed_playback.recent(zone_id, limit)
+    }
+
+    pub(crate) fn listening_history(
+        &self,
+        zone: Option<&str>,
+        provider: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> crate::mcp::observation_history::ListeningSnapshot {
+        self.observed_playback
+            .scoped_snapshot(zone, provider, observation_now(), allowed)
+    }
+
+    pub(crate) fn enrich_listening_history(
+        &self,
+        zone: &str,
+        identity: &crate::cloud_connector::music::MusicIdentity,
+        details: &crate::cloud_connector::music::MusicDetails,
+    ) {
+        self.observed_playback.enrich(zone, identity, details);
     }
 
     /// Start the aggregator's event processing loop
@@ -231,13 +306,25 @@ impl ZoneAggregator {
                     break;
                 }
             };
+            #[cfg(feature = "standalone")]
+            let room_changed = matches!(
+                &event,
+                BusEvent::ZoneDiscovered { .. }
+                    | BusEvent::ZoneUpdated { .. }
+                    | BusEvent::ZoneRemoved { .. }
+                    | BusEvent::NowPlayingChanged { .. }
+                    | BusEvent::PlaybackModesChanged { .. }
+                    | BusEvent::VolumeChanged { .. }
+                    | BusEvent::VolumeCapabilityChanged { .. }
+            );
             match event {
                 BusEvent::ZoneDiscovered { zone } => {
                     debug!("Zone discovered: {}", zone.zone_id);
-                    self.observed_playback
-                        .record_zone(&zone, observation_now())
-                        .await;
                     let mut aggregate = self.state.write().await;
+                    if aggregate.projected(&zone.zone_id) {
+                        continue;
+                    }
+                    self.observed_playback.record_zone(&zone, observation_now());
                     aggregate
                         .volume_capabilities
                         .insert(zone.zone_id.clone(), zone.volume_control.is_some());
@@ -250,19 +337,35 @@ impl ZoneAggregator {
                     state,
                 } => {
                     debug!("Zone updated: {}", zone_id);
-                    self.observed_playback
-                        .record_state(zone_id.as_str(), state.as_str().into(), observation_now())
-                        .await;
-                    if let Some(zone) = self.state.write().await.zones.get_mut(zone_id.as_str()) {
+                    let mut aggregate = self.state.write().await;
+                    if aggregate.projected(zone_id.as_str()) {
+                        continue;
+                    }
+                    if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
                         zone.zone_name = display_name;
                         zone.state = state.as_str().into();
+                        // State and metadata arrive separately. On a new Play
+                        // the existing title can still be the stopped track.
+                        self.observed_playback.record_state(
+                            zone_id.as_str(),
+                            zone.state,
+                            observation_now(),
+                        );
                     }
                 }
 
                 BusEvent::ZoneRemoved { zone_id } => {
                     debug!("Zone removed: {}", zone_id);
-                    self.observed_playback.clear_zone(zone_id.as_str()).await;
                     let mut aggregate = self.state.write().await;
+                    if aggregate.projected(zone_id.as_str()) {
+                        // HQPlayer also explicitly withdraws its old zone on endpoint reconfiguration.
+                        if zone_id.source() != "hqplayer" {
+                            continue;
+                        }
+                    } else {
+                        self.observed_playback
+                            .remove_zone(zone_id.as_str(), observation_now());
+                    }
                     aggregate.zones.remove(zone_id.as_str());
                     aggregate.volume_capabilities.remove(zone_id.as_str());
                 }
@@ -270,6 +373,11 @@ impl ZoneAggregator {
                 BusEvent::ProviderAccountUpdated { provider, account } => {
                     debug!("Provider account updated: {}", provider);
                     let mut accounts = self.provider_accounts.write().await;
+                    if account.is_none()
+                        || accounts.get(&provider).map(|a| &a.id) != account.as_ref().map(|a| &a.id)
+                    {
+                        self.observed_playback.clear_provider(&provider);
+                    }
                     if let Some(account) = account {
                         accounts.insert(provider, account);
                     } else {
@@ -294,67 +402,57 @@ impl ZoneAggregator {
                     image_key,
                 } => {
                     debug!("Now playing changed: {}", zone_id);
-                    let state = {
-                        let mut aggregate = self.state.write().await;
-                        if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
-                            // All fields absent is the explicit clear sentinel emitted by
-                            // adapters whose complete snapshot reports no current track. Do
-                            // not turn it into an empty `Some(NowPlaying)`: that would retain a
-                            // phantom track in every API projection until the next song starts.
-                            if title.is_none()
-                                && artist.is_none()
-                                && album.is_none()
-                                && image_key.is_none()
-                            {
-                                zone.now_playing = None;
-                                (zone.state, None)
-                            } else {
-                                // Preserve fields this compatibility event cannot carry when it describes
-                                // the same track as the canonical snapshot. A changed identity drops
-                                // metadata so details from the previous track cannot leak forward.
-                                let same_track = zone.now_playing.as_ref().is_some_and(|np| {
-                                    title.as_deref().unwrap_or_default() == np.title
-                                        && artist.as_deref().unwrap_or_default() == np.artist
-                                        && album.as_deref().unwrap_or_default() == np.album
-                                });
-                                let (seek_position, duration, metadata, repeat_mode, shuffle) =
-                                    zone.now_playing
-                                        .as_ref()
-                                        .map(|np| {
-                                            (
-                                                np.seek_position,
-                                                np.duration,
-                                                same_track.then(|| np.metadata.clone()).flatten(),
-                                                np.repeat_mode,
-                                                np.shuffle,
-                                            )
-                                        })
-                                        .unwrap_or((None, None, None, None, None));
-                                zone.now_playing = Some(NowPlaying {
-                                    title: title.unwrap_or_default(),
-                                    artist: artist.unwrap_or_default(),
-                                    album: album.unwrap_or_default(),
-                                    image_key,
-                                    seek_position,
-                                    duration,
-                                    metadata,
-                                    repeat_mode,
-                                    shuffle,
-                                });
-                                (zone.state, zone.now_playing.clone())
-                            }
+                    let mut aggregate = self.state.write().await;
+                    if aggregate.projected(zone_id.as_str()) {
+                        continue;
+                    }
+                    if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
+                        // All fields absent is the explicit clear sentinel emitted by
+                        // adapters whose complete snapshot reports no current track. Do
+                        // not turn it into an empty `Some(NowPlaying)`: that would retain a
+                        // phantom track in every API projection until the next song starts.
+                        if title.is_none()
+                            && artist.is_none()
+                            && album.is_none()
+                            && image_key.is_none()
+                        {
+                            zone.now_playing = None;
                         } else {
-                            (crate::bus::PlaybackState::Unknown, None)
+                            // Preserve fields this compatibility event cannot carry when it describes
+                            // the same track as the canonical snapshot. A changed identity drops
+                            // metadata so details from the previous track cannot leak forward.
+                            let same_track = zone.now_playing.as_ref().is_some_and(|np| {
+                                title.as_deref().unwrap_or_default() == np.title
+                                    && artist.as_deref().unwrap_or_default() == np.artist
+                                    && album.as_deref().unwrap_or_default() == np.album
+                            });
+                            let (seek_position, duration, metadata, repeat_mode, shuffle) = zone
+                                .now_playing
+                                .as_ref()
+                                .map(|np| {
+                                    (
+                                        np.seek_position,
+                                        np.duration,
+                                        same_track.then(|| np.metadata.clone()).flatten(),
+                                        np.repeat_mode,
+                                        np.shuffle,
+                                    )
+                                })
+                                .unwrap_or((None, None, None, None, None));
+                            zone.now_playing = Some(NowPlaying {
+                                title: title.unwrap_or_default(),
+                                artist: artist.unwrap_or_default(),
+                                album: album.unwrap_or_default(),
+                                image_key,
+                                seek_position,
+                                duration,
+                                metadata,
+                                repeat_mode,
+                                shuffle,
+                            });
                         }
-                    };
-                    self.observed_playback
-                        .record_now_playing(
-                            zone_id.as_str(),
-                            state.0,
-                            state.1.as_ref(),
-                            observation_now(),
-                        )
-                        .await;
+                        self.observed_playback.record_zone(zone, observation_now());
+                    }
                 }
 
                 BusEvent::PlaybackModesChanged {
@@ -387,13 +485,25 @@ impl ZoneAggregator {
                     // Every match, not the first (#775): several zones may legitimately share one
                     // output, and stopping early left the rest reporting a stale level.
                     let mut aggregate = self.state.write().await;
-                    for zone in aggregate.zones.values_mut() {
+                    let AggregateState {
+                        zones,
+                        projection_entries,
+                        ..
+                    } = &mut *aggregate;
+                    let mut applied = false;
+                    for zone in zones.values_mut() {
                         if let Some(vc) = zone.volume_control.as_mut() {
-                            if vc.output_id.as_deref() == Some(output_id.as_str()) {
+                            if vc.output_id.as_deref() == Some(output_id.as_str())
+                                && !has_zone_projection(projection_entries, &zone.zone_id)
+                            {
                                 vc.value = value;
                                 vc.is_muted = is_muted;
+                                applied = true;
                             }
                         }
+                    }
+                    if !applied {
+                        continue;
                     }
                 }
 
@@ -425,6 +535,8 @@ impl ZoneAggregator {
                             Some((zone_ids, summary, volume, volume_changed))
                         }
                     };
+                    #[cfg(feature = "standalone")]
+                    self.notify_companion();
                     if let Some((zone_ids, summary, volume, volume_changed)) = announcements {
                         if let (true, Some(control)) = (volume_changed, volume.as_ref()) {
                             // Compatibility hint for consumers that match volume by output id
@@ -459,6 +571,8 @@ impl ZoneAggregator {
                             (!zone_ids.is_empty()).then_some((zone_ids, summary))
                         }
                     };
+                    #[cfg(feature = "standalone")]
+                    self.notify_companion();
                     if let Some((zone_ids, summary)) = announcement {
                         self.bus.publish(BusEvent::LinkedDeviceChanged {
                             zone_ids,
@@ -480,9 +594,14 @@ impl ZoneAggregator {
 
                 BusEvent::SeekPositionChanged { zone_id, position } => {
                     debug!("Seek position changed: {} = {}", zone_id, position);
-                    if let Some(zone) = self.state.write().await.zones.get_mut(zone_id.as_str()) {
-                        if let Some(ref mut np) = zone.now_playing {
+                    let mut aggregate = self.state.write().await;
+                    if aggregate.projected(zone_id.as_str()) {
+                        continue;
+                    }
+                    if let Some(zone) = aggregate.zones.get_mut(zone_id.as_str()) {
+                        if let Some(np) = &mut zone.now_playing {
                             np.seek_position = Some(position as f64);
+                            self.observed_playback.record_zone(zone, observation_now());
                         }
                     }
                 }
@@ -508,11 +627,7 @@ impl ZoneAggregator {
                         zone_ids
                     };
 
-                    if adapter == "applemusic" {
-                        for zone_id in &zone_ids {
-                            self.observed_playback.clear_zone(zone_id).await;
-                        }
-                    }
+                    self.observed_playback.clear_provider(&adapter);
 
                     // Publish flush acknowledgment
                     self.bus.publish(BusEvent::ZonesFlushed {
@@ -531,6 +646,10 @@ impl ZoneAggregator {
                 _ => {
                     // Ignore other events
                 }
+            }
+            #[cfg(feature = "standalone")]
+            if room_changed {
+                self.notify_companion();
             }
         }
 
@@ -703,6 +822,8 @@ impl ZoneAggregator {
             announcements.sort_by(|a, b| a.0.cmp(&b.0));
             announcements
         };
+        #[cfg(feature = "standalone")]
+        self.notify_companion();
         for (zone_id, device, volume_control) in announcements {
             self.bus.publish(BusEvent::LinkedDeviceChanged {
                 zone_ids: vec![zone_id],
@@ -735,6 +856,42 @@ impl ZoneAggregator {
     /// Get the last backend error reported by an adapter, if any.
     pub async fn get_adapter_error(&self, adapter: &str) -> Option<String> {
         self.adapter_errors.read().await.get(adapter).cloned()
+    }
+
+    /// An opt-in grants only this period of authorization. A later opt-in
+    /// never revives work admitted before a disable.
+    pub fn set_roon_native_writes(&self, enabled: bool) {
+        self.roon_native_write_grant.send_if_modified(|grant| {
+            if enabled == grant.is_some() {
+                return false;
+            }
+            if enabled {
+                *grant = Some(CancellationToken::new());
+            } else if let Some(previous) = grant.take() {
+                previous.cancel();
+            }
+            true
+        });
+    }
+
+    pub(crate) fn roon_native_write_grant(&self) -> Option<CancellationToken> {
+        self.roon_native_write_grant.borrow().clone()
+    }
+
+    /// Read the private Roon supplemental projection; never part of zone/transport state.
+    /// The session supplies readiness, not write policy. Discovery overlays live authorization.
+    pub async fn roon_supplemental(&self) -> Option<RoonSupplementalObservation> {
+        let state = self.state.read().await;
+        let Some((_, ProjectionPayload::RoonSupplemental(observation))) =
+            state.projection_entries.get(PROJECTION_KEY)
+        else {
+            return None;
+        };
+        let mut observation = observation.clone();
+        if let Some(RoonSupplementalObservation::Ready { writes_enabled, .. }) = &mut observation {
+            *writes_enabled = self.roon_native_write_grant.borrow().is_some();
+        }
+        observation
     }
 
     /// Return the aggregator-owned state for one configured HQPlayer instance.
@@ -815,6 +972,26 @@ impl ZoneAggregator {
     /// command ledger, so it cannot race this aggregate with a second authoritative view.
     async fn commit_reliable_projection(&self, update: ProjectionUpdate) -> ProjectionCommit {
         let source_identity = update.source.identity();
+        // The profile lane never carries zones or command readbacks. Normalize
+        // the bounded export before locking the room state; only publish it
+        // after the same epoch/sequence checks as every other projection.
+        let mut history =
+            match update.entries.as_slice() {
+                [ProjectionEntry {
+                    key,
+                    payload: ProjectionPayload::RoonHistory(rows),
+                }] if update.source.adapter == "roon"
+                    && update.source.instance.as_deref() == Some("history")
+                    && key == crate::adapters::roon::history::HISTORY_KEY
+                    && update.kind == ProjectionKind::Snapshot
+                    && update.caused_by.is_none() =>
+                {
+                    Some(rows.as_ref().map(|rows| {
+                        PlaybackObservationHistory::prepare_roon(rows, observation_now())
+                    }))
+                }
+                _ => None,
+            };
         let mut aggregate = self.state.write().await;
 
         if let Some(cursor) = aggregate.source_cursors.get_mut(&source_identity) {
@@ -851,16 +1028,42 @@ impl ZoneAggregator {
         );
         let mut changed_zones = Vec::new();
         let mut removed_zones = Vec::new();
+        #[cfg(feature = "standalone")]
+        let mut companion_changed = false;
         for ProjectionEntry { key, payload } in update.entries {
             match &payload {
+                ProjectionPayload::RoonHistory(_) => {
+                    if let Some(rows) = history.take() {
+                        self.observed_playback.replace_roon(rows);
+                    }
+                    // The scoped, expiring copy is the only retained copy. Never
+                    // retain raw profile identifiers in projection_entries.
+                    continue;
+                }
                 ProjectionPayload::Zone(zone) => {
+                    #[cfg(feature = "standalone")]
+                    if self.companion_updates.is_some() {
+                        companion_changed |=
+                            aggregate.zones.get(&zone.zone_id).is_none_or(|previous| {
+                                companion_room_facts(previous) != companion_room_facts(zone)
+                            });
+                    }
+                    self.observed_playback.record_zone(zone, observation_now());
+                    aggregate.volume_capabilities.remove(&zone.zone_id);
                     aggregate
                         .zones
                         .insert(zone.zone_id.clone(), (**zone).clone());
                     changed_zones.push((**zone).clone());
                 }
                 ProjectionPayload::ZoneRemoved { zone_id } => {
-                    if aggregate.zones.remove(&zone_id.to_string()).is_some() {
+                    self.observed_playback
+                        .remove_zone(zone_id.as_str(), observation_now());
+                    aggregate.volume_capabilities.remove(zone_id.as_str());
+                    if aggregate.zones.remove(zone_id.as_str()).is_some() {
+                        #[cfg(feature = "standalone")]
+                        {
+                            companion_changed = true;
+                        }
                         removed_zones.push(zone_id.clone());
                     }
                 }
@@ -873,6 +1076,12 @@ impl ZoneAggregator {
                         })
                     {
                         let previous = snapshots.get(&observation.instance_name);
+                        #[cfg(feature = "standalone")]
+                        {
+                            companion_changed |= previous.is_none_or(|snapshot| {
+                                snapshot.presence != HqpSnapshotPresence::Live
+                            });
+                        }
                         let snapshot_revision =
                             previous.map_or(1, |current| current.revision.saturating_add(1));
                         let same_native_session = previous.is_some_and(|current| {
@@ -939,6 +1148,10 @@ impl ZoneAggregator {
                     observed_at,
                 } => {
                     if let Some(current) = aggregate.hqplayer_snapshots.get_mut(instance_name) {
+                        #[cfg(feature = "standalone")]
+                        {
+                            companion_changed |= current.presence == HqpSnapshotPresence::Live;
+                        }
                         current.presence = HqpSnapshotPresence::LastKnown;
                         current.revision = current.revision.saturating_add(1);
                         current.last_failure_at = Some(*observed_at);
@@ -957,6 +1170,8 @@ impl ZoneAggregator {
                     {
                         aggregate.hqplayer_snapshots.remove(instance_name);
                         let zone_id = format!("hqplayer:{instance_name}");
+                        self.observed_playback
+                            .remove_zone(&zone_id, observation_now());
                         if aggregate.zones.remove(&zone_id).is_some() {
                             removed_zones.push(PrefixedZoneId::hqplayer(instance_name));
                         }
@@ -991,6 +1206,7 @@ impl ZoneAggregator {
                     }
                 }
                 ProjectionPayload::HqpManagerStopped => {
+                    self.observed_playback.clear_provider("hqplayer");
                     for snapshot in aggregate.hqplayer_snapshots.values_mut() {
                         snapshot.presence = HqpSnapshotPresence::LastKnown;
                         snapshot.revision = snapshot.revision.saturating_add(1);
@@ -1011,17 +1227,43 @@ impl ZoneAggregator {
                         .zones
                         .retain(|zone_id, _| !zone_id.starts_with("hqplayer:"));
                 }
-                ProjectionPayload::Marker(_) => {}
+                ProjectionPayload::RoonNativeReply(reply) => {
+                    // A reply never replaces the session snapshot. A stale session, a
+                    // different projection source or a replay cannot deliver private data.
+                    if key == PROJECTION_KEY
+                        && update.source.adapter == "roon"
+                        && update.source.instance.as_deref() == Some("supplemental")
+                        && matches!(aggregate.projection_entries.get(PROJECTION_KEY),
+                            Some((_, ProjectionPayload::RoonSupplemental(Some(
+                                RoonSupplementalObservation::Ready { epoch, .. }
+                            )))) if *epoch == update.source.epoch)
+                    {
+                        reply.commit(update.source.epoch, revision);
+                    }
+                    continue;
+                }
+                #[cfg(feature = "standalone")]
+                ProjectionPayload::RoonSupplemental(_) if key == PROJECTION_KEY => {
+                    companion_changed |= aggregate
+                        .projection_entries
+                        .get(PROJECTION_KEY)
+                        .is_none_or(|(_, previous)| previous != &payload);
+                }
+                ProjectionPayload::Marker(_) | ProjectionPayload::RoonSupplemental(_) => {}
             }
             aggregate
                 .projection_entries
                 .insert(key, (revision, payload));
         }
         drop(aggregate);
+        #[cfg(feature = "standalone")]
+        if companion_changed {
+            self.notify_companion();
+        }
         // Reliable projection is the canonical mutation lane. Existing in-app bus consumers still
         // receive notifications, but only after the aggregator has committed the complete state
-        // they subsequently re-read. Its own subscriber sees idempotent partial updates; it is
-        // never asked to reconstruct canonical state from these compatibility hints.
+        // they subsequently re-read. Its own subscriber ignores compatibility hints for
+        // runtime-owned zone state rather than applying the same observation twice.
         for zone in changed_zones {
             let Some(zone_id) = PrefixedZoneId::parse(&zone.zone_id) else {
                 tracing::error!(zone_id = %zone.zone_id, "reliable projection contained an invalid zone id");
@@ -1541,6 +1783,72 @@ mod tests {
         assert!(aggregator.get_hqplayer_outputs("main").await.is_none());
     }
 
+    #[cfg(feature = "standalone")]
+    #[tokio::test(start_paused = true)]
+    async fn companion_rereads_authoritative_room_changes_but_not_compatibility_echoes(
+    ) -> anyhow::Result<()> {
+        let engine = crate::standalone::StandaloneEngine::start(Default::default()).await?;
+        let aggregator = &engine.state().aggregator;
+        let bus = &engine.state().bus;
+        let id = "lms:study";
+
+        // Raw legacy events aren't readable until the aggregator applies them.
+        let gate = aggregator.state.write().await;
+        bus.publish(BusEvent::ZoneDiscovered {
+            zone: projected_zone("musicassistant:desk"),
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), engine.changes())
+                .await
+                .is_err()
+        );
+        drop(gate);
+        assert!(engine.changes().await?);
+        assert!(aggregator.get_zone("musicassistant:desk").await.is_some());
+
+        let mut zone = projected_zone(id);
+        zone.source = "lms".into();
+        zone.now_playing = Some(NowPlaying {
+            title: "The song".into(),
+            artist: String::new(),
+            album: String::new(),
+            image_key: None,
+            seek_position: Some(1.25),
+            duration: Some(120.0),
+            metadata: None,
+            repeat_mode: None,
+            shuffle: None,
+        });
+        let update = |sequence, zone: Zone| {
+            projection(
+                source(1),
+                sequence,
+                ProjectionKind::Snapshot,
+                vec![ProjectionEntry {
+                    key: format!("zone:{id}"),
+                    payload: ProjectionPayload::Zone(Box::new(zone)),
+                }],
+            )
+        };
+        aggregator
+            .commit_reliable_projection(update(1, zone.clone()))
+            .await;
+        assert!(engine.changes().await?);
+        let old = zone.clone();
+        zone.last_updated = 10;
+        zone.now_playing.as_mut().unwrap().seek_position = Some(2.75);
+        aggregator.commit_reliable_projection(update(2, zone)).await;
+        bus.publish(BusEvent::ZoneDiscovered { zone: old });
+        assert!(
+            !engine.changes().await?,
+            "a seek tick and a queued echo are not room changes"
+        );
+        let track = aggregator.get_now_playing(id).await.unwrap();
+        assert_eq!(track.seek_position, Some(2.75));
+        engine.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn reliable_projection_commits_zones_and_entries_in_one_aggregate_revision() {
         let aggregator = ZoneAggregator::new(crate::bus::create_bus());
@@ -1968,6 +2276,72 @@ mod tests {
 mod device_configuration_order_tests {
     use super::*;
     use crate::devices::{links::DeviceLinkStore, service::DeviceService};
+
+    #[cfg(feature = "standalone")]
+    #[tokio::test(start_paused = true)]
+    async fn companion_device_invalidation_waits_for_projection_commit() {
+        let bus = crate::bus::create_bus();
+        let (updates, mut changes) = watch::channel(());
+        let aggregator = Arc::new(ZoneAggregator::new(bus).with_companion_updates(updates));
+        let gate = aggregator.state.write().await;
+        let zone_id = "roon:kitchen";
+        let device_id = DeviceId::new("marantz", "FAKEDEVICE").unwrap();
+        let link = DeviceLink {
+            zone_id: zone_id.into(),
+            device_id,
+            source_id: None,
+        };
+        let installing = tokio::spawn({
+            let aggregator = aggregator.clone();
+            let link = link.clone();
+            async move {
+                aggregator
+                    .install_device_configuration(vec![link], HashMap::new())
+                    .await;
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), changes.changed())
+                .await
+                .is_err()
+        );
+        drop(gate);
+        tokio::time::timeout(std::time::Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(aggregator.get_device_link(zone_id).await, Some(link));
+        installing.await.unwrap();
+    }
+
+    #[cfg(feature = "standalone")]
+    #[tokio::test]
+    async fn companion_notices_private_roon_changes_but_not_stale_updates() {
+        let (updates, mut changes) = watch::channel(());
+        let aggregator =
+            ZoneAggregator::new(crate::bus::create_bus()).with_companion_updates(updates);
+        let status = RoonSupplementalObservation::AwaitingPairedCore;
+        let update = ProjectionUpdate {
+            source: ProjectionSource {
+                adapter: "roon".into(),
+                instance: Some("supplemental".into()),
+                epoch: 1,
+            },
+            sequence: 1,
+            kind: ProjectionKind::Snapshot,
+            caused_by: None,
+            entries: vec![ProjectionEntry {
+                key: PROJECTION_KEY.into(),
+                payload: ProjectionPayload::RoonSupplemental(Some(status.clone())),
+            }],
+        };
+        aggregator.commit_reliable_projection(update.clone()).await;
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(aggregator.roon_supplemental().await, Some(status));
+        let _ = changes.borrow_and_update();
+        aggregator.commit_reliable_projection(update).await;
+        assert!(!changes.has_changed().unwrap());
+    }
 
     /// Persist/apply is one configuration operation. A later edit must not
     /// save another document while the earlier one is waiting for projection.

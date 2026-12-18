@@ -13,31 +13,31 @@ use serde_json::json;
 
 #[mcp_tool(
     name = "hifi_spotify",
-    description = "Spotify playlists and saved tracks; writes need matching scopes. Browse requires Extended Quota (UHC_SPOTIFY_QUOTA_MODE=extended); unavailable in Development Mode. Search/play with hifi_search/hifi_play_ref."
+    description = "Spotify playlists and saved tracks; writes need scopes. Browse requires Extended Quota (UHC_SPOTIFY_QUOTA_MODE=extended)."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiSpotifyTool {
     /// playlists, playlist_tracks, saved_tracks, saved_tracks_check, saved_tracks_add, saved_tracks_remove, create_playlist, update_playlist, playlist_add, playlist_replace, playlist_remove; extended mode: browse_categories, browse_category_playlists, browse_featured_playlists, browse_new_releases.
     pub action: String,
-    /// Playlist ID for playlist reads/edits.
+    /// Playlist for reads/edits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playlist_id: Option<String>,
-    /// Category ID; extended browse only.
+    /// Extended browse category.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
-    /// Playlist name for create/update.
+    /// Create/update name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Playlist description for create/update.
+    /// Create/update description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Track URI for playlist edits.
+    /// Playlist edit: track URI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    /// Track ID for saved-track operations.
+    /// Saved-track ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
-    /// Playlist visibility for create/update.
+    /// Create/update visibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
     /// Maximum results.

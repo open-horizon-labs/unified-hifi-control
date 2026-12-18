@@ -98,16 +98,19 @@ fn all_distributable_builds_use_the_canonical_release_profile() {
 fn browser_debug_is_rejected_before_assets_are_embedded_or_cached() {
     let workflow = read(".github/workflows/build.yml");
     let client_build = workflow.find("dx build --fullstack=false").unwrap();
-    let finalization = workflow
-        .find("python3 scripts/check-wasm-release.py")
-        .expect("final WASM audit missing");
-    let upload = workflow[client_build..]
-        .find("uses: actions/upload-artifact")
-        .unwrap()
-        + client_build;
+    let audit = "python3 scripts/check-wasm-release.py";
+    let restore = workflow.find("uses: actions/cache/restore@").unwrap();
     assert!(
-        client_build < finalization && finalization < upload,
-        "final WASM debug audit must run after wasm-bindgen and before uploading browser assets"
+        workflow[restore..client_build].contains(audit),
+        "restored WASM must pass the audit before skipping compilation"
+    );
+    let built = &workflow[client_build..];
+    let finalization = built.find(audit).expect("fresh WASM audit missing");
+    let save = built.find("uses: actions/cache/save@").unwrap();
+    let upload = built.find("uses: actions/upload-artifact").unwrap();
+    assert!(
+        finalization < save && finalization < upload,
+        "audit fresh WASM before caching or uploading it"
     );
     assert!(
         workflow.contains("scripts/check-wasm-release.py',"),

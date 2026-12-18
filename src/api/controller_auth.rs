@@ -32,12 +32,12 @@ const BOOTSTRAP_FILE: &str = "controller-bootstrap.sha256";
 
 #[derive(Clone)]
 pub struct ControllerAuthState {
-    inner: Arc<RwLock<Inner>>,
-    bootstrap_display: Arc<RwLock<Option<String>>>,
+    inner: Option<Arc<RwLock<Inner>>>,
 }
 
 struct Inner {
     bootstrap_hash: Option<[u8; 32]>,
+    bootstrap_display: Option<String>,
     sessions: HashMap<String, Session>,
 }
 
@@ -76,6 +76,11 @@ struct AuthError {
 }
 
 impl ControllerAuthState {
+    /// An in-process player has no HTTP controller and no bootstrap secret.
+    pub(crate) fn unavailable() -> Self {
+        Self { inner: None }
+    }
+
     pub fn new() -> Self {
         let secret = std::env::var("UHC_BOOTSTRAP_TOKEN").ok();
         let path = get_config_file_path(BOOTSTRAP_FILE);
@@ -99,29 +104,29 @@ impl ControllerAuthState {
                 Some(hash)
             });
         Self {
-            inner: Arc::new(RwLock::new(Inner {
+            inner: Some(Arc::new(RwLock::new(Inner {
                 bootstrap_hash: hash,
+                bootstrap_display: generated_secret,
                 sessions: HashMap::new(),
-            })),
-            bootstrap_display: Arc::new(RwLock::new(generated_secret)),
+            }))),
         }
     }
 
     #[cfg(test)]
     fn with_bootstrap_token(token: &str) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Inner {
+            inner: Some(Arc::new(RwLock::new(Inner {
                 bootstrap_hash: Some(hash_token(token)),
+                bootstrap_display: None,
                 sessions: HashMap::new(),
-            })),
-            bootstrap_display: Arc::new(RwLock::new(None)),
+            }))),
         }
     }
 
     /// Consume the generated secret for one local-console display. Secrets
     /// supplied through UHC_BOOTSTRAP_TOKEN are never echoed by UHC.
     pub async fn take_bootstrap_secret(&self) -> Option<String> {
-        self.bootstrap_display.write().await.take()
+        self.inner.as_ref()?.write().await.bootstrap_display.take()
     }
 
     // The unit error is deliberate: bootstrap failure carries no information
@@ -129,7 +134,7 @@ impl ControllerAuthState {
     // error shape), and the sole caller maps it straight to one HTTP status.
     #[allow(clippy::result_unit_err)]
     pub async fn bootstrap(&self, supplied: &str) -> Result<(String, String, u64), ()> {
-        let mut inner = self.inner.write().await;
+        let mut inner = self.inner.as_ref().ok_or(())?.write().await;
         let expected = inner.bootstrap_hash.take().ok_or(())?;
         if !constant_time_eq(&expected, &hash_token(supplied)) {
             inner.bootstrap_hash = Some(expected);
@@ -154,7 +159,7 @@ impl ControllerAuthState {
             let (name, value) = part.trim().split_once('=')?;
             (name == COOKIE_NAME && !value.is_empty()).then_some(value)
         })?;
-        let mut inner = self.inner.write().await;
+        let mut inner = self.inner.as_ref()?.write().await;
         let session = inner.sessions.get(token)?.clone();
         if session.expires_at <= now_secs() {
             inner.sessions.remove(token);
@@ -164,12 +169,19 @@ impl ControllerAuthState {
     }
 
     pub async fn status(&self, headers: &HeaderMap) -> ControllerStatus {
+        let Some(inner) = &self.inner else {
+            return ControllerStatus {
+                auth_required: true,
+                authenticated: false,
+                bootstrap_required: false,
+                expires_at: None,
+            };
+        };
         let session = self.session(headers).await;
-        let inner = self.inner.read().await;
         ControllerStatus {
             auth_required: controller_auth_required(),
             authenticated: session.is_some(),
-            bootstrap_required: inner.bootstrap_hash.is_some(),
+            bootstrap_required: inner.read().await.bootstrap_hash.is_some(),
             expires_at: session.map(|s| s.expires_at),
         }
     }
@@ -223,6 +235,9 @@ pub async fn middleware(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    if auth.inner.is_none() {
+        return unauthorized();
+    }
     let path = request.uri().path();
     // Controller auth is OPT-IN, full stop (owner decision, 2026-08-26).
     // An earlier revision force-gated provider/credential routes even with
@@ -354,7 +369,11 @@ fn is_shortcut_admin(path: &str) -> bool {
 }
 
 fn is_protected(path: &str, method: &axum::http::Method) -> bool {
-    if is_music_details(path) {
+    let zone_metadata = path
+        .strip_prefix("/api/zones/")
+        .and_then(|rest| rest.strip_suffix("/metadata"))
+        .is_some_and(|zone| !zone.is_empty() && !zone.contains('/'));
+    if is_music_details(path) || zone_metadata {
         return true;
     }
     if path.starts_with("/api/hiphi/pairing/") || path.starts_with("/api/hiphi/connection/") {
@@ -384,6 +403,17 @@ fn is_protected(path: &str, method: &axum::http::Method) -> bool {
     matches!(
         path,
         "/control"
+            | "/api/album"
+            | "/api/artist"
+            | "/api/library"
+            | "/api/favorites"
+            | "/api/listen_later"
+            | "/api/playlist"
+            | "/api/profiles"
+            | "/api/queue"
+            | "/api/search"
+            | "/api/play_ref"
+            | "/api/collections"
             | "/knob/control"
             | "/knob/config"
             // A remote key that starts a shortcut starts playback, like the two above.
@@ -484,6 +514,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn controller_free_state_never_authorizes_http() {
+        use tower::ServiceExt;
+
+        let auth = ControllerAuthState::unavailable();
+        assert!(auth.bootstrap("unused").await.is_err());
+        let app = axum::Router::new()
+            .route("/status", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(auth, middleware));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn bootstrap_is_single_use_and_creates_a_session() {
         let auth = ControllerAuthState::with_bootstrap_token("one-time");
         let (cookie, csrf, expires) = auth.bootstrap("one-time").await.unwrap();
@@ -554,6 +605,24 @@ mod tests {
         assert!(is_protected("/api/settings", &axum::http::Method::POST));
         assert!(!is_protected("/roon/zones", &axum::http::Method::GET));
         assert!(is_protected("/roon/control", &axum::http::Method::POST));
+        for domain in [
+            "album",
+            "artist",
+            "library",
+            "favorites",
+            "listen_later",
+            "playlist",
+            "profiles",
+            "queue",
+            "search",
+            "play_ref",
+            "collections",
+        ] {
+            assert!(is_protected(
+                &format!("/api/{domain}"),
+                &axum::http::Method::POST
+            ));
+        }
     }
 
     #[test]

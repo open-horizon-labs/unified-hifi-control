@@ -77,36 +77,42 @@ const SPOTIFY_SEARCH_LIMIT: usize = 10;
 /// Search for music
 #[mcp_tool(
     name = "hifi_search",
-    description = "Search a zone’s library or catalog. Returns short-lived refs for exact playback with hifi_play_ref. Omit zone_id to search Roon.",
+    description = "Search for exact playback refs (hifi_play_ref). Use catalog or streaming mode for Roon catalogs.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiSearchTool {
     /// Track, album, artist, or search text.
     pub query: String,
-    /// Target zone; omit for Roon. Required to route to other providers.
+    /// Zone ID; omit for default Roon search. Required with mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone_id: Option<String>,
-    /// Roon only: library (default), tidal, qobuz.
+    /// Default Roon search only: library (default), tidal, qobuz.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Roon only: catalog for library and connected catalogs, streaming for grouped results. Omit for default search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Roon profile ID, required with catalog or streaming mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 /// Search and play music in one command
 #[mcp_tool(
     name = "hifi_play",
-    description = "Search and play or queue the first match. For an exact selection, use hifi_search then hifi_play_ref."
+    description = "Play or queue first match. For exact playback use hifi_search then hifi_play_ref."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiPlayTool {
-    /// Music to search for. Plays the first match.
+    /// Music search text.
     pub query: String,
-    /// Playback zone ID.
+    /// Zone ID.
     pub zone_id: String,
     /// Roon only: library (default), tidal, qobuz.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// play (default), queue, radio (Roon Radio, not live stations).
+    /// play (default), queue, next (LMS alias: insert), radio (Roon Radio, not live stations).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
 }
@@ -114,19 +120,28 @@ pub struct HifiPlayTool {
 /// Play, queue, or start radio from a specific `hifi_search` result (#396)
 #[mcp_tool(
     name = "hifi_play_ref",
-    description = "Play an exact search/collection ref. If expired, search or browse again. Never invent or edit refs.",
+    description = "Play an exact search/collection ref. For Roon catalog and streaming refs, also provide kind and profile_id. If expired, search or browse again. Never invent or edit refs.",
     read_only_hint = false
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiPlayRefTool {
-    /// Opaque ref returned by search or collections.
+    /// Opaque search/collection ref; use the returned item_ref for Roon catalog and streaming results.
     #[serde(rename = "ref")]
     pub r#ref: String,
-    /// Target zone; same provider as ref, same owner for Apple Music.
+    /// Zone with matching provider and Apple owner; use the original zone for Roon catalog and streaming refs.
     pub zone_id: String,
-    /// play (default), queue, radio (Roon Radio), next (LMS only).
+    /// play (default), next, queue, radio, or shuffle; availability depends on the provider and media kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// Roon catalog or streaming media type: album, album_version, track, playlist, or artist. Tracks support play/next/queue; artists support shuffle/radio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Roon profile ID, required with kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Opaque parent album ref, required for album_version. Use ref for the selected version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_ref: Option<String>,
 }
 
 /// Parse the `source` parameter into Roon's search source.
@@ -145,6 +160,41 @@ pub async fn handle_search(
     state: &AppState,
     args: HifiSearchTool,
 ) -> Result<CallToolResult, CallToolError> {
+    if let Some(mode) = args.mode.as_deref() {
+        let operation = match mode {
+            "catalog" => "catalog_search",
+            "streaming" => "streaming_search",
+            _ => {
+                return Envelope::read("hifi_search", "invalid_mode").refused(
+                    "Unknown search mode.",
+                    Refusal::invalid_parameter(
+                        "mode",
+                        &["catalog", "streaming"],
+                        "Omit mode for default search.",
+                    ),
+                );
+            }
+        };
+        let Some(zone_id) = args.zone_id.as_deref() else {
+            return Envelope::read("hifi_search", operation).refused(
+                "Catalog and streaming search require a zone_id.",
+                Refusal::invalid_parameter(
+                    "zone_id",
+                    &["a Roon zone ID"],
+                    "Call hifi_zones to find a zone.",
+                ),
+            );
+        };
+        return crate::music_actions::native(
+            state,
+            "hifi_search",
+            operation,
+            zone_id,
+            operation,
+            json!({"profile_id": args.profile_id, "terms": args.query}),
+        )
+        .await;
+    }
     let target = ZoneTarget::classify_opt(args.zone_id.as_deref());
     let route = target.for_library();
 
@@ -639,15 +689,42 @@ pub async fn handle_play(
                     );
             }
 
-            let action = LmsPlayAction::parse(args.action.as_deref());
-            // `operation` is the *resolved* action, so an absent `action` reports
-            // whatever LmsPlayAction::parse defaulted to rather than nothing.
+            let scope = Scope::for_zone(state, &args.zone_id, target.provider()).await;
+            let action = match args.action.as_deref() {
+                None | Some("play") => LmsPlayAction::Play,
+                Some("queue" | "add") => LmsPlayAction::Queue,
+                Some("next" | "insert") => LmsPlayAction::Insert,
+                Some(action) => {
+                    return Envelope::write("hifi_play", "invalid_action")
+                        .param("query", args.query.as_str())
+                        .param("zone_id", args.zone_id.as_str())
+                        .param("action", action)
+                        .scope(scope)
+                        .refused(
+                            "Unknown LMS playback action.",
+                            Refusal::invalid_parameter(
+                                "action",
+                                &["play", "queue", "next", "insert", "add"],
+                                "Use next (insert) to place the first match after the current item.",
+                            ),
+                        );
+                }
+            };
             let env = Envelope::write("hifi_play", lms_action_name(action))
                 .param("query", &*args.query)
                 .param("zone_id", &*args.zone_id)
                 .param("action", lms_action_name(action))
-                .scope(Scope::for_zone(state, &args.zone_id, target.provider()).await);
+                .scope(scope);
 
+            if action == LmsPlayAction::Insert {
+                return lms_play_next(
+                    state,
+                    env,
+                    "play_next_query",
+                    json!({"zone_id": args.zone_id, "query": args.query}),
+                )
+                .await;
+            }
             match state
                 .lms
                 .search_and_play(&args.query, &args.zone_id, action)
@@ -943,6 +1020,7 @@ const ROON_REF_ACTIONS: &[&str] = &["play", "queue", "radio"];
 const LMS_REF_ACTIONS: &[&str] = &["play", "queue", "next"];
 const SPOTIFY_REF_ACTIONS: &[&str] = &["play", "queue"];
 const MUSIC_ASSISTANT_REF_ACTIONS: &[&str] = &["play", "queue", "next"];
+const NATIVE_REF_ACTIONS: &[&str] = &["play", "next", "queue", "radio", "shuffle"];
 
 /// Validate `action` against a provider's closed action set, defaulting to
 /// the first (always `"play"`) when absent. Never falls through to a default
@@ -997,6 +1075,38 @@ pub async fn handle_play_ref(
     args: HifiPlayRefTool,
 ) -> Result<CallToolResult, CallToolError> {
     let target = ZoneTarget::classify(&args.zone_id);
+    if args.kind.is_some() || args.profile_id.is_some() || args.album_ref.is_some() {
+        let action = match validate_ref_action(args.action.as_deref(), NATIVE_REF_ACTIONS) {
+            Ok(action) => action,
+            Err(refusal) => {
+                return Envelope::write("hifi_play_ref", "invalid_action")
+                    .scope(Scope::for_zone(state, &args.zone_id, target.provider()).await)
+                    .refused(
+                        "Unknown Roon catalog or streaming playback action.",
+                        refusal,
+                    );
+            }
+        };
+        let mode = if action == "play" { "now" } else { action };
+        let mut params = json!({
+            "profile_id": args.profile_id,
+            "kind": args.kind,
+            "item_ref": args.r#ref,
+            "mode": mode,
+        });
+        if let Some(album_ref) = args.album_ref {
+            params["album_ref"] = album_ref.into();
+        }
+        return crate::music_actions::native(
+            state,
+            "hifi_play_ref",
+            action,
+            &args.zone_id,
+            "play_media",
+            params,
+        )
+        .await;
+    }
     let route = target.for_library();
 
     // `operation` starts as the constant `"play_ref"` -- matching
@@ -1212,7 +1322,7 @@ async fn play_ref_lms(
     target: crate::adapters::lms::LmsPlayTarget,
     title: String,
 ) -> Result<CallToolResult, CallToolError> {
-    use crate::adapters::lms::LmsPlayAction;
+    use crate::adapters::lms::{LmsDurableTarget, LmsPlayAction, LmsPlayTarget};
 
     let action_name = match validate_ref_action(args.action.as_deref(), LMS_REF_ACTIONS) {
         Ok(name) => name,
@@ -1229,6 +1339,31 @@ async fn play_ref_lms(
     };
     let mut env = env.param("action", action_name);
     env.operation = action_name.to_string();
+    if action_name == "next" {
+        let target = match target {
+            LmsPlayTarget::Library { kind, id } => LmsDurableTarget::Library { item: kind, id },
+            LmsPlayTarget::SavedPlaylist { id } => LmsDurableTarget::SavedPlaylist { id },
+            LmsPlayTarget::Favorite { url } => LmsDurableTarget::Favorite { url },
+            LmsPlayTarget::Url { url } => LmsDurableTarget::Url { url },
+            LmsPlayTarget::GlobalSearchItem { .. } => {
+                return env.refused(
+                    "This LMS result does not have a durable play-next target.",
+                    Refusal::invalid_parameter(
+                        "ref",
+                        &["a durable LMS search or collection ref"],
+                        "Search or browse for a playable item again.",
+                    ),
+                );
+            }
+        };
+        return lms_play_next(
+            state,
+            env,
+            "play_next_ref",
+            json!({"zone_id": args.zone_id, "target": target, "title": title}),
+        )
+        .await;
+    }
     let action = LmsPlayAction::parse(Some(action_name));
 
     // `Some(&title)`: this target was resolved from a ref minted earlier in
@@ -1251,6 +1386,25 @@ async fn play_ref_lms(
             Ok(play_success(state, env, message).await)
         }
         Err(e) => env.failed(format!("Play error: {}", e)),
+    }
+}
+
+async fn lms_play_next(
+    state: &AppState,
+    env: Envelope,
+    operation: &str,
+    params: serde_json::Value,
+) -> Result<CallToolResult, CallToolError> {
+    match state
+        .adapter_registry
+        .library_content("lms", operation, &params)
+        .await
+    {
+        Ok(mut result) => match result.get_mut("message").map(serde_json::Value::take) {
+            Some(serde_json::Value::String(message)) => Ok(play_success(state, env, message).await),
+            _ => env.failed("Play error: LMS did not report the inserted item"),
+        },
+        Err(error) => env.failed(format!("Play error: {error}")),
     }
 }
 

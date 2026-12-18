@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 #[mcp_tool(
     name = "hifi_music_details",
-    description = "Read HiPhi Cloud source facts with provenance and attribution for current music; requires Cloud pairing. The first read can be slow. Check identity and stale/partial results; never present ambiguous candidate facts as certain.",
+    description = "Paired HiPhi Cloud source facts with provenance and attribution; first read can be slow. Never present ambiguous candidate facts as certain.",
     read_only_hint = true,
     destructive_hint = false,
     open_world_hint = true

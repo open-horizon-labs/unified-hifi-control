@@ -10,6 +10,8 @@ Part of [HiPhi by Open Horizon Labs](https://hiphi.audio/), UHC is free for pers
 
 ## Choose how you listen
 
+- **[HiPhi DJ for Linux](companion/linux/README.md)** — Pin a room, ask for music, or build a mix from listening history. Connect to players directly or use your bridge.
+- **[HiPhi DJ for Android](INSTALL.md#android)** and **[iPhone and iPad](companion/apple_music_ios/README.md)** — Pin a room and control local players without a bridge. Choose an on-device language model for music requests or use Search without one.
 - **[HiPhi Dial](https://hiphi.audio/controllers.html#dial)** — Browse your library, start playback, and turn a physical knob for volume.
 - **[HiPhi Frame](https://hiphi.audio/controllers.html#frame)** — Put album art on a color e-paper display. Frame and Dial support BLE media remotes.
 - **[Roku](https://github.com/muness/roon-knob/tree/integration/v2.8.4/roku)** — Album artwork and music controls on your TV, installed through Roku developer mode.
@@ -278,11 +280,19 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 |------|-------------|
 | `hifi_zones` | List available zones (including Spotify Connect devices) |
 | `hifi_now_playing` | Get current track, artist, album, play state |
+| `hifi_listening_history` | Recall or group recent plays by room, provider, time, genre, artist, album or recording |
 | `hifi_control` | Play, pause, next, previous, volume control |
 | `hifi_search` | Search provider catalogs *(Roon, LMS, Spotify)* |
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
 | `hifi_play_ref` | Play or queue an exact search result |
-| `hifi_queue` | Read the current provider queue (including Roon); edit Music Assistant queues |
+| `hifi_queue` | Read and edit queues; move between rooms on Roon, LMS or Music Assistant, or copy and swap LMS queues |
+| `hifi_album` | Find editions, tracks, credits, reviews and descriptions |
+| `hifi_artist` | Read artist details, related performers and appearances |
+| `hifi_profiles` | List listener profiles |
+| `hifi_library` | Browse albums, tracks, tags and genres; check or add an album |
+| `hifi_favorites` | List favorite albums; inspect or change album and track favorites |
+| `hifi_listen_later` | List, save, mark played or remove albums |
+| `hifi_playlist` | Browse and edit regular playlists, preview and manage smart playlists |
 | `hifi_spotify` | Access Spotify playlists/liked tracks and create/edit playlists |
 | `hifi_status` | Overall bridge status |
 | `hifi_hqplayer_status` | HQPlayer Embedded status and pipeline |
@@ -292,9 +302,47 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 *Spotify is a controller for existing Spotify Connect devices, not a receiver. Spotify search, exact play/queue-add, queue read, playlists, liked tracks, repeat, and shuffle require the corresponding OAuth scopes. New Development Mode applications cannot use the removed categories, featured-playlists, or new-releases browse endpoints; UHC defaults to that mode. Existing Extended Quota applications can explicitly retain those legacy browse calls with `UHC_SPOTIFY_QUOTA_MODE=extended`. Spotify exposes no active-queue jump/reorder/remove/clear/transfer operations, and Transfer Playback selects one device rather than synchronizing a multiroom group. Transport controls work with all enabled adapters.*
 
-Roon queue reads return a fresh snapshot of up to 50 items using Roon's transport queue subscription. `truncated: true` means more items were omitted; `total` is then `null` because the subscription does not supply the full count. An empty queue returns an empty list; disconnection or timeout returns an error. Roon queue jump and mutations remain unavailable.
+### Extended music controls
 
-The MCP endpoint is unauthenticated like the rest of the bridge — see [Security and Network Exposure](#security-and-network-exposure).
+Call `hifi_capabilities` with `zone_id` from `hifi_zones`. A zone's `music_actions` lists live extensions to the provider baseline. When an extension disappears, refresh discovery before using its references. The HTTP mirrors accept the same typed fields as MCP: `POST /api/album`, `/api/artist`, `/api/profiles`, `/api/library`, `/api/favorites`, `/api/listen_later` and `/api/playlist`.
+
+For example, use `hifi_profiles` to select a listener. Pass `{"zone_id":"roon:office","mode":"catalog","profile_id":"listener","query":"Keith Jarrett"}` to `hifi_search` or `POST /api/search`. Copy an album's `item_ref` into `{"zone_id":"roon:office","action":"versions","ref":"…"}` for `hifi_album` or `POST /api/album`. To play an edition, use `hifi_play_ref` with `kind` set to `album_version`, its `ref`, the parent `album_ref`, `profile_id` and the same `zone_id`. `hifi_collections` browses streaming services. Use `hifi_now_playing` with `extended: true` for recording metadata and `hifi_music_details` for attributed HiPhi Cloud facts (requires pairing).
+
+For the optional native Roon connection, set `UHC_ROON_NATIVE_CORE_ID` to the paired Core ID and `UHC_ROON_NATIVE_HOST` to its LAN IP (TCP 9332). For non-UUID Core IDs supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits). **Settings → Capabilities → Allow native Roon writes** lets controllers edit playback and collections. It defaults off and takes effect without restarting. Standard extension controls remain available independently.
+
+The standard Roon extension can read up to 50 queue items and move playback, including the queue, between rooms. Pause the destination first. In the Library room picker, choose **Transfer**, or use `hifi_queue` with `{"action":"transfer","zone_id":"roon:office","target_zone_id":"roon:kitchen"}`. Replace both IDs with distinct zones from `hifi_zones`. An accepted transfer is not confirmation: check both rooms with `hifi_now_playing`. Do not retry a timed-out transfer blindly.
+
+For native Roon queue edits, use `queue_revision` with the matching `queue_ref` from a fresh read; `clear` keeps the current item. Refresh after a reconnect or concurrent edit.
+
+In the Library's room picker, **Move** takes the music to another room, **Copy** keeps the original queue, and **Swap** exchanges two queues. Use two separate, ungrouped LMS players on the same server. This does not join a sync group.
+
+For LMS, use `hifi_queue` or `POST /api/queue` with `zone_id`, `target_zone_id` and `action` (`transfer`, `copy` or `swap`). Read the **destination** with `action: "read"` before replacing music. If it isn't empty, confirm the replacement with the listener, then pass that read's `queue_ref` and `queue_revision`. A changed queue needs fresh confirmation. If a handoff is interrupted, inspect both rooms before taking further action.
+
+**The local MCP endpoint is unauthenticated by default.** Only expose it to people and clients you trust with playback and listening history. To require [controller authentication](docs/controller-auth.md), set `UHC_REQUIRE_CONTROLLER_AUTH=1`. See [Security and Network Exposure](#security-and-network-exposure).
+
+### Listening history
+
+Ask “What jazz did I play on Friday nights?” For example, call `hifi_listening_history` with:
+
+```json
+{"weekdays":["fri"],"start_time":"21:00","end_time":"02:00","timezone":"America/New_York","genre":"Jazz","group_by":"album"}
+```
+
+This includes Friday at 21:00 but excludes Saturday at 02:00. `start_date` and `end_date` are inclusive local dates (`YYYY-MM-DD`), anchored to the start of an overnight window. Time defaults to UTC. Add `zone_id` for one room or `provider` for one service. Omit `group_by` for newest plays first. `limit` caps returned rows (default 25, maximum 100), not the plays counted in a summary.
+
+UHC keeps up to 28 days of observations in memory across providers. Restarting clears them. Check `coverage` before interpreting an empty result. A play starts when UHC observes playback, not when it receives a command. Repeated status updates and pauses are not new plays. `observed_seconds` counts sampled playback, not time offline or a preference. Genre comes from the provider or an explicit, unambiguous current-item HiPhi Cloud details read; asking about history never contacts Cloud. Missing genres won't match a genre filter.
+
+Whole-home queries omit hidden zones and Apple Music. Specify the exact Apple Music owner zone for its history. An unfiltered owner read can also return `explicit_feedback` separately; it is not attributed to a play.
+
+#### Optional Roon profile backfill
+
+The regular Roon extension supplies live plays. Historical plays require a separate, unofficial read-only client, disabled by default. Enabling it makes the chosen profile's history available to local MCP clients. The export doesn't identify rooms: use `{"provider":"roon"}` **without** `zone_id` to include it. Unmatched profile plays have `zone_id: null`. Provider completion, where available, is not a rating. A read may omit unresolved tracks.
+
+1. On the bridge host, install Node.js 18 or newer and build [this revision of `roon-internal-api`](https://github.com/arthursoares/roon-api-reverse-engineering/tree/8311e7068ed2a5e2fe0ac71b3dd0b3b32b3c6ef9/roon-internal-api) with `npm install && npm run build` in that directory. Use a trusted installation; UHC runs its code with the bridge's permissions.
+2. Set `UHC_ROON_HISTORY_CORE_ID` to the paired extension Core ID, `UHC_ROON_HISTORY_HOST` to its private or loopback IP and `UHC_ROON_HISTORY_BROKER_ID` to its 32-hex-digit server broker ID. Verify all three refer to the same Core. Set `UHC_ROON_HISTORY_PROFILE_ID` to the owner's raw profile Sooid in hex, not a display name.
+3. Set `UHC_ROON_HISTORY_NODE` to the absolute Node executable path and `UHC_ROON_HISTORY_API_DIR` to the absolute `roon-internal-api` directory containing `dist/`. Set `UHC_ROON_HISTORY_ENABLED=1` and restart UHC. The Core must also be paired and connected through the extension.
+
+UHC requests up to 10,000 recent plays on connection and refreshes after 15 minutes. If the client or pairing is unavailable, live observations remain separate. To stop importing, remove `UHC_ROON_HISTORY_ENABLED` and restart.
 
 ### WebMCP (alpha)
 

@@ -216,9 +216,24 @@ pub struct AdapterSettings {
     pub mqtt: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilitySettings {
+    /// Absent in a settings update means leave the owner's choice unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_native_writes: Option<bool>,
+}
+
+impl CapabilitySettings {
+    pub fn roon_native_writes_enabled(&self) -> bool {
+        self.roon_native_writes.unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub adapters: AdapterSettings,
+    #[serde(default)]
+    pub capabilities: CapabilitySettings,
     #[serde(default)]
     pub hide_knobs_page: bool,
     #[serde(default)]
@@ -946,7 +961,7 @@ pub struct CollectionsRequest {
     pub offset: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct QueueRequest {
     pub zone_id: String,
     pub action: String,
@@ -956,6 +971,13 @@ pub struct QueueRequest {
     pub position: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_zone_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Both fields come from the destination read, only after confirmation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -973,8 +995,7 @@ pub async fn fetch_collections(
     post_json("/api/collections", req).await
 }
 
-/// `POST /api/queue`, for actions this UI drives without reading the queue
-/// contents back (transfer). The response body is ignored beyond outcome.
+/// `POST /api/queue` for destination reads and queue handoffs.
 pub async fn post_queue_action(req: &QueueRequest) -> Result<Envelope<serde_json::Value>, String> {
     post_json("/api/queue", req).await
 }
