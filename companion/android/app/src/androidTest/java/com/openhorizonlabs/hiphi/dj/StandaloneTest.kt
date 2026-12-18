@@ -89,6 +89,42 @@ class StandaloneTest {
         capture("models")
     }
 
+    @Test fun directNeedsATapAndFailureDoesNotPreventApproval() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
+        ui.runOnIdle { check(!dj.running && dj.config.length() == 0) }
+        // Only a loopback extension socket. No discovery, native listener or real Roon Server.
+        Studio(music = false, loopback = true).use { studio ->
+            try {
+                ui.runOnIdle {
+                    dj.connect(obj("roon" to true, "roonHost" to "127.0.0.1", "roonPort" to studio.port))
+                }
+                await { it.connection.str("direct") == "available" && !it.busy }
+                val useDirect = "Use direct while waiting for approval"
+                ui.onNodeWithText(useDirect).performScrollTo().performClick()
+                await { it.connection.str("direct") == "unavailable" && !it.busy }
+                ui.runOnIdle {
+                    assertTrue(dj.rooms.isEmpty())
+                    dj.open(Page.Players)
+                }
+                ui.onNodeWithText("Couldn’t connect directly to Studio Server.").assertExists()
+                ui.onNodeWithText("We recommend enabling HiPhi DJ (Android)", substring = true).assertExists()
+                ui.onNodeWithText("Request approval again").assertDoesNotExist()
+                ui.onNodeWithText("Stop direct connection").performScrollTo().performClick()
+                await { it.connection.str("direct") == "available" && !it.busy }
+                ui.onNodeWithText(useDirect).performScrollTo().assertIsEnabled()
+                ui.onNodeWithText("Request approval again").performScrollTo().performClick()
+                await { it.connection.str("state") == "connected" && it.rooms.any { r -> r.str("id") == "roon:studio-1" } }
+                ui.onNodeWithText(useDirect).assertDoesNotExist()
+                ui.onNodeWithText("Request approval again").assertDoesNotExist()
+                ui.onNodeWithText("Refresh rooms").assertExists()
+            } finally {
+                await { !it.busy }
+                ui.runOnIdle { dj.disconnect() }
+                await { !it.running && !it.busy && it.config.length() == 0 }
+            }
+        }
+    }
+
     @Test fun discoveryApprovalPinAndPause() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedLan") == "true")
         ui.waitForIdle()
@@ -298,7 +334,7 @@ class StandaloneTest {
 }
 
 /** An actual SOOD reply and WebSocket exchange. No substitute implementation of the player or JNI. */
-private class Studio(music: Boolean) : Closeable {
+private class Studio(music: Boolean, loopback: Boolean = false) : Closeable {
     val opening = if (music) "One More Time" to "Daft Punk" else "Spring" to "The Studio Trio"
     val rock = listOf(
         "Everlong" to "Foo Fighters", "The Pretender" to "Foo Fighters",
@@ -326,18 +362,20 @@ private class Studio(music: Boolean) : Closeable {
     val levels = LinkedBlockingQueue<String>()
     @Volatile var extension = ""
     private val registration = AtomicBoolean()
-    private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
-        .first { it is Inet4Address && it.isSiteLocalAddress }
-    private val socket = DatagramSocket(9003, address)
+    private val address = if (loopback) java.net.InetAddress.getByName("127.0.0.1")
+        else NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .first { it is Inet4Address && it.isSiteLocalAddress }
+    private val socket = if (loopback) null else DatagramSocket(9003, address)
     private val server = MockWebServer()
+    val port get() = server.port
     private val heartbeat = Timer("Studio ping", true)
-    private val responder: Thread
+    private val responder: Thread?
 
     init {
         // Registration, approval, then two automatic provider changes.
         repeat(4) { server.enqueue(MockResponse().withWebSocketUpgrade(Core())) }
         server.start(address, 0)
-        responder = thread(isDaemon = true) {
+        responder = if (socket == null) null else thread(isDaemon = true) {
             while (!socket.isClosed) {
                 val input = DatagramPacket(ByteArray(2048), 2048)
                 try { socket.receive(input) } catch (closed: SocketException) {
@@ -358,8 +396,8 @@ private class Studio(music: Boolean) : Closeable {
 
     override fun close() {
         heartbeat.cancel()
-        socket.close()
-        responder.join()
+        socket?.close()
+        responder?.join()
         server.shutdown()
     }
 

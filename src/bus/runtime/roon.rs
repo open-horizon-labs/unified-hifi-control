@@ -126,6 +126,17 @@ impl CommandGateway {
         request: Request,
         deadlines: CommandDeadlines,
     ) -> Result<Response> {
+        self.request_roon_at_epoch(aggregate, request, deadlines, None)
+            .await
+    }
+
+    pub(crate) async fn request_roon_at_epoch(
+        &self,
+        aggregate: &ZoneAggregator,
+        request: Request,
+        deadlines: CommandDeadlines,
+        expected: Option<u64>,
+    ) -> Result<Response> {
         ensure!(
             Instant::now() < deadlines.dispatch_by && deadlines.dispatch_by <= deadlines.confirm_by,
             "invalid or expired Roon request deadline"
@@ -141,6 +152,10 @@ impl CommandGateway {
         else {
             anyhow::bail!("native Roon session is not ready")
         };
+        ensure!(
+            expected.is_none_or(|e| e == epoch),
+            "native Roon session changed"
+        );
         ensure!(
             !is_write
                 || write_grant

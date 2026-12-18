@@ -143,7 +143,9 @@ fun Library(dj: DJSession) {
             if (!live() || askedProfiles != profileAttempt) return@LaunchedEffect
             profiles = found
             if (found.isEmpty()) profileFailure = "No profiles found. Check your profiles in Roon."
-            else if (found.size == 1 && found[0].str("id") != dj.listener) dj.selectListener(found[0].str("id"))
+            else if (found.size == 1 && found[0].str("id") != dj.listener && dj.connection.directRoon()?.optedIn != true) {
+                dj.selectListener(found[0].str("id"))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -284,7 +286,7 @@ fun Library(dj: DJSession) {
                     }
                     if (submitted.isEmpty() || query.trim() != submitted) Hint("Search by album, artist or track title.")
                 } else if (shelf == Shelf.Favorites) Section("Favorite albums")
-                if (status == "readOnly") Hint("Read-only. Reconnect to edit your Roon library.")
+                if (status == "readOnly") Hint("Favorites and Listen Later are read-only.")
             }
         }
         val showing = loaded && (shelf != Shelf.Catalog || query.trim() == submitted)
@@ -425,6 +427,10 @@ private fun ItemPanel(
     val ready = status == "ready"
     fun canWriteTarget() = isCurrent() && dj.libraryStatus == "ready" && dj.confirmation.isBlank()
     val writable = current && ready && !checking && !writing && !dj.busy && dj.confirmation.isBlank()
+    fun playbackAvailable() = dj.libraryStatus == "ready" ||
+        (dj.libraryStatus == "readOnly" && dj.connection.directRoon() == DirectRoon.Ready)
+    fun canPlay() = isCurrent() && playbackAvailable() && dj.confirmation.isBlank()
+    val playable = canPlay() && !checking && !writing && !dj.busy
 
     fun observe(shelf: Shelf, result: JSONObject) {
         if (shelf == Shelf.Favorites) {
@@ -497,15 +503,15 @@ private fun ItemPanel(
     }
 
     fun play(enqueue: Boolean) {
-        if (!writable || !canWriteTarget() || dj.busy) return
+        if (!playable || !canPlay() || dj.busy) return
         dj.command {
-            if (!canWriteTarget()) return@command
+            if (!canPlay()) return@command
             writing = true
             notice = ""
             alert = ""
             try {
                 dj.drain()
-                if (!canWriteTarget()) return@command
+                if (!canPlay()) return@command
                 dj.call("playCatalog", "room" to roomId, "profile" to profile, "id" to id, "enqueue" to enqueue)
                 if (isCurrent()) notice = if (enqueue) "Queued in $roomName." else "Playing in $roomName."
             } catch (e: CancellationException) {
@@ -528,11 +534,11 @@ private fun ItemPanel(
             Hint("The room or profile changed. Open this item again.")
             return@Column
         }
-        if (ready) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Button(onClick = { play(false) }, enabled = writable, modifier = Modifier.heightIn(min = reach)) {
+        if (playbackAvailable()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Button(onClick = { play(false) }, enabled = playable, modifier = Modifier.heightIn(min = reach)) {
                 Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(6.dp)); Text("Play now")
             }
-            OutlinedButton(onClick = { play(true) }, enabled = writable, modifier = Modifier.heightIn(min = reach)) {
+            OutlinedButton(onClick = { play(true) }, enabled = playable, modifier = Modifier.heightIn(min = reach)) {
                 Icon(Icons.AutoMirrored.Filled.PlaylistAdd, null); Spacer(Modifier.width(6.dp)); Text("Add to queue")
             }
         } else Hint("Reconnect to play music or edit this library.")

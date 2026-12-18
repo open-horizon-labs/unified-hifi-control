@@ -7,9 +7,30 @@ import os
 
 struct RoonConnection: Decodable, Equatable {
     enum State: String, Decodable { case connecting, authorizing, connected, offline }
+    struct DirectOption: Equatable {
+        enum Status: String, Decodable { case available, connecting, ready, unavailable }
+        let id: String
+        let status: Status
+        var optedIn: Bool { status != .available }
+    }
+
     let state: State
     let server: String?
     let `extension`: String?
+    private let directID: String?
+    private let direct: DirectOption.Status?
+
+    var directOption: DirectOption? {
+        guard state == .authorizing, let directID, !directID.isEmpty, let direct else { return nil }
+        return DirectOption(id: directID, status: direct)
+    }
+
+    var activeDirectID: String? {
+        guard let option = directOption, option.optedIn else { return nil }
+        return option.id
+    }
+
+    var waitingForRooms: Bool { state == .authorizing && directOption?.status != .ready }
 }
 
 struct RoonServer: Decodable, Identifiable {
@@ -297,7 +318,6 @@ final class LANPlayer: DJDiscoveryPlayer {
     private struct Response<T: Decodable>: Decodable { let data: T?; let error: String? }
     private struct Empty: Decodable { }
     private struct StartStatus: Decodable { let roonIssue: String? }
-    var catalogListener = ""
     private(set) var running = false
     private(set) var roonIssue: String?
     private(set) var discoveredRoonServer: RoonServer?
@@ -307,7 +327,7 @@ final class LANPlayer: DJDiscoveryPlayer {
         let queue: DispatchQueue
         switch request["op"] as? String {
         case "artwork", "details", "queue", "profiles", "albums", "catalog", "search", "discovery", "rooms", "libraryStatus", "history",
-             "hqpStatus", "hqpProfiles":
+             "roonConnection", "hqpStatus", "hqpProfiles":
             queue = Self.reads
         default: queue = Self.worker
         }
@@ -377,6 +397,16 @@ final class LANPlayer: DJDiscoveryPlayer {
         _ = try await call(["op": "retryRoonRegistration"], as: Empty.self)
     }
 
+    func useDirectRoon(directID: String, enabled: Bool, listener: String) async throws {
+        var request: [String: Any] = ["op": "useDirectRoon", "directID": directID, "enabled": enabled]
+        if enabled { request["listener"] = listener }
+        _ = try await call(request, as: Empty.self)
+    }
+
+    func directRoonListener(directID: String, listener: String) async throws {
+        _ = try await call(["op": "directRoonListener", "directID": directID, "listener": listener], as: Empty.self)
+    }
+
     func refreshRoon() async throws -> RoonRefresh {
         guard running else { return .offline }
         guard let status = try await call(["op": "refreshRoon"], as: RoonRefresh.self) else {
@@ -428,26 +458,12 @@ final class LANPlayer: DJDiscoveryPlayer {
 
     func search(_ query: String, in room: DJRoom) async throws -> [DJTrack] {
         try Task.checkCancellation()
-        let listener = catalogListener
-        if room.id.hasPrefix("roon:"), !listener.isEmpty {
-            let page = try await catalog(in: room, profile: listener, query: query)
-            try Task.checkCancellation()
-            guard listener == catalogListener else { throw DJError("The Roon profile changed. Choose the music again.") }
-            if page.items.contains(where: { $0.kind == "track" }) {
-                return page.items.map {
-                    DJTrack(id: "catalog:" + $0.id, title: $0.title, artist: $0.artist, album: $0.album, kind: $0.kind)
-                }
-            }
-        }
         return try await call(["op": "search", "room": room.id, "query": query], as: [DJTrack].self) ?? []
     }
 
     func play(_ track: DJTrack, in room: DJRoom, enqueue: Bool, matching: DJLineup?) async throws {
         try Task.checkCancellation()
-        let catalog = track.id.hasPrefix("catalog:")
-        try await sendSelection(in: room, profile: catalog ? catalogListener : nil,
-                                item: catalog ? String(track.id.dropFirst("catalog:".count)) : track.id,
-                                enqueue: enqueue, matching: matching)
+        try await sendSelection(in: room, profile: nil, item: track.id, enqueue: enqueue, matching: matching)
     }
 
     func control(_ action: DJAction, in room: DJRoom) async throws {

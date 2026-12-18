@@ -14,6 +14,51 @@ pub(super) async fn adjust(state: &AppState, zone: &Zone, steps: i32) -> Result<
     else {
         return Ok(Value::Null);
     };
+    let direct_epoch = if action == "volume_set" {
+        state.roon.direct_epoch().await
+    } else {
+        None
+    };
+    if let Some(epoch) = direct_epoch {
+        use crate::adapters::roon::native::{
+            playback::{Action, Output, OutputCommand},
+            Request,
+        };
+        use crate::bus::runtime::CommandDeadlines;
+        use tokio::time::{Duration, Instant};
+        let output_id = zone
+            .volume_control
+            .as_ref()
+            .and_then(|v| v.output_id.as_deref())
+            .and_then(|id| id.strip_prefix("roon:"))
+            .context("The Roon output changed.")?;
+        let now = Instant::now();
+        let reply = state
+            .reliable_commands
+            .as_ref()
+            .context("Roon is offline.")?
+            .request_roon_at_epoch(
+                &state.aggregator,
+                Request::Playback(Action::ControlOutput {
+                    output: Output {
+                        zone_id: zone.zone_id.clone(),
+                        output_id: output_id.into(),
+                    },
+                    command: OutputCommand::Volume(value),
+                }),
+                CommandDeadlines {
+                    dispatch_by: now + Duration::from_secs(2),
+                    confirm_by: now + Duration::from_secs(10),
+                },
+                Some(epoch),
+            )
+            .await?;
+        anyhow::ensure!(
+            reply.data["status"] == "confirmed",
+            "Roon did not confirm the new volume."
+        );
+        return Ok(Value::Null);
+    }
     payload(
         transport::handle_control(
             state,

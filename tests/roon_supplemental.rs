@@ -3,15 +3,13 @@
 #[allow(dead_code)]
 #[path = "mock_servers/roon_core.rs"]
 mod roon_core;
+#[path = "mock_servers/roon_native.rs"]
+mod roon_native;
 
 use std::{sync::Arc, time::Duration};
 
 use roon_core::FakeRoonCore;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::JoinHandle,
-};
+use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinHandle};
 use unified_hifi_control::{
     adapters::{
         roon::{
@@ -136,107 +134,13 @@ async fn eventually(expected: &str, mut condition: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("projection did not reach {expected}"));
 }
 
-// Independent remoting peer. Never implemented in terms of the adapter's encoder.
-async fn read_number(peer: &mut TcpStream) -> std::io::Result<u32> {
-    let mut n = 0;
-    loop {
-        let b = peer.read_u8().await?;
-        n = n << 7 | u32::from(b & 127);
-        if b < 128 {
-            return Ok(n);
-        }
-    }
-}
-
-async fn read_frame(peer: &mut TcpStream) -> std::io::Result<(u8, u8, Vec<u8>)> {
-    let header = peer.read_u8().await?;
-    let id = if header & 0xc0 != 0 {
-        read_number(peer).await? as u8
-    } else {
-        0
-    };
-    let len = read_number(peer).await? as usize;
-    assert!(len <= 8192);
-    let mut body = vec![0; len];
-    peer.read_exact(&mut body).await?;
-    Ok((header & 63, id, body))
-}
-
-fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
-    let mut body = vec![id, name.len() as u8];
-    body.extend_from_slice(name.as_bytes());
-    body.push(fields.len() as u8);
-    for &(member, kind) in fields {
-        body.push(member.len() as u8);
-        body.extend_from_slice(member.as_bytes());
-        body.push(kind);
-    }
-    assert!(body.len() < 128);
-    out.extend([7, body.len() as u8]);
-    out.extend(body);
-}
-
-async fn native_peer(mut peer: TcpStream) -> std::io::Result<()> {
-    let mut hello = [0; 38];
-    peer.read_exact(&mut hello).await?;
-    assert_eq!(&hello[..6], b"ROON\x01\x04");
-    assert_eq!(&hello[6..22], &[17; 16]);
-    peer.write_all(b"ROON\x01\x80").await?;
-    peer.read_exact(&mut hello[..6]).await?;
-    assert_eq!(&hello[..6], b"ROON\x01\x02");
-    peer.write_all(b"ROON\x01\x82").await?;
-    peer.write_all(&[5; 16]).await?;
-    let (cmd, rid, _) = read_frame(&mut peer).await?;
-    assert_eq!(cmd, 7);
-    peer.write_all(&[0xc0, rid, 0]).await?;
-    loop {
-        let (cmd, id, body) = read_frame(&mut peer).await?;
-        match cmd {
-            1 => peer.write_all(&[0xc0, id, 0]).await?,
-            2 => {
-                assert_eq!(hex::encode(body), "bcd36e8478a3e111b2725b4a6188709b");
-                let mut out = Vec::new();
-                define(&mut out, 2, "Library", &[]);
-                define(
-                    &mut out,
-                    3,
-                    "Profile",
-                    &[
-                        ("System.Sooid Profile::ProfileId", 4),
-                        ("string Profile::Name", 20),
-                        ("string Profile::ScrobblerToken", 20),
-                    ],
-                );
-                define(
-                    &mut out,
-                    4,
-                    "Zone",
-                    &[("System.Sooid Zone::ZoneId", 4), ("string Zone::Name", 20)],
-                );
-                out.extend([3, 3, 2, 2, 0]);
-                out.extend_from_slice(
-                    b"\x03\x11\x03\x03\x01\x02\x11\x22\x02\x03Sam\x03\x03key\x00",
-                );
-                out.extend_from_slice(b"\x03\x0c\x04\x04\x01\x01\xaf\x02\x04Desk\x00");
-                out.extend([0xc0, id, 2, 0, 2]);
-                peer.write_all(&out).await?;
-            }
-            _ => panic!("unexpected native command: {cmd}"),
-        }
-    }
-}
-
 async fn listen() -> (std::net::SocketAddr, JoinHandle<()>) {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();
     let peer = tokio::spawn(async move {
         for _ in 0..2 {
             let (stream, _) = socket.accept().await.unwrap();
-            let err = native_peer(stream).await.unwrap_err();
-            assert!(matches!(
-                err.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            ));
+            assert_eq!(roon_native::serve(stream).await, 0);
         }
     });
     (address, peer)

@@ -43,7 +43,7 @@ private const val VOLUME_READBACK_MS = 8_000L
 private val SECRET_KEYS = listOf("lmsPassword", "maToken", "hqpPassword")
 private val RESERVED = setOf(
     "start", "stop", "changes", "discoverRoon", "tools", "tool", "rooms",
-    "refreshRoon", "roonConnection", "libraryStatus", "retryRoonRegistration",
+    "refreshRoon", "roonConnection", "libraryStatus", "retryRoonRegistration", "useDirectRoon", "directRoonListener",
     "play", "control", "volume", "feedback", "clearJournal",
 )
 private val ROOM_WRITES = setOf("playCatalog", "hqpSet", "hqpLoad", "hqpControl", "hqpLink", "link")
@@ -407,6 +407,19 @@ class DJSession(app: Application) : AndroidViewModel(app) {
 
     fun selectListener(id: String) {
         if (id == listener || switching) return
+        val request = connection.directListenerRequest(id)
+        if (request == null) {
+            applyListener(id)
+        } else {
+            launchCommand(false) {
+                engine(request)
+                applyListener(id)
+                true
+            }
+        }
+    }
+
+    private fun applyListener(id: String) {
         director.reset()
         listener = id
         searchSeed = ""
@@ -523,14 +536,29 @@ class DJSession(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Bind the tap to the handshake shown on screen, never to a newer approval request. */
+    internal fun useDirectRoon(directID: String, enabled: Boolean) {
+        val direct = connection.directRoon() ?: return
+        if (!running || connection.str("directID") != directID || direct.optedIn == enabled) return
+        launchCommand(false) {
+            val request = obj("op" to "useDirectRoon", "directID" to directID, "enabled" to enabled)
+            if (enabled) request.put("listener", listener)
+            engine(request)
+            updateStatus()
+            true
+        }
+    }
+
     fun retryApproval(onComplete: (Boolean) -> Unit = {}) {
-        if (!running || connection.str("state") != "authorizing") return onComplete(false)
+        if (!running || connection.str("state") != "authorizing" || connection.directRoon()?.optedIn == true) {
+            return onComplete(false)
+        }
         launchCommand(false, onComplete) {
             engine(obj("op" to "retryRoonRegistration"))
             statusRevision++
             statusPending = false
             statusAgain = false
-            connection = JSONObject(connection.toString()).put("state", "connecting")
+            connection = obj("state" to "connecting")
             updateStatus()
             true
         }

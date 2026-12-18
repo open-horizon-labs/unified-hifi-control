@@ -117,13 +117,12 @@ impl Session {
 
     async fn read_pages(&mut self, oid: u64, q: &Query, offset: u32, limit: u32) -> Result<Value> {
         self.loaded(oid).await?;
-        if self
-            .graph
-            .get(oid)
-            .is_some_and(|o| o.field("Count").is_null())
-        {
-            self.settle(3000).await?;
-        }
+        // Zero counts are elided. Preserve the window for empty results,
+        // but release the shared command lane as soon as Count arrives.
+        self.settle_until(3000, |graph| {
+            graph.get(oid).is_none_or(|o| !o.field("Count").is_null())
+        })
+        .await?;
         let count = self
             .graph
             .get(oid)

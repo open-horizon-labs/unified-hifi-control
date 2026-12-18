@@ -182,6 +182,35 @@ import MusicKit
     #expect(try restored.configuration()["roonCoreID"] == nil)
 }
 
+@Test func directRoonFollowsThePendingRegistrationNotJustTheServerName() throws {
+    func pending(_ status: String, id: String) throws -> RoonConnection {
+        let json = #"{"state":"authorizing","server":"Studio","extension":"HiPhi DJ (iOS)","directID":"\#(id)","direct":"\#(status)"}"#
+        return try JSONDecoder().decode(RoonConnection.self, from: Data(json.utf8))
+    }
+
+    let first = try pending("available", id: "first:request")
+    #expect(first.waitingForRooms)
+    #expect(first.activeDirectID == nil)
+    for status in ["connecting", "unavailable"] {
+        let attempt = try pending(status, id: "first:request")
+        #expect(attempt.waitingForRooms)
+        #expect(attempt.activeDirectID == "first:request")
+    }
+    let ready = try pending("ready", id: "first:request")
+    #expect(!ready.waitingForRooms)
+    #expect(ready.activeDirectID == "first:request")
+
+    let approved = try JSONDecoder().decode(RoonConnection.self, from: Data(#"{"state":"connected"}"#.utf8))
+    #expect(!approved.waitingForRooms)
+    #expect(approved.directOption == nil)
+    let revoked = try pending("available", id: "next:request")
+    #expect(revoked != first)
+    #expect(revoked.waitingForRooms)
+    #expect(revoked.activeDirectID == nil)
+    #expect(revoked.directOption?.id == "next:request")
+    #expect(try pending("available", id: "").directOption == nil)
+}
+
 @Test func newRoonDiscoveryDoesNotSwitchAwayFromAKnownServerSilently() {
     let known = RoonServer(id: "home", name: "Home", host: "192.168.1.10", port: 9330)
     let other = RoonServer(id: "other", name: "Other", host: "192.168.1.11", port: 9330)

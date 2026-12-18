@@ -155,10 +155,18 @@ pub async fn handle_queue(
     // Explicit native input must not silently become a standard request (in
     // particular a guarded edit must never become an unguarded provider write).
     let lms_native = target == ZoneTarget::Lms;
+    #[cfg(feature = "standalone")]
+    let prefer_extension = target == ZoneTarget::Roon
+        && operation == "queue_read"
+        && state.roon.is_phone()
+        && !state.roon.phone_direct().await;
+    #[cfg(not(feature = "standalone"))]
+    let prefer_extension = false;
     let native = lms_native
         || paging
         || guarded
         || (target == ZoneTarget::Roon
+            && !prefer_extension
             && crate::music_actions::ready(state, &args.zone_id)
                 .await
                 .is_some());

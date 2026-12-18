@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 mod collection;
+mod direct;
 mod history;
 mod hqp;
 pub(crate) mod memory;
@@ -201,8 +202,7 @@ async fn queue_page(state: &crate::api::AppState, room: &str, offset: u32) -> Re
     let args = json!({"zone_id":room, "offset":offset});
     // Only native Roon and LMS have paged MCP reads. Use the same registered
     // adapter for the other two, without changing the public tool contract.
-    let extension =
-        room.starts_with("roon:") && crate::music_actions::ready(state, room).await.is_none();
+    let extension = room.starts_with("roon:") && !state.roon.phone_direct().await;
     let data = if extension || room.starts_with("musicassistant:") {
         let provider = if extension { "roon" } else { "musicassistant" };
         state
@@ -305,6 +305,9 @@ async fn discovery(
         matches!(ZoneTarget::classify(room), ZoneTarget::Roon),
         "Choose a Roon room."
     );
+    if state.roon.phone_direct().await {
+        return direct::discovery(state, room, offset).await;
+    }
     let page = state
         .adapter_registry
         .library_content(
@@ -392,6 +395,9 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
     // them to a subtitle. Use the same mintability rules and play-ref handler.
     let mut rows = Vec::new();
     match ZoneTarget::classify(room) {
+        ZoneTarget::Roon if state.roon.phone_direct().await => {
+            return direct::search(state, room, &query).await;
+        }
         ZoneTarget::Roon => {
             let pages = state
                 .adapter_registry
@@ -483,6 +489,10 @@ pub async fn companion_request(engine: &StandaloneEngine, request: Value) -> Res
         // A set nests several provider operations. Only pay for that large
         // future on a DJ request, not on every refresh, tap or artwork read.
         Some("cue") => Box::pin(performance::dispatch(engine, request)).await,
+        Some("useDirectRoon" | "directRoonListener") => {
+            engine.state().roon.direct_choice(request).await?;
+            Ok(json!({}))
+        }
         Some("journal" | "clearJournal" | "feedback" | "mix") => {
             ensure!(engine.journal_enabled, "Listening history is disabled.");
             memory::dispatch(engine, request).await
@@ -616,6 +626,9 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             if let Some(expected) = expected {
                 Box::pin(expected.check(engine, &room)).await?;
             }
+            if room.starts_with("roon:") && state.roon.phone_direct().await {
+                return direct::play(state, &room, &id, enqueue).await;
+            }
             let token = id
                 .strip_prefix(&room)
                 .and_then(|id| id.strip_prefix('|'))
@@ -647,7 +660,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                     ("seek", Some(seconds))
                 }
             };
-            payload(
+            let data = payload(
                 transport::handle_control(
                     state,
                     transport::HifiControlTool {
@@ -660,7 +673,12 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                     },
                 )
                 .await,
-            )
+            )?;
+            ensure!(
+                !matches!(data["status"].as_str(), Some("submitted" | "accepted")),
+                "Roon did not confirm the command. Check the room before trying again."
+            );
+            Ok(data)
         }
         Request::Link { room, device } => {
             let args = serde_json::from_value(

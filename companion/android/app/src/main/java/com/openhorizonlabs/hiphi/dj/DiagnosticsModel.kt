@@ -7,7 +7,12 @@ object DiagnosticsModel {
 
     fun connectionLabel(connection: JSONObject?): String = when (connection?.str("state")) {
         "connecting" -> "Connecting to Roon…"
-        "authorizing" -> "Waiting for approval in Roon"
+        "authorizing" -> when (connection.directRoon()) {
+            DirectRoon.Ready -> "Connected directly to Roon"
+            DirectRoon.Connecting -> "Connecting directly to Roon…"
+            DirectRoon.Unavailable -> "Direct connection unavailable. Waiting for approval in Roon"
+            else -> "Waiting for approval in Roon"
+        }
         "connected" -> "Connected to Roon"
         "offline" -> "Roon is offline"
         else -> "No Roon connection"

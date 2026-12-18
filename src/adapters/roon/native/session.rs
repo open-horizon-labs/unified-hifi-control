@@ -85,6 +85,25 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(feature = "standalone")]
+    pub(in crate::adapters::roon) async fn room_snapshot(
+        &mut self,
+    ) -> Result<HashMap<String, crate::bus::Zone>> {
+        // Transport and its referenced lists/objects can be sent in separate
+        // pushes. Keep the previous snapshot until the graph is coherent.
+        let deadline = Instant::now() + Duration::from_millis(WAIT_MS);
+        loop {
+            match self.direct_rooms() {
+                Ok(rooms) => return Ok(rooms),
+                Err(error) => {
+                    if !self.pump(deadline).await? {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) async fn wait_for<T>(
         &mut self,
         ms: u64,
@@ -108,9 +127,17 @@ impl Session {
         Ok(received)
     }
 
-    pub(super) async fn settle(&mut self, ms: u64) -> Result<()> {
+    pub(in crate::adapters::roon) async fn settle(&mut self, ms: u64) -> Result<()> {
+        self.settle_until(ms, |_| false).await
+    }
+
+    pub(super) async fn settle_until(
+        &mut self,
+        ms: u64,
+        done: impl Fn(&Graph) -> bool,
+    ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_millis(ms);
-        while Instant::now() < deadline && self.pump(deadline).await? {}
+        while !done(&self.graph) && Instant::now() < deadline && self.pump(deadline).await? {}
         Ok(())
     }
 

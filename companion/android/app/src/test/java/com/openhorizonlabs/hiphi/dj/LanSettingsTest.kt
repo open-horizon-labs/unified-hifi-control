@@ -290,6 +290,35 @@ class LanSettingsTest {
         assertEquals("", LanSettings.brokerFor("b", base))
     }
 
+    @Test fun aListenerChangeNeverStartsDirectAccess() {
+        val status = JSONObject("""{"state":"authorizing","direct":"available","directID":"current"}""")
+        assertNull(status.directListenerRequest("profile-a"))
+        for (state in listOf("connecting", "ready", "unavailable")) {
+            status.put("direct", state)
+            val request = requireNotNull(status.directListenerRequest("profile-a"))
+            assertEquals("directRoonListener", request.getString("op"))
+            assertEquals("current", request.getString("directID"))
+            assertEquals("profile-a", request.getString("listener"))
+            assertFalse(request.has("enabled"))
+        }
+        status.put("state", "connected")
+        assertNull(status.directListenerRequest("profile-a"))
+    }
+
+    @Test fun directAccessIsOnlyForThePendingServer() {
+        val status = JSONObject("""{"state":"authorizing","server":"Study","direct":"ready"}""")
+        assertNull(status.directRoon())
+        status.put("directID", "pending-1")
+        assertEquals(DirectRoon.Ready, status.directRoon())
+        assertEquals("Connected directly to Study.", LanSettings.roonHeadline(status, "DJ"))
+        assertEquals("Connected directly to Roon", DiagnosticsModel.connectionLabel(status))
+        status.put("state", "connected")
+        assertNull(status.directRoon())
+        assertEquals("Roon is connected to Study.", LanSettings.roonHeadline(status, "DJ"))
+        status.put("state", "authorizing").put("direct", "unknown")
+        assertNull(status.directRoon())
+    }
+
     @Test fun roonStatusText() {
         val authorizing = JSONObject("""{"state":"authorizing","server":"Study","extension":"HiPhi DJ (Android)"}""")
         assertEquals("HiPhi DJ (Android)", LanSettings.extensionName(authorizing))
