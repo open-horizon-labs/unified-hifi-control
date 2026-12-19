@@ -913,13 +913,16 @@ impl ZoneAggregator {
             .map(|s| s.listener.clone())
     }
 
-    #[cfg(feature = "standalone")]
-    pub(crate) async fn phone_direct_epoch(&self) -> Option<u64> {
-        let lease = self.phone_roon.borrow().as_ref()?.lease.clone();
-        match self.roon_supplemental().await {
-            Some(RoonSupplementalObservation::Ready { epoch, .. }) if !lease.is_cancelled() => {
-                Some(epoch)
-            }
+    /// Only a temporary session owns rooms. A paired worker adds capabilities
+    /// but never takes standard transport away from the extension.
+    pub(crate) async fn temporary_roon_epoch(&self) -> Option<u64> {
+        let state = self.state.read().await;
+        match &state.projection_entries.get(PROJECTION_KEY)?.1 {
+            ProjectionPayload::RoonSupplemental(Some(RoonSupplementalObservation::Ready {
+                temporary: true,
+                epoch,
+                ..
+            })) => Some(*epoch),
             _ => None,
         }
     }
@@ -935,7 +938,7 @@ impl ZoneAggregator {
         };
         let mut observation = observation.clone();
         if let Some(RoonSupplementalObservation::Ready { writes_enabled, .. }) = &mut observation {
-            *writes_enabled = self.roon_native_write_grant.borrow().is_some();
+            *writes_enabled &= self.roon_native_write_grant.borrow().is_some();
         }
         observation
     }

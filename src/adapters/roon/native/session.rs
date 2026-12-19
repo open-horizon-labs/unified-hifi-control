@@ -85,7 +85,6 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(feature = "standalone")]
     pub(in crate::adapters::roon) async fn room_snapshot(
         &mut self,
     ) -> Result<HashMap<String, crate::bus::Zone>> {

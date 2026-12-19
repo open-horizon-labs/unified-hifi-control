@@ -11,12 +11,12 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     time::Duration,
 };
 use tokio::{
-    sync::{watch, Mutex, Semaphore},
+    sync::{Mutex, Semaphore},
     task::JoinHandle,
     time::{timeout, timeout_at, Instant},
 };
@@ -38,6 +38,7 @@ pub enum RoonSupplementalObservation {
     Ready {
         core_id: String,
         epoch: u64,
+        temporary: bool,
         writes_enabled: bool,
     },
 }
@@ -102,87 +103,29 @@ impl NativeConfig {
     }
 }
 
-type Lease = Arc<CancellationToken>;
-#[derive(Default)]
-pub(super) struct Pairing {
-    channel: OnceLock<(String, watch::Sender<Option<Lease>>)>,
-}
-
-pub(super) struct Registration {
-    sender: watch::Sender<Option<Lease>>,
-    pin: String,
-    token: String,
-    shutdown: CancellationToken,
-    active: Option<Lease>,
-}
-impl Pairing {
-    pub(super) fn registered(
-        &self,
-        shutdown: &CancellationToken,
-        token: &str,
-    ) -> Option<Registration> {
-        let (pin, sender) = self.channel.get()?;
-        Some(Registration {
-            sender: sender.clone(),
-            pin: pin.clone(),
-            token: token.to_owned(),
-            shutdown: shutdown.clone(),
-            active: None,
-        })
-    }
-}
-impl Registration {
-    pub(super) fn pairing(&mut self, state: &roon_api::RoonState) {
-        if !history::paired(&self.pin, &self.token, state) {
-            self.revoke();
-        } else if self.active.is_none() {
-            let lease = Arc::new(self.shutdown.child_token());
-            self.active = Some(lease.clone());
-            if let Some(previous) = self.sender.send_replace(Some(lease)) {
-                previous.cancel();
-            }
-        }
-    }
-    fn revoke(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.cancel();
-            self.sender.send_if_modified(|value| {
-                if value.as_ref().is_some_and(|v| Arc::ptr_eq(v, &active)) {
-                    *value = None;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-}
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.revoke();
-    }
-}
+mod connection;
+pub(crate) use connection::Pairing;
+pub(super) use connection::Registration;
 
 pub(super) struct Worker {
     bridge: Arc<RoonRuntimeBridge>,
-    config: NativeConfig,
     lifecycle: Semaphore,
     run: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
 }
 impl Worker {
     pub(super) fn build(
         adapter: &RoonAdapter,
-        config: NativeConfig,
+        pin: Option<NativeConfig>,
+        enabled: bool,
+        server: bool,
     ) -> Option<Arc<dyn crate::adapters::Startable>> {
         let bridge = adapter.runtime_bridge.as_ref()?.clone();
         bridge
-            .supplemental
-            .channel
-            .set((config.core_id.clone(), watch::channel(None).0))
-            .ok()?;
+            .commands
+            .roon_connection
+            .initialize(pin, enabled, server)?;
         Some(Arc::new(Self {
             bridge,
-            config,
             lifecycle: Semaphore::new(1),
             run: Mutex::new(None),
         }))
@@ -194,22 +137,16 @@ impl Worker {
         }
         let mut changes = self
             .bridge
-            .supplemental
-            .channel
-            .get()
-            .context("native Roon pairing was not initialized")?
-            .1
-            .subscribe();
+            .commands
+            .roon_connection
+            .subscribe()
+            .context("native Roon pairing was not initialized")?;
         let bridge = self.bridge.clone();
-        let config = self.config.clone();
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
             while !stop.is_cancelled() {
-                let lease = changes
-                    .borrow_and_update()
-                    .clone()
-                    .filter(|l| !l.is_cancelled());
+                let lease = changes.borrow_and_update().active();
                 let Some(lease) = lease else {
                     let mut source = Publisher::new(&bridge);
                     if source
@@ -222,7 +159,7 @@ impl Worker {
                     tokio::select! { _=stop.cancelled()=>break, _=changes.changed()=>{} }
                     continue;
                 };
-                supervise(&bridge, &config, &lease, &stop, Access::Paired).await;
+                lease.run(&bridge, &stop).await;
             }
             if Publisher::new(&bridge).status(None).await.is_err() {
                 tracing::debug!("native Roon projection stopped before retirement");
@@ -249,10 +186,7 @@ crate::impl_startable!(Worker, "roon-supplemental");
 #[derive(Clone, Copy)]
 enum Access {
     Paired,
-    #[cfg(feature = "standalone")]
-    Temporary {
-        library: bool,
-    },
+    Temporary { library: bool },
 }
 
 impl Access {
@@ -262,20 +196,7 @@ impl Access {
         }
         match self {
             Self::Paired => true,
-            #[cfg(feature = "standalone")]
-            Self::Temporary { library } => {
-                use super::native::{playback::Action, Request};
-                library
-                    || matches!(
-                        request,
-                        Request::Playback(
-                            Action::Control { .. }
-                                | Action::ControlOutput { .. }
-                                | Action::Play { .. }
-                                | Action::EditQueue { .. }
-                        )
-                    )
-            }
+            Self::Temporary { library } => library || request.is_session_playback(),
         }
     }
 }
@@ -306,7 +227,6 @@ async fn supervise(
     let mut delay = Duration::from_secs(2);
     loop {
         let mut source = Publisher::new(bridge);
-        #[cfg(feature = "standalone")]
         if matches!(access, Access::Temporary { .. }) {
             source.rooms = Some(Default::default());
         }
@@ -317,7 +237,6 @@ async fn supervise(
             _ = lease.cancelled() => None,
             result = source.serve(config, lease, access) => Some(result),
         };
-        #[cfg(feature = "standalone")]
         if let Some(rooms) = source.rooms.as_mut() {
             rooms.retire(bridge).await;
         }
@@ -349,8 +268,7 @@ struct Publisher<'a> {
     bridge: &'a RoonRuntimeBridge,
     epoch: u64,
     sequence: u64,
-    #[cfg(feature = "standalone")]
-    rooms: Option<super::direct::Rooms>,
+    rooms: Option<Rooms>,
 }
 impl<'a> Publisher<'a> {
     fn new(bridge: &'a RoonRuntimeBridge) -> Self {
@@ -358,7 +276,6 @@ impl<'a> Publisher<'a> {
             bridge,
             epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             sequence: 0,
-            #[cfg(feature = "standalone")]
             rooms: None,
         }
     }
@@ -410,23 +327,26 @@ impl<'a> Publisher<'a> {
         )
         .await
         .context("native Roon connection timed out")??;
-        let mut requests = self.bridge.commands.register_roon_native(self.epoch)?;
-        #[cfg(feature = "standalone")]
+        let temporary = self.rooms.is_some();
+        let mut requests = self
+            .bridge
+            .commands
+            .register_roon_native(self.epoch, temporary.then(|| lease.clone()))?;
         if let Some(rooms) = self.rooms.as_mut() {
             rooms.update(self.bridge, &mut session).await?;
         }
         self.status(Some(RoonSupplementalObservation::Ready {
             core_id: config.core_id.clone(),
             epoch: self.epoch,
-            // Discovery overlays the owner's live policy; the session reports connectivity only.
-            writes_enabled: false,
+            temporary,
+            // Discovery further restricts this ceiling by the owner's live policy.
+            writes_enabled: !matches!(access, Access::Temporary { library: false }),
         }))
         .await?;
         loop {
             let work = tokio::select! {
                 result=session.idle()=>{
                     result?;
-                    #[cfg(feature = "standalone")]
                     if let Some(rooms) = self.rooms.as_mut() {
                         // Coalesce graph fragments, not a poll of the server.
                         session.settle(40).await?;
@@ -461,7 +381,6 @@ impl<'a> Publisher<'a> {
                     }
                 }
             };
-            #[cfg(feature = "standalone")]
             if let Some(rooms) = self.rooms.as_mut() {
                 rooms.update(self.bridge, &mut session).await?;
             }
@@ -470,6 +389,55 @@ impl<'a> Publisher<'a> {
             ))
             .await?;
             ensure!(!session.broken, "native Roon session interrupted");
+        }
+    }
+}
+
+/// Publish only changed rooms and withdraw exactly this session's projection
+/// before the approved extension takes ownership.
+#[derive(Default)]
+struct Rooms {
+    previous: std::collections::HashMap<String, super::BusZone>,
+}
+
+impl Rooms {
+    async fn update(&mut self, bridge: &RoonRuntimeBridge, session: &mut Session) -> Result<()> {
+        let next = session.room_snapshot().await?;
+        let missing = self
+            .previous
+            .keys()
+            .filter(|id| !next.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for (id, mut zone) in next {
+            if self.previous.get(&id) == Some(&zone) {
+                continue;
+            }
+            // Cancellation can arrive between submission and acknowledgement.
+            self.previous.insert(id, zone.clone());
+            zone.last_updated = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            bridge.publish_zone(zone).await?;
+        }
+        for id in missing {
+            bridge
+                .publish_removed(super::PrefixedZoneId::roon(id.clone()))
+                .await?;
+            self.previous.remove(&id);
+        }
+        Ok(())
+    }
+
+    async fn retire(&mut self, bridge: &RoonRuntimeBridge) {
+        for (id, _) in self.previous.drain() {
+            if let Err(error) = bridge
+                .publish_removed(super::PrefixedZoneId::roon(id))
+                .await
+            {
+                tracing::warn!(%error, "failed to retire direct Roon room");
+            }
         }
     }
 }

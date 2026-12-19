@@ -519,6 +519,7 @@ pub struct CommandGateway {
     inner: Arc<RuntimeState>,
     registry: EndpointRegistry,
     roon_native: Arc<Mutex<Option<roon::Route>>>,
+    pub(crate) roon_connection: Arc<crate::adapters::roon::supplemental::Pairing>,
 }
 
 impl CommandGateway {
@@ -848,6 +849,7 @@ pub fn build_runtime(
         inner: inner.clone(),
         registry,
         roon_native: Arc::default(),
+        roon_connection: Arc::default(),
     };
     RuntimeParts {
         commands,

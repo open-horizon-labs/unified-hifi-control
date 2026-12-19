@@ -62,6 +62,17 @@ pub enum Request {
 }
 
 impl Request {
+    /// Temporary playback never authorizes library mutations or queue edits.
+    pub(crate) fn is_session_playback(&self) -> bool {
+        use playback::Action;
+        matches!(
+            self,
+            Self::Playback(
+                Action::Control { .. } | Action::ControlOutput { .. } | Action::Play { .. }
+            )
+        )
+    }
+
     pub(crate) fn is_write(&self) -> bool {
         match self {
             Self::Inventory => false,

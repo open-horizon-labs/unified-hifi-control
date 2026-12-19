@@ -76,12 +76,27 @@ const FAMILIES: &[Family] = &[
     family!(lists),
 ];
 
-pub(crate) async fn ready(state: &AppState, zone: &str) -> Option<bool> {
+struct DirectAccess {
+    epoch: u64,
+    temporary: bool,
+    writes: bool,
+}
+
+async fn ready(state: &AppState, zone: &str) -> Option<DirectAccess> {
     if !zone.starts_with("roon:") || state.reliable_commands.is_none() {
         return None;
     }
     match state.aggregator.roon_supplemental().await {
-        Some(RoonSupplementalObservation::Ready { writes_enabled, .. }) => Some(writes_enabled),
+        Some(RoonSupplementalObservation::Ready {
+            epoch,
+            temporary,
+            writes_enabled,
+            ..
+        }) => Some(DirectAccess {
+            epoch,
+            temporary,
+            writes: writes_enabled,
+        }),
         _ => None,
     }
 }
@@ -146,12 +161,16 @@ pub(crate) async fn native_at_epoch(
             Refusal::invalid_parameter("action", &[], "Discover actions for this zone"),
         );
     };
-    let ready = ready(state, zone).await;
-    let Some((gateway, raw)) = state
+    let Some(((gateway, raw), access)) = state
         .reliable_commands
         .as_ref()
         .zip(zone.strip_prefix("roon:"))
-        .filter(|_| ready.is_some_and(|allowed| !write || allowed))
+        .zip(ready(state, zone).await)
+        .filter(|(_, access)| {
+            !write
+                || access.writes
+                || (access.temporary && matches!(tool, "hifi_control" | "hifi_play_ref"))
+        })
     else {
         let detail = "Action unavailable for this zone or disabled by its owner";
         return env.refused(
@@ -197,7 +216,12 @@ pub(crate) async fn native_at_epoch(
         confirm_by: now + Duration::from_secs(20),
     };
     match gateway
-        .request_roon_at_epoch(&state.aggregator, request, deadlines, epoch)
+        .request_roon_at_epoch(
+            &state.aggregator,
+            request,
+            deadlines,
+            Some(epoch.unwrap_or(access.epoch)),
+        )
         .await
         .and_then(|mut response| {
             references::publish(&mut response.data, zone)?;

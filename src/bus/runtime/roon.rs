@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Route {
     epoch: u64,
     sender: mpsc::Sender<NativeRoonWork>,
+    temporary_playback: Option<CancellationToken>,
 }
 
 pub(crate) struct NativeRoonWork {
@@ -108,13 +109,18 @@ impl CommandGateway {
     pub(crate) fn register_roon_native(
         &self,
         epoch: u64,
+        temporary_playback: Option<CancellationToken>,
     ) -> Result<mpsc::Receiver<NativeRoonWork>> {
         let mut route = lock(&self.roon_native);
         if route.as_ref().is_some_and(|r| !r.sender.is_closed()) {
             anyhow::bail!("native Roon session already registered");
         }
         let (sender, receiver) = mpsc::channel(16);
-        *route = Some(Route { epoch, sender });
+        *route = Some(Route {
+            epoch,
+            sender,
+            temporary_playback,
+        });
         Ok(receiver)
     }
 
@@ -142,13 +148,16 @@ impl CommandGateway {
             "invalid or expired Roon request deadline"
         );
         let is_write = request.is_write();
-        let write_grant = if is_write {
+        let mut write_grant = if is_write {
             aggregate.roon_native_write_grant()
         } else {
             None
         };
-        let Some(RoonSupplementalObservation::Ready { epoch, .. }) =
-            aggregate.roon_supplemental().await
+        let Some(RoonSupplementalObservation::Ready {
+            epoch,
+            writes_enabled,
+            ..
+        }) = aggregate.roon_supplemental().await
         else {
             anyhow::bail!("native Roon session is not ready")
         };
@@ -156,18 +165,30 @@ impl CommandGateway {
             expected.is_none_or(|e| e == epoch),
             "native Roon session changed"
         );
-        ensure!(
-            !is_write
-                || write_grant
-                    .as_ref()
-                    .is_some_and(|grant| !grant.is_cancelled()),
-            "native Roon writes are disabled by the owner"
-        );
-        let sender = lock(&self.roon_native)
-            .as_ref()
-            .filter(|r| r.epoch == epoch)
-            .map(|r| r.sender.clone())
-            .context("native Roon session changed")?;
+        let sender = {
+            let routes = lock(&self.roon_native);
+            let route = routes
+                .as_ref()
+                .filter(|r| r.epoch == epoch)
+                .context("native Roon session changed")?;
+            if is_write {
+                if request.is_session_playback() && route.temporary_playback.is_some() {
+                    write_grant.clone_from(&route.temporary_playback);
+                } else {
+                    ensure!(
+                        writes_enabled,
+                        "native Roon writes are disabled by the owner"
+                    );
+                }
+                ensure!(
+                    write_grant
+                        .as_ref()
+                        .is_some_and(|grant| !grant.is_cancelled()),
+                    "native Roon writes are disabled by the owner"
+                );
+            }
+            route.sender.clone()
+        };
         let permit = timeout_at(deadlines.dispatch_by, sender.reserve())
             .await
             .context("Roon admission timed out")?

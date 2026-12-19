@@ -29,6 +29,7 @@ pub mod library;
 pub mod listening_history;
 pub mod music_details;
 pub mod queue;
+pub mod roon_connection;
 pub mod spotify;
 pub mod status;
 pub mod transport;
@@ -59,6 +60,7 @@ pub use library::{HifiPlayRefTool, HifiPlayTool, HifiSearchTool};
 pub use listening_history::HifiListeningHistoryTool;
 pub use music_details::HifiMusicDetailsTool;
 pub use queue::HifiQueueTool;
+pub use roon_connection::HifiRoonConnectionTool;
 pub use spotify::HifiSpotifyTool;
 pub use status::HifiStatusTool;
 pub use transport::HifiControlTool;
@@ -112,6 +114,7 @@ tool_box!(
         HifiPlaylistTool,
         HifiProfilesTool,
         HifiZoneMetadataTool,
+        HifiRoonConnectionTool,
     ]
 );
 
@@ -152,6 +155,7 @@ pub fn static_name(name: &str) -> Option<&'static str> {
         "hifi_playlist" => "hifi_playlist",
         "hifi_profiles" => "hifi_profiles",
         zone_metadata::TOOL_NAME => zone_metadata::TOOL_NAME,
+        roon_connection::TOOL_NAME => roon_connection::TOOL_NAME,
         "hifi_collections" => "hifi_collections",
         "hifi_zone_group" => "hifi_zone_group",
         "hifi_hqplayer_outputs" => "hifi_hqplayer_outputs",
@@ -175,6 +179,7 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
         "hifi_hqplayer_status" | "hifi_hqplayer_profiles" => &["zone_id"],
         "hifi_now_playing" => &["zone_id", "extended"],
         zone_metadata::TOOL_NAME => &["zone_id", "action", "metadata"],
+        roon_connection::TOOL_NAME => &["action", "session_id"],
         "hifi_music_details" => &["zone_id", "language"],
         "hifi_album" => &[
             "zone_id",

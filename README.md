@@ -282,6 +282,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_now_playing` | Get current track, artist, album, play state |
 | `hifi_listening_history` | Recall or group recent plays by room, provider, time, genre, artist, album or recording |
 | `hifi_control` | Play, pause, next, previous, volume control |
+| `hifi_roon_connection` | Check, start or stop a permitted direct Roon connection on the server |
 | `hifi_search` | Search provider catalogs *(Roon, LMS, Spotify)* |
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
 | `hifi_play_ref` | Play or queue an exact search result |
@@ -308,11 +309,17 @@ Call `hifi_capabilities` with `zone_id` from `hifi_zones`. A zone's `music_actio
 
 For example, use `hifi_profiles` to select a listener. Pass `{"zone_id":"roon:office","mode":"catalog","profile_id":"listener","query":"Keith Jarrett"}` to `hifi_search` or `POST /api/search`. Copy an album's `item_ref` into `{"zone_id":"roon:office","action":"versions","ref":"…"}` for `hifi_album` or `POST /api/album`. To play an edition, use `hifi_play_ref` with `kind` set to `album_version`, its `ref`, the parent `album_ref`, `profile_id` and the same `zone_id`. `hifi_collections` browses streaming services. Use `hifi_now_playing` with `extended: true` for recording metadata and `hifi_music_details` for attributed HiPhi Cloud facts (requires pairing).
 
-For the optional native Roon connection, set `UHC_ROON_NATIVE_CORE_ID` to the paired Core ID and `UHC_ROON_NATIVE_HOST` to its LAN IP (TCP 9332). For non-UUID Core IDs supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits). **Settings → Capabilities → Allow native Roon writes** lets controllers edit playback and collections. It defaults off and takes effect without restarting. Standard extension controls remain available independently.
+In Roon, enable **Unified Hi-Fi Control** under **Settings → Extensions**. UHC uses the official extension for playback, volume, seek, repeat, shuffle, auto radio, ordinary queue reads and transfers, and standard search and browse. A failed command is never replayed on the other connection.
+
+For profiles, Favorites, Listen Later, catalog details and guarded queue edits, turn on **Allow direct Roon connection** in UHC Settings. This optional, unofficial connection uses the paired server without an IP address. **Allow native Roon writes** separately permits direct changes such as editing Favorites. Both permissions default off. Existing installations can still pin `UHC_ROON_NATIVE_CORE_ID` and `UHC_ROON_NATIVE_HOST` (LAN IP, TCP 9332); supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits) for non-UUID IDs. A pin enables direct access unless Settings explicitly disables it.
+
+Before approval, **Use direct while waiting** permits playback for this registration only, not library edits. Approval hands the rooms to the extension. **Stop direct connection** leaves the extension running.
+
+For automation, read `GET /roon/status` (`direct`) or `hifi_status` (`roon.direct`). Use `hifi_roon_connection` with `{"action":"status"}` first. Pass the returned `session_id` with `use_while_waiting` (only at the listener's request), `stop`, or `start` (resume a stopped paired connection). The same command goes in `POST /api/settings` as `{"capabilities":{"roon_connection":{"action":"stop","session_id":"…"}}}`. Commands never save preferences. To change permission, update `capabilities.roon_direct` or `capabilities.roon_native_writes` in the full settings document instead. MCP cannot grant either permission.
 
 The standard Roon extension can read up to 50 queue items and move playback, including the queue, between rooms. Pause the destination first. In the Library room picker, choose **Transfer**, or use `hifi_queue` with `{"action":"transfer","zone_id":"roon:office","target_zone_id":"roon:kitchen"}`. Replace both IDs with distinct zones from `hifi_zones`. An accepted transfer is not confirmation: check both rooms with `hifi_now_playing`. Do not retry a timed-out transfer blindly.
 
-For native Roon queue edits, use `queue_revision` with the matching `queue_ref` from a fresh read; `clear` keeps the current item. Refresh after a reconnect or concurrent edit.
+For direct Roon queue edits, request a page with `{"zone_id":"roon:office","action":"read","offset":0}`. Use its `queue_revision` with the matching `queue_ref`; `clear` keeps the current item. Refresh after a reconnect or concurrent edit.
 
 In the Library's room picker, **Move** takes the music to another room, **Copy** keeps the original queue, and **Swap** exchanges two queues. Use two separate, ungrouped LMS players on the same server. This does not join a sync group.
 

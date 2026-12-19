@@ -33,7 +33,7 @@ pub async fn status_payload(state: &AppState) -> serde_json::Value {
     let roon_status = state.roon.get_status().await;
     let hqp_status = state.hqplayer.get_status().await;
 
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "roon": {
             "connected": roon_status.connected,
             "core_name": roon_status.core_name,
@@ -42,7 +42,11 @@ pub async fn status_payload(state: &AppState) -> serde_json::Value {
             "connected": hqp_status.connected,
             "host": hqp_status.host,
         }
-    })
+    });
+    if let Some(direct) = crate::api::roon_connection::status(state).await {
+        payload["roon"]["direct"] = serde_json::json!(direct);
+    }
+    payload
 }
 
 pub async fn handle_status(state: &AppState) -> Result<CallToolResult, CallToolError> {

@@ -59,6 +59,10 @@ impl HifiMcpHandler {
             tools::static_name(&requested),
         ) {
             if !embedded_tool_enabled(&settings.adapters, name) {
+                if name == tools::roon_connection::TOOL_NAME {
+                    return Envelope::read(name, "unavailable")
+                        .failed("Direct Roon control is unavailable through embedded MCP.");
+                }
                 let detail = "This player adapter is disabled in Local network settings.";
                 return Envelope::read(name, "unavailable").refused(
                     detail,
@@ -135,6 +139,9 @@ impl HifiMcpHandler {
             HifiTools::HifiSearchTool(args) => tools::library::handle_search(state, args).await,
             HifiTools::HifiPlayTool(args) => tools::library::handle_play(state, args).await,
             HifiTools::HifiStatusTool(_) => tools::status::handle_status(state).await,
+            HifiTools::HifiRoonConnectionTool(args) => {
+                tools::roon_connection::handle_roon_connection(state, args).await
+            }
             HifiTools::HifiHqplayerStatusTool(args) => {
                 tools::hqplayer::handle_status(state, args).await
             }
@@ -172,15 +179,27 @@ impl HifiMcpHandler {
     }
 }
 
-// The server's advertised tools and request semantics are unchanged. In a standalone
-// session a disabled adapter is unavailable even to a caller retaining an old tool list.
+// A standalone session excludes server-only commands and disabled adapters,
+// even for callers retaining an old tool list.
 fn embedded_tool_enabled(adapters: &AdapterSettings, name: &str) -> bool {
     match name {
+        tools::roon_connection::TOOL_NAME => false,
         "hifi_devices" => adapters.devices,
         "hifi_spotify" => adapters.spotify,
         "hifi_apple_music" => adapters.applemusic,
         _ => adapters.hqplayer || !name.starts_with("hifi_hqplayer"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_roon_playback_does_not_grant_server_connection_control() {
+    let adapters = AdapterSettings {
+        roon: true,
+        hqplayer: true,
+        ..Default::default()
+    };
+    assert!(!embedded_tool_enabled(&adapters, "hifi_roon_connection"));
 }
 
 #[async_trait]

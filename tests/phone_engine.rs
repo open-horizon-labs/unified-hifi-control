@@ -16,11 +16,18 @@ use unified_hifi_control::adapters::roon::{PHONE_EXTENSION_ID, PHONE_EXTENSION_N
 use unified_hifi_control::phone::{companion_request, dispatch, Request};
 use unified_hifi_control::standalone::{StandaloneConfig, StandaloneEngine};
 
-#[tokio::test]
-async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_pinned_room() {
+// Both engines resolve their pairing file from the process environment.
+fn isolate_config_dir() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     std::env::set_var("CONFIG_DIR", directory.path());
     std::env::set_var("UHC_CONFIG_DIR", directory.path());
+    directory
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_pinned_room() {
+    let _directory = isolate_config_dir();
     let mut library = roon_core::FakeLibrary::standard();
     let mut movements: Vec<_> = (1..=512)
         .map(|n| {
@@ -111,11 +118,10 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     let engine = StandaloneEngine::start(settings).await.unwrap();
     let registrations = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let sent = core
-                .requests_named("com.roonlabs.registry:1/register")
-                .await;
-            if !sent.is_empty() {
-                break sent;
+            if core.registration_held().await {
+                break core
+                    .requests_named("com.roonlabs.registry:1/register")
+                    .await;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -685,7 +691,9 @@ async fn check_reconnect(core: &FakeRoonCore) {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn direct_choice_only_belongs_to_the_pending_server() {
+    let _directory = isolate_config_dir();
     let core = FakeRoonCore::start().await;
     let _hold = core.hold_registration().await;
     let config: StandaloneConfig = serde_json::from_value(json!({
@@ -698,7 +706,12 @@ async fn direct_choice_only_belongs_to_the_pending_server() {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let status = dispatch(&engine, Request::RoonConnection).await.unwrap();
-                if status["state"] == "authorizing" && status["directID"] != previous {
+                // Discovery can reach the phone before register reaches the Core.
+                // Don't replace the first approval gate while it's still unclaimed.
+                if status["state"] == "authorizing"
+                    && status["directID"] != previous
+                    && core.registration_held().await
+                {
                     assert_eq!(status["direct"], "available");
                     break status["directID"].as_str().unwrap().to_owned();
                 }
@@ -706,7 +719,7 @@ async fn direct_choice_only_belongs_to_the_pending_server() {
             }
         })
         .await
-        .unwrap()
+        .expect("the Core should hold a new registration with a fresh direct choice")
     };
     let first = waiting("").await;
     let _new_hold = core.hold_registration().await;

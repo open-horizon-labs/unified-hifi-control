@@ -9,9 +9,9 @@ use crate::app::api::{
     HiphiEnrollmentHandoff, HiphiInitiateRequest, HiphiInitiateResponse, HiphiPrepareResponse,
     HqpStatus, LmsConfig, ManagedZone, ManagedZonesResponse, MoveDirection, MqttConfigureRequest,
     MqttStatusResponse, MusicAssistantConfigureRequest, MusicAssistantStatusResponse,
-    ProviderAuthResponse, ProviderOAuthStart, RoonStatus, SpotifyAccountResponse,
-    SpotifyConfigureRequest, SpotifyConfigureResponse, ZoneNameRequest, ZoneOrderRequest,
-    ZoneVisibilityRequest, ZonesResponse,
+    ProviderAuthResponse, ProviderOAuthStart, RoonConnectionCommand, RoonStatus,
+    SpotifyAccountResponse, SpotifyConfigureRequest, SpotifyConfigureResponse, ZoneNameRequest,
+    ZoneOrderRequest, ZoneVisibilityRequest, ZonesResponse,
 };
 use crate::app::components::{ErrorAlert, Layout};
 use crate::app::settings_context::{initial_app_settings, use_settings};
@@ -360,6 +360,7 @@ enum ProviderActionState {
 enum SettingsToggle {
     Adapter(AdapterToggle, bool),
     HideKnobs(bool),
+    RoonDirect(bool),
     RoonNativeWrites(bool),
 }
 
@@ -378,8 +379,8 @@ enum AdapterToggle {
 }
 
 fn settings_with_toggle(mut settings: AppSettings, toggle: SettingsToggle) -> AppSettings {
-    // Don't let an unrelated switch post a possibly stale authorization.
-    settings.capabilities.roon_native_writes = None;
+    // Never replay a session command or a stale permission from the snapshot.
+    settings.capabilities = Default::default();
     match toggle {
         SettingsToggle::Adapter(AdapterToggle::Roon, enabled) => settings.adapters.roon = enabled,
         SettingsToggle::Adapter(AdapterToggle::Lms, enabled) => settings.adapters.lms = enabled,
@@ -405,6 +406,7 @@ fn settings_with_toggle(mut settings: AppSettings, toggle: SettingsToggle) -> Ap
         }
         SettingsToggle::Adapter(AdapterToggle::Mqtt, enabled) => settings.adapters.mqtt = enabled,
         SettingsToggle::HideKnobs(enabled) => settings.hide_knobs_page = !enabled,
+        SettingsToggle::RoonDirect(enabled) => settings.capabilities.roon_direct = Some(enabled),
         SettingsToggle::RoonNativeWrites(enabled) => {
             settings.capabilities.roon_native_writes = Some(enabled);
         }
@@ -434,14 +436,12 @@ fn show_settings_save_error(error: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 fn show_settings_save_error(_error: &str) {}
 
-fn persist_settings_then_reload(requested: AppSettings) {
+fn persist_settings_then_reload(requested: impl serde::Serialize + 'static) {
     spawn(async move {
-        let result = crate::app::api::post_json::<AppSettings, serde_json::Value>(
-            "/api/settings",
-            &requested,
-        )
-        .await
-        .and_then(|response| settings_write_error(&response).map_or(Ok(()), Err));
+        let result =
+            crate::app::api::post_json::<_, serde_json::Value>("/api/settings", &requested)
+                .await
+                .and_then(|response| settings_write_error(&response).map_or(Ok(()), Err));
 
         if let Err(error) = result {
             show_settings_save_error(&error);
@@ -479,12 +479,189 @@ fn FeatureToggle(
                 "Enable receiver and amplifier control" => "adapters.devices",
                 "Enable MQTT/Home Assistant" => "adapters.mqtt",
                 "Show Controllers page" => "hide_knobs_page",
+                "Allow direct Roon connection" => "capabilities.roon_direct",
                 "Allow native Roon writes" => "capabilities.roon_native_writes",
                 _ => "",
             },
             onclick: move |event| onclick.call(event),
             span { class: "feature-toggle__knob", aria_hidden: "true" }
             span { class: "sr-only", "{label}" }
+        }
+    }
+}
+
+struct RoonAction {
+    label: &'static str,
+    command: RoonConnectionCommand,
+}
+
+// A command must not replace settings changed by another controller.
+fn roon_command_request(command: &RoonConnectionCommand) -> serde_json::Value {
+    serde_json::json!({"capabilities": {"roon_connection": command}})
+}
+
+fn roon_action(status: &RoonStatus) -> Option<RoonAction> {
+    let direct = status.direct.as_ref()?;
+    let session_id = direct.session_id.as_deref().filter(|id| !id.is_empty())?;
+    let (action, label) = match direct.state.as_str() {
+        "available" if !status.connected && !direct.temporary => {
+            ("use_while_waiting", "Use direct while waiting")
+        }
+        "stopped" if status.connected && !direct.temporary => ("start", "Resume direct connection"),
+        "connecting" | "ready" | "unavailable" => ("stop", "Stop direct connection"),
+        _ => return None,
+    };
+    Some(RoonAction {
+        label,
+        command: RoonConnectionCommand {
+            action: action.into(),
+            session_id: session_id.into(),
+        },
+    })
+}
+
+#[component]
+fn RoonCapabilities(
+    enabled: bool,
+    direct_allowed: bool,
+    writes_allowed: bool,
+    loaded: bool,
+    settings_failed: bool,
+    status: Resource<Option<RoonStatus>>,
+    on_toggle: EventHandler<SettingsToggle>,
+) -> Element {
+    let mut saving = use_signal(|| false);
+    let disabled = !loaded || saving();
+    let result = status.read();
+    let current = result.as_ref().and_then(Option::as_ref);
+    let direct = current.and_then(|s| s.direct.as_ref());
+    let action = if enabled && direct_allowed && loaded {
+        current.and_then(roon_action)
+    } else {
+        None
+    };
+
+    rsx! {
+        section { class: "mb-8", aria_labelledby: "capabilities-heading",
+            h2 { id: "capabilities-heading", class: "mb-4 text-xl font-semibold", "Capabilities" }
+            div { class: "card p-4 sm:p-6 space-y-5",
+                div {
+                    h3 { class: "font-semibold", "Official Roon extension" }
+                    p { class: "mt-1 text-sm text-secondary break-words", role: "status",
+                        if settings_failed {
+                            "UHC couldn’t load your Roon permissions. "
+                            button {
+                                r#type: "button",
+                                class: "underline",
+                                onclick: move |_| reload_settings_page(),
+                                "Reload settings"
+                            }
+                        } else if !enabled {
+                            "Turn on Roon in Features to connect."
+                        } else if !loaded || result.is_none() {
+                            "Checking the extension…"
+                        } else if let Some(status) = current {
+                            if status.connected {
+                                span { class: "status-ok",
+                                    if let Some(name) = &status.core_name {
+                                        "Connected to {name}. "
+                                    } else {
+                                        "Connected. "
+                                    }
+                                }
+                                "UHC uses the extension for every action it supports."
+                            } else {
+                                "In Roon, open Settings → Extensions and enable "
+                                strong { "Unified Hi-Fi Control" }
+                                ". UHC switches to the extension automatically after approval."
+                            }
+                        } else {
+                            "UHC couldn’t check the Roon connection. Retrying automatically."
+                        }
+                    }
+                }
+
+                div { class: "border-t border-default pt-5 flex items-start gap-4",
+                    FeatureToggle {
+                        label: "Allow direct Roon connection",
+                        enabled: direct_allowed,
+                        disabled,
+                        onclick: move |_| {
+                            saving.set(true);
+                            on_toggle.call(SettingsToggle::RoonDirect(!direct_allowed));
+                        }
+                    }
+                    div { class: "min-w-0",
+                        p { class: "font-medium", "Allow direct Roon connection" }
+                        p { class: "text-secondary text-sm",
+                            "Let UHC connect directly to your paired Roon Server for actions the extension doesn’t support. This connection uses an unofficial interface."
+                        }
+                        if enabled && direct_allowed {
+                            if let Some(direct) = direct {
+                                div { class: "mt-2 text-sm break-words", role: "status",
+                                    if let Some(server) = &direct.server {
+                                        strong { "{server}: " }
+                                    }
+                                    match direct.state.as_str() {
+                                        "disabled" => rsx! { "Direct connection is off." },
+                                        "waiting" => rsx! { "Looking for a Roon Server…" },
+                                        "available" => rsx! { "Waiting for extension approval. You can allow playback for this session only, without library edits." },
+                                        "connecting" => rsx! { "Connecting directly…" },
+                                        "ready" => rsx! { span { class: "status-ok", "Direct connection ready." } },
+                                        "unavailable" => rsx! { "Can’t connect directly. UHC will retry automatically." },
+                                        "stopped" => rsx! { "Direct connection stopped." },
+                                        "unsupported" => rsx! { "UHC can’t verify this server for a direct connection. Use the extension instead." },
+                                        _ => rsx! { "Direct connection status unknown." },
+                                    }
+                                    if direct.temporary {
+                                        " This session allows playback only and ends when you approve the extension."
+                                    } else if direct.state == "ready" {
+                                        if direct.writes_enabled {
+                                            " Library edits are enabled."
+                                        } else {
+                                            " Library edits are off."
+                                        }
+                                    }
+                                }
+                            } else if current.is_some() {
+                                p { class: "mt-2 text-sm text-secondary", "Direct connection status unavailable." }
+                            }
+                            if let Some(RoonAction { label, command }) = action {
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-outline mt-3 disabled:opacity-50",
+                                    disabled,
+                                    onclick: move |_| {
+                                        if !*saving.peek() {
+                                            saving.set(true);
+                                            persist_settings_then_reload(roon_command_request(&command));
+                                        }
+                                    },
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "border-t border-default pt-5 flex items-start gap-4",
+                    FeatureToggle {
+                        label: "Allow native Roon writes",
+                        enabled: writes_allowed,
+                        disabled,
+                        onclick: move |_| {
+                            saving.set(true);
+                            on_toggle.call(SettingsToggle::RoonNativeWrites(!writes_allowed));
+                        }
+                    }
+                    div {
+                        p { class: "font-medium", "Allow native Roon writes" }
+                        p { class: "text-secondary text-sm",
+                            "Let authorized controllers edit your library and queue over the paired direct connection. This permission never applies while waiting for approval."
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -878,6 +1055,7 @@ pub fn Settings() -> Element {
     let mut musicassistant_enabled = use_signal(|| initial_settings.adapters.musicassistant);
     let mut devices_enabled = use_signal(|| initial_settings.adapters.devices);
     let mut mqtt_enabled = use_signal(|| initial_settings.adapters.mqtt);
+    let mut roon_direct = use_signal(|| initial_settings.capabilities.roon_direct.unwrap_or(false));
     let mut roon_native_writes =
         use_signal(|| initial_settings.capabilities.roon_native_writes_enabled());
 
@@ -977,6 +1155,7 @@ pub fn Settings() -> Element {
             musicassistant_enabled.set(s.adapters.musicassistant);
             devices_enabled.set(s.adapters.devices);
             mqtt_enabled.set(s.adapters.mqtt);
+            roon_direct.set(s.capabilities.roon_direct.unwrap_or(false));
             roon_native_writes.set(s.capabilities.roon_native_writes_enabled());
             hide_knobs.set(s.hide_knobs_page);
             confirmed_settings.set(Some(s.clone()));
@@ -1173,6 +1352,18 @@ pub fn Settings() -> Element {
         crate::app::api::fetch_json::<RoonStatus>("/roon/status")
             .await
             .ok()
+    });
+    // Approval, automatic handoff and commands from another controller need
+    // not produce a discovery event. Don't interrupt an outstanding read.
+    use_future(move || async move {
+        loop {
+            dioxus_sdk_time::sleep(std::time::Duration::from_secs(5)).await;
+            if *roon_enabled.peek()
+                && matches!(*roon_status.state().peek(), UseResourceState::Ready)
+            {
+                roon_status.restart();
+            }
+        }
     });
     let mut openhome_status = use_resource(|| async {
         crate::app::api::fetch_json::<OpenHomeStatus>("/openhome/status")
@@ -1564,7 +1755,7 @@ pub fn Settings() -> Element {
         persist_settings_then_reload(settings_with_toggle(settings, toggle));
     };
 
-    let roon_st = roon_status.read().clone().flatten();
+    let roon_st = roon_status.read();
     let openhome_st = openhome_status.read().clone().flatten();
     let upnp_st = upnp_status.read().clone().flatten();
     let lms_cfg = lms_config.read().clone().flatten();
@@ -1755,18 +1946,31 @@ pub fn Settings() -> Element {
                                 td { class: "py-2 px-3", "Roon" }
                                 td { class: "py-2 px-3",
                                     if roon_enabled() {
-                                        if let Some(ref status) = roon_st {
+                                        if let Some(Some(status)) = roon_st.as_ref() {
                                             if status.connected {
-                                                if let Some(ref name) = status.core_name {
-                                                    span { class: "status-ok", "✓ {name}" }
-                                                } else {
-                                                    span { class: "status-ok", "✓ Core" }
+                                                span { class: "status-ok",
+                                                    if let Some(name) = &status.core_name {
+                                                        "Extension: {name}"
+                                                    } else {
+                                                        "Extension connected"
+                                                    }
                                                 }
                                             } else {
-                                                span { class: "status-err", "✗ Not connected" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "text-secondary underline",
+                                                    onclick: move |_| scroll_to_element("capabilities-heading"),
+                                                    if status.direct.as_ref().is_some_and(|d| d.temporary && d.state == "ready") {
+                                                        "Direct playback · approve extension"
+                                                    } else {
+                                                        "Set up the Roon extension"
+                                                    }
+                                                }
                                             }
+                                        } else if roon_st.is_none() {
+                                            "Checking…"
                                         } else {
-                                            "..."
+                                            "Retrying…"
                                         }
                                     } else {
                                         span { class: "text-muted", "-" }
@@ -2117,26 +2321,14 @@ pub fn Settings() -> Element {
                 }
             }
 
-            section {
-                class: "mb-8",
-                aria_labelledby: "capabilities-heading",
-                h2 { id: "capabilities-heading", class: "mb-4 text-xl font-semibold", "Capabilities" }
-                div { class: "card flex items-start gap-4 p-4 sm:p-6",
-                    FeatureToggle {
-                        label: "Allow native Roon writes",
-                        enabled: roon_native_writes(),
-                        disabled: confirmed_settings.read().is_none(),
-                        onclick: move |_| {
-                            toggle_setting(SettingsToggle::RoonNativeWrites(!roon_native_writes()));
-                        }
-                    }
-                    div {
-                        p { class: "font-medium", "Allow native Roon writes" }
-                        p { class: "text-muted text-sm",
-                            "Lets authorized controllers change playback and collections through a paired native Roon connection. Standard Roon controls are unaffected."
-                        }
-                    }
-                }
+            RoonCapabilities {
+                enabled: roon_enabled(),
+                direct_allowed: roon_direct(),
+                writes_allowed: roon_native_writes(),
+                loaded: confirmed_settings.read().is_some(),
+                settings_failed: matches!(settings.read().as_ref(), Some(None)),
+                status: roon_status,
+                on_toggle: toggle_setting,
             }
 
             div { id: "streaming-providers-anchor",
@@ -3713,17 +3905,74 @@ mod tests {
     }
 
     #[test]
-    fn only_the_native_write_switch_submits_write_authorization() {
+    fn switches_never_replay_roon_commands_or_change_unrelated_permissions() {
         let mut settings = settings_fixture();
-        settings.capabilities.roon_native_writes = Some(true);
+        settings.capabilities = serde_json::from_value(serde_json::json!({
+            "roon_native_writes": true,
+            "roon_direct": true,
+            "roon_connection": {"action": "use_while_waiting", "session_id": "stale"}
+        }))
+        .unwrap();
 
-        let other = settings_with_toggle(settings.clone(), SettingsToggle::HideKnobs(false));
-        let body = serde_json::to_value(other).unwrap();
-        assert!(body["capabilities"].get("roon_native_writes").is_none());
+        for (toggle, expected) in [
+            (SettingsToggle::HideKnobs(false), serde_json::json!({})),
+            (
+                SettingsToggle::RoonDirect(false),
+                serde_json::json!({"roon_direct": false}),
+            ),
+            (
+                SettingsToggle::RoonNativeWrites(false),
+                serde_json::json!({"roon_native_writes": false}),
+            ),
+        ] {
+            let updated = settings_with_toggle(settings.clone(), toggle);
+            assert_eq!(
+                serde_json::to_value(updated).unwrap()["capabilities"],
+                expected
+            );
+        }
+    }
 
-        let revoke = settings_with_toggle(settings, SettingsToggle::RoonNativeWrites(false));
-        let body = serde_json::to_value(revoke).unwrap();
-        assert_eq!(body["capabilities"]["roon_native_writes"], false);
+    #[test]
+    fn roon_action_is_bound_to_the_displayed_registration_and_never_posts_settings() {
+        let mut status: super::RoonStatus = serde_json::from_value(serde_json::json!({
+            "connected": false,
+            "direct": {"state": "available", "server": "Studio", "session_id": "first",
+                       "temporary": false, "writes_enabled": false}
+        }))
+        .unwrap();
+        let action = super::roon_action(&status).unwrap();
+        status.connected = true;
+        assert!(super::roon_action(&status).is_none());
+        status.direct.as_mut().unwrap().session_id = Some("second".into());
+        status.direct.as_mut().unwrap().state = "stopped".into();
+        assert_eq!(super::roon_action(&status).unwrap().command.action, "start");
+        assert_eq!(
+            super::roon_command_request(&action.command),
+            serde_json::json!({"capabilities": {"roon_connection": {
+                "action": "use_while_waiting", "session_id": "first"
+            }}})
+        );
+    }
+
+    #[test]
+    fn roon_actions_require_a_known_active_or_eligible_session() {
+        let mut status: super::RoonStatus = serde_json::from_value(serde_json::json!({
+            "connected": false,
+            "direct": {"state": "ready", "temporary": true, "writes_enabled": false}
+        }))
+        .unwrap();
+        assert!(super::roon_action(&status).is_none());
+        status.direct.as_mut().unwrap().session_id = Some("pending".into());
+        for state in ["connecting", "ready", "unavailable"] {
+            status.direct.as_mut().unwrap().state = state.into();
+            assert_eq!(super::roon_action(&status).unwrap().command.action, "stop");
+        }
+        status.direct.as_mut().unwrap().temporary = false;
+        for state in ["disabled", "waiting", "unsupported", "unknown", "stopped"] {
+            status.direct.as_mut().unwrap().state = state.into();
+            assert!(super::roon_action(&status).is_none());
+        }
     }
 
     #[test]

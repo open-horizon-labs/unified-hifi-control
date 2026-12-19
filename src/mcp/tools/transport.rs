@@ -83,7 +83,7 @@ use serde_json::json;
 pub struct HifiControlTool {
     /// Zone ID from hifi_zones.
     pub zone_id: String,
-    /// play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon and LMS: status, stop, set_repeat, set_shuffle. Native Roon: set_auto_radio. HQPlayer also: stop, mute.
+    /// play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon and LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. HQPlayer also: stop, mute.
     pub action: String,
     /// Seek: finite, non-negative seconds (legacy form; omit when using seconds). Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,11 +134,10 @@ pub async fn handle_control(
             );
     }
 
-    if target == ZoneTarget::Lms
+    if (matches!(target, ZoneTarget::Roon | ZoneTarget::Lms)
         && matches!(
             args.action.as_str(),
             "status"
-                | "seek"
                 | "set_repeat"
                 | "repeat_off"
                 | "repeat_track"
@@ -146,30 +145,11 @@ pub async fn handle_control(
                 | "set_shuffle"
                 | "shuffle_on"
                 | "shuffle_off"
-        )
+        ))
+        || (target == ZoneTarget::Lms && args.action == "seek")
+        || (target == ZoneTarget::Roon && args.action == "set_auto_radio")
     {
-        return handle_lms_modes(state, &args).await;
-    }
-    let native_only = match args.action.as_str() {
-        "status" => Some(("zone_status", json!({}))),
-        "stop" if !matches!(target, ZoneTarget::HqPlayer | ZoneTarget::Lms) => {
-            Some(("stop", json!({})))
-        }
-        "set_repeat" => Some(("set_repeat", json!({"mode": args.mode}))),
-        "set_shuffle" => Some(("set_shuffle", json!({"enabled": args.enabled}))),
-        "set_auto_radio" => Some(("set_auto_radio", json!({"enabled": args.enabled}))),
-        _ => None,
-    };
-    if let Some((action, params)) = native_only {
-        return crate::music_actions::native(
-            state,
-            "hifi_control",
-            action,
-            &args.zone_id,
-            action,
-            params,
-        )
-        .await;
+        return handle_modes(state, target, &args).await;
     }
 
     if target == ZoneTarget::HqPlayer {
@@ -178,7 +158,7 @@ pub async fn handle_control(
 
     if !CONTROL_ACTIONS.contains(&args.action.as_str())
         && args.action != "play_pause"
-        && !(target == ZoneTarget::Lms && args.action == "stop")
+        && !(matches!(target, ZoneTarget::Lms | ZoneTarget::Roon) && args.action == "stop")
     {
         return unknown_action(state, &args.zone_id, &args.action, CONTROL_ACTIONS).await;
     }
@@ -246,55 +226,6 @@ pub async fn handle_control(
     } else {
         None
     };
-    // Native seek accepts whole u32 seconds. Keep the base command for legacy
-    // fractional values; never truncate or retry a failed native write.
-    let native_seconds = seek_value
-        .filter(|v| (0.0..=f64::from(u32::MAX)).contains(v) && v.fract() == 0.0)
-        .map(|v| v as u32);
-    // Standalone DJ reserves native for capabilities the approved extension
-    // lacks. Server routing remains an independent owner policy.
-    #[cfg(feature = "standalone")]
-    let use_extension_or_temporary = target == ZoneTarget::Roon
-        && state.embedded_settings().is_some()
-        && matches!(
-            backend_action,
-            "play" | "pause" | "play_pause" | "next" | "previous" | "seek"
-        );
-    #[cfg(feature = "standalone")]
-    let epoch = if use_extension_or_temporary {
-        state.aggregator.phone_direct_epoch().await
-    } else {
-        None
-    };
-    #[cfg(not(feature = "standalone"))]
-    let (use_extension_or_temporary, epoch) = (false, None);
-    if target == ZoneTarget::Roon
-        && (backend_action != "seek" || native_seconds.is_some())
-        && (epoch.is_some()
-            || (!use_extension_or_temporary
-                && crate::music_actions::ready(state, &args.zone_id).await == Some(true)))
-    {
-        let (action, params) = match backend_action {
-            "repeat_off" => ("set_repeat", json!({"mode": "off"})),
-            "repeat_context" => ("set_repeat", json!({"mode": "all"})),
-            "repeat_track" => ("set_repeat", json!({"mode": "one"})),
-            "shuffle_on" => ("set_shuffle", json!({"enabled": true})),
-            "shuffle_off" => ("set_shuffle", json!({"enabled": false})),
-            "seek" => ("seek", json!({"seconds": native_seconds})),
-            action => (action, json!({})),
-        };
-        return crate::music_actions::native_at_epoch(
-            state,
-            "hifi_control",
-            backend_action,
-            &args.zone_id,
-            action,
-            params,
-            epoch,
-        )
-        .await;
-    }
-
     // `operation` is the normalized backend action, so `prev` reports as
     // `previous` and `playpause` as `play_pause`.
     let env = Envelope::write("hifi_control", backend_action)
@@ -424,15 +355,16 @@ pub async fn handle_control(
     }
 }
 
-/// LMS's reliable transport endpoint has no seek or playlist-mode commands.
-/// These operations use its purpose-specific native RPC with readback instead.
-async fn handle_lms_modes(
+/// Roon's extension and LMS both support one-setting writes with readback.
+/// Only a temporary Roon session has no registered extension to do this.
+async fn handle_modes(
     state: &AppState,
+    target: ZoneTarget,
     args: &HifiControlTool,
 ) -> Result<CallToolResult, CallToolError> {
     let action = args.action.as_str();
     let zone = args.zone_id.as_str();
-    let scope = Scope::for_zone(state, zone, Provider::Lms).await;
+    let scope = Scope::for_zone(state, zone, target.provider()).await;
     let known_zone = scope.zone_name.is_some();
     let mut env = if action == "status" {
         Envelope::read("hifi_control", "zone_status")
@@ -442,7 +374,7 @@ async fn handle_lms_modes(
     .scope(scope)
     .param("zone_id", zone)
     .param("action", action);
-    if !known_zone {
+    if !known_zone && target == ZoneTarget::Lms {
         let detail = "Unknown LMS zone; call hifi_zones.";
         return env.refused(
             detail,
@@ -454,7 +386,7 @@ async fn handle_lms_modes(
         );
     }
 
-    let mut params = json!({"zone_id": zone});
+    let mut params = json!({});
     let operation = match action {
         "status" => "zone_status",
         "seek" => {
@@ -497,7 +429,7 @@ async fn handle_lms_modes(
             params["mode"] = json!(mode);
             "set_repeat"
         }
-        "set_shuffle" | "shuffle_on" | "shuffle_off" => {
+        "set_shuffle" | "shuffle_on" | "shuffle_off" | "set_auto_radio" => {
             let enabled = match action {
                 "shuffle_on" => true,
                 "shuffle_off" => false,
@@ -505,7 +437,7 @@ async fn handle_lms_modes(
                     Some(enabled) => enabled,
                     None => {
                         return env.refused(
-                            "set_shuffle requires enabled (true or false).",
+                            format!("{action} requires enabled (true or false)."),
                             Refusal::invalid_parameter(
                                 "enabled",
                                 &["true", "false"],
@@ -517,13 +449,44 @@ async fn handle_lms_modes(
             };
             env = env.param("enabled", enabled);
             params["enabled"] = json!(enabled);
-            "set_shuffle"
+            if action == "set_auto_radio" {
+                action
+            } else {
+                "set_shuffle"
+            }
         }
         _ => return unknown_action(state, zone, action, CONTROL_ACTIONS).await,
     };
+    let (provider, operation) = if target == ZoneTarget::Roon {
+        if let Some(epoch) = state.aggregator.temporary_roon_epoch().await {
+            return crate::music_actions::native_at_epoch(
+                state,
+                "hifi_control",
+                if action == "status" {
+                    operation
+                } else {
+                    action
+                },
+                zone,
+                operation,
+                params,
+                Some(epoch),
+            )
+            .await;
+        }
+        if operation == "zone_status" {
+            ("roon", operation)
+        } else {
+            params["action"] = json!(operation);
+            ("roon", "zone_setting")
+        }
+    } else {
+        ("lms", operation)
+    };
+    params["zone_id"] = json!(zone);
     match state
         .adapter_registry
-        .library_content("lms", operation, &params)
+        .library_content(provider, operation, &params)
         .await
     {
         Ok(data) => Ok(env.json_result(&data)),
