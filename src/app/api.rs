@@ -21,9 +21,23 @@ pub struct AppStatus {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RoonStatus {
+    /// The official extension, independent of a temporary direct session.
     pub connected: bool,
     pub core_name: Option<String>,
     pub core_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<RoonDirectStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoonDirectStatus {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    pub temporary: bool,
+    pub writes_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -216,11 +230,24 @@ pub struct AdapterSettings {
     pub mqtt: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoonConnectionCommand {
+    pub action: String,
+    pub session_id: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CapabilitySettings {
+    /// Only an explicit choice overrides legacy server configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_direct: Option<bool>,
     /// Absent in a settings update means leave the owner's choice unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_native_writes: Option<bool>,
+    /// One request for the displayed registration, never a saved preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_connection: Option<RoonConnectionCommand>,
 }
 
 impl CapabilitySettings {
@@ -2490,6 +2517,34 @@ async fn response_error(resp: web_sys::Response) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn post_json_no_response<T: Serialize>(_url: &str, _body: &T) -> Result<(), String> {
     Err("post_json_no_response is only available in browser".to_string())
+}
+
+#[cfg(test)]
+mod roon_connection_tests {
+    use super::{CapabilitySettings, RoonStatus};
+    use serde_json::json;
+
+    #[test]
+    fn an_explicit_session_command_cannot_include_a_server_override() {
+        assert!(serde_json::from_value::<CapabilitySettings>(json!({
+            "roon_connection": {
+                "action": "use_while_waiting", "session_id": "pending", "server": "other"
+            }
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn older_roon_responses_do_not_imply_permission_or_a_session() {
+        let status: RoonStatus = serde_json::from_value(json!({"connected": true})).unwrap();
+        assert!(status.direct.is_none());
+        let settings: CapabilitySettings =
+            serde_json::from_value(json!({"roon_native_writes": true})).unwrap();
+        assert_eq!(
+            serde_json::to_value(settings).unwrap(),
+            json!({"roon_native_writes": true})
+        );
+    }
 }
 
 #[cfg(test)]

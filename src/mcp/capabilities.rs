@@ -364,7 +364,10 @@ fn routed(target: ZoneTarget, capability: Capability) -> Option<Support> {
             (target == ZoneTarget::Spotify
                 && matches!(target.for_transport(), TransportRoute::Spotify))
                 || target == ZoneTarget::HqPlayer
-                || matches!(target.for_transport(), TransportRoute::Lms)
+                || matches!(
+                    target.for_transport(),
+                    TransportRoute::Lms | TransportRoute::Roon
+                )
                 || (target == ZoneTarget::MusicAssistant
                     && matches!(target.for_transport(), TransportRoute::MusicAssistant))
         }
@@ -537,12 +540,6 @@ const GAPS: &[(ZoneTarget, Capability, Gap)] = &[
         "Roon's browse item actions include Play Next alongside Play Now and Queue; UHC's \
          PlayAction models only Play, Queue and Radio, so this arrives with browse rather \
          than with the queue.")),
-    (ZoneTarget::Roon, Capability::RepeatMode, Gap::NotWired("#360",
-        "the Roon API's transport service takes loop settings (disabled/loop/loop_one); UHC \
-         drives none of them from any surface.")),
-    (ZoneTarget::Roon, Capability::ShuffleMode, Gap::NotWired("#360",
-        "the Roon API's transport service takes a shuffle setting; UHC drives it from no \
-         surface.")),
     (ZoneTarget::Roon, Capability::Favorites, Gap::NotWired("#531",
         "Roon exposes My Favorites and tags as browse hierarchies, so this arrives with \
          browse.")),

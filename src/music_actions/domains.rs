@@ -121,13 +121,16 @@ const EXTENSIONS: &[(&str, Routes)] = &[
     ),
 ];
 pub type MusicActions = BTreeMap<&'static str, Vec<&'static str>>;
-fn actions(writes: bool) -> MusicActions {
+fn actions(writes: bool, temporary: bool) -> MusicActions {
     let mut map = MusicActions::new();
     for &(tool, routes) in EXTENSIONS {
         for &(name, op) in routes {
+            // Transport is always available through the extension or a
+            // temporary playback session. Neither grants library edits.
+            let writable = writes || tool == "hifi_control" || temporary && tool == "hifi_play_ref";
             if FAMILIES
                 .iter()
-                .any(|f| f.read.contains(&op) || writes && f.write.contains(&op))
+                .any(|f| f.read.contains(&op) || writable && f.write.contains(&op))
             {
                 map.entry(tool).or_default().push(name);
             }
@@ -137,7 +140,10 @@ fn actions(writes: bool) -> MusicActions {
 }
 pub(crate) async fn extensions(state: &AppState, zone: &str) -> MusicActions {
     if !zone.starts_with("lms:") {
-        return ready(state, zone).await.map(actions).unwrap_or_default();
+        return ready(state, zone)
+            .await
+            .map(|access| actions(access.writes, access.temporary))
+            .unwrap_or_default();
     }
 
     // Both facilities belong to the shared Lyrion server. A disabled plugin
@@ -420,9 +426,9 @@ handler!(
 mod tests {
     use super::*;
     #[test]
-    fn discovery_covers_all_operations_and_excludes_writes_when_disabled() {
-        let off = actions(false);
-        let on = actions(true);
+    fn discovery_keeps_official_controls_independent_of_direct_write_permission() {
+        let off = actions(false, false);
+        let on = actions(true, false);
         for f in FAMILIES {
             for op in f.read.iter().chain(f.write) {
                 let mut found = false;
@@ -433,7 +439,7 @@ mod tests {
                             assert!(on[tool].contains(&name));
                             assert_eq!(
                                 off.get(tool).is_some_and(|v| v.contains(&name)),
-                                f.read.contains(op),
+                                f.read.contains(op) || tool == "hifi_control",
                                 "{tool}.{name}"
                             );
                         }

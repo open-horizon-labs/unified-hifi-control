@@ -4584,7 +4584,7 @@ dependencies = [
 [[package]]
 name = "roon-api"
 version = "0.3.1"
-source = "git+https://github.com/open-horizon-labs/rust-roon-api.git?rev=8305ac74938c80701ae2cf48f4e20ded29266fe4#8305ac74938c80701ae2cf48f4e20ded29266fe4"
+source = "git+https://github.com/open-horizon-labs/rust-roon-api.git?rev=e77a1da720f23e41bdf4ced6f7f4edd803e2911f#e77a1da720f23e41bdf4ced6f7f4edd803e2911f"
 dependencies = [
  "futures-util",
  "if-addrs 0.13.4",

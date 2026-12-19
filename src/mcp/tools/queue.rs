@@ -51,7 +51,7 @@ pub struct HifiQueueTool {
     /// Another zone on the same provider: Roon, LMS or Music Assistant.
     #[serde(default)]
     pub target_zone_id: Option<String>,
-    /// Paged read: offset from the current item. Default: 0.
+    /// Paged read: offset from the current item. Default: 0. For Roon, specify offset=0 to get direct queue edit guards; omit paging for an extension read.
     #[json_schema(minimum = 0)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
@@ -155,21 +155,12 @@ pub async fn handle_queue(
     // Explicit native input must not silently become a standard request (in
     // particular a guarded edit must never become an unguarded provider write).
     let lms_native = target == ZoneTarget::Lms;
-    #[cfg(feature = "standalone")]
-    let prefer_extension = target == ZoneTarget::Roon
-        && operation == "queue_read"
-        && state.embedded_settings().is_some()
-        && !state.aggregator.phone_direct();
-    #[cfg(not(feature = "standalone"))]
-    let prefer_extension = false;
+    // Explicit paging requests a revision and native item handles. The
+    // extension can supply the normal read, but never those edit guards.
     let native = lms_native
         || paging
         || guarded
-        || (target == ZoneTarget::Roon
-            && !prefer_extension
-            && crate::music_actions::ready(state, &args.zone_id)
-                .await
-                .is_some());
+        || (target == ZoneTarget::Roon && state.aggregator.temporary_roon_epoch().await.is_some());
     if native {
         let unexpected = if operation == "queue_read" && !lms_native {
             None

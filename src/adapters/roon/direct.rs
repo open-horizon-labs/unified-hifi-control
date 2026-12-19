@@ -1,16 +1,14 @@
-//! Only the in-process DJ host can offer temporary direct control. A choice
-//! belongs to one pending registry handshake, not to an IP, saved player or
-//! extension token. The bridge never constructs a Host.
+//! Embedded DJ consent belongs to one pending registry handshake, not to an
+//! IP, saved player or extension token. Server consent lives in supplemental.
 use super::{
-    native::Session,
     supplemental::{self, NativeConfig, RoonSupplementalObservation as Observation},
-    BusZone, PrefixedZoneId, RoonAdapter, RoonRuntimeBridge,
+    RoonAdapter, RoonRuntimeBridge,
 };
 use crate::aggregator::ZoneAggregator;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -113,9 +111,6 @@ impl Offer {
         let lease = stop.clone();
         let config = self.config.clone();
         let library = self.library;
-        if !library {
-            self.aggregate.set_roon_native_writes(true);
-        }
         let drained = CancellationToken::new();
         let signal = drained.clone().drop_guard();
         self.aggregate.select_phone_roon(stop.clone(), listener);
@@ -135,9 +130,6 @@ impl Offer {
                 return;
             };
             running.stop.cancel();
-            if !self.library {
-                self.aggregate.set_roon_native_writes(false);
-            }
             running.drained.clone()
         };
         drained.cancelled().await;
@@ -211,57 +203,5 @@ impl RoonAdapter {
             anyhow::bail!("Direct Roon is stopping.");
         }
         Ok(())
-    }
-}
-
-/// Deltas go through the same ordered ingress as extension callbacks. Keep
-/// only the previous snapshot to suppress unrelated graph pushes and retire
-/// precisely the rooms owned by this session (including on interrupted sends).
-#[derive(Default)]
-pub(super) struct Rooms {
-    previous: HashMap<String, BusZone>,
-}
-
-impl Rooms {
-    pub(super) async fn update(
-        &mut self,
-        bridge: &RoonRuntimeBridge,
-        session: &mut Session,
-    ) -> Result<()> {
-        let next = session.room_snapshot().await?;
-        let missing = self
-            .previous
-            .keys()
-            .filter(|id| !next.contains_key(*id))
-            .cloned()
-            .collect::<Vec<_>>();
-        for (id, mut zone) in next {
-            if self.previous.get(&id) == Some(&zone) {
-                continue;
-            }
-            // Cache before awaiting admission: cancellation may arrive between
-            // submission and acknowledgement. The comparison omits wall time.
-            self.previous.insert(id, zone.clone());
-            zone.last_updated = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            bridge.publish_zone(zone).await?;
-        }
-        for id in missing {
-            bridge
-                .publish_removed(PrefixedZoneId::roon(id.clone()))
-                .await?;
-            self.previous.remove(&id);
-        }
-        Ok(())
-    }
-
-    pub(super) async fn retire(&mut self, bridge: &RoonRuntimeBridge) {
-        for (id, _) in self.previous.drain() {
-            if let Err(error) = bridge.publish_removed(PrefixedZoneId::roon(id)).await {
-                tracing::warn!(%error, "failed to retire direct Roon room");
-            }
-        }
     }
 }

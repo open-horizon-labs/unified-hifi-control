@@ -349,7 +349,7 @@
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Native Roon and LMS: status, stop, set_repeat, set_shuffle. Native Roon: set_auto_radio. HQPlayer also: stop, mute.",
+          "description": "play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon and LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. HQPlayer also: stop, mute.",
           "type": "string"
         },
         "enabled": {
@@ -2147,7 +2147,7 @@
           ]
         },
         "offset": {
-          "description": "Paged read: offset from the current item. Default: 0.",
+          "description": "Paged read: offset from the current item. Default: 0. For Roon, specify offset=0 to get direct queue edit guards; omit paging for an extension read.",
           "minimum": 0,
           "type": [
             "integer",
@@ -2236,6 +2236,33 @@
       },
       "required": [
         "zone_id",
+        "action"
+      ],
+      "type": "object"
+    }
+  },
+  "hifi_roon_connection": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Manage direct Roon access within the owner's Settings opt-in. Never grants permission or stops the official extension.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "status first. start resumes a stopped paired Core; stop ends direct access. use_while_waiting is only for the current pending registration on explicit user request.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "Omit for status. Otherwise required: exact current session_id from status.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
         "action"
       ],
       "type": "object"

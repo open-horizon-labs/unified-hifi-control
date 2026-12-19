@@ -305,12 +305,15 @@ mod server {
         // An invalid or unavailable optional native connection must not prevent
         // the regular extension from starting.
         match adapters::roon::supplemental::NativeConfig::from_owner() {
-            Ok(Some(config)) => {
-                if let Some(worker) = roon.supplemental_worker(config) {
+            Ok(pin) => {
+                let enabled = app_settings
+                    .capabilities
+                    .roon_direct
+                    .unwrap_or(pin.is_some());
+                if let Some(worker) = roon.server_supplemental_worker(pin, enabled) {
                     coord.register_companion("roon", worker).await;
                 }
             }
-            Ok(None) => {}
             Err(error) => tracing::warn!(%error, "Native Roon adapter disabled"),
         }
 

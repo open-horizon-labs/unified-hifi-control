@@ -721,6 +721,8 @@ struct CoreState {
     /// (issue #416). Same purpose as `key_delays`, for the load side.
     level_delays: HashMap<u64, Duration>,
     zones: Vec<Value>,
+    zone_read_gate: Option<Arc<tokio::sync::Notify>>,
+    defer_settings: bool,
     queues: HashMap<String, Vec<Value>>,
     queue_delay: Duration,
     log: Vec<RecordedRequest>,
@@ -791,6 +793,8 @@ impl FakeRoonCore {
             key_delays: HashMap::new(),
             level_delays: HashMap::new(),
             zones: vec![default_zone("zone_fake_1", "Fake Living Room")],
+            zone_read_gate: None,
+            defer_settings: false,
             queues: HashMap::new(),
             queue_delay: Duration::ZERO,
             log: Vec::new(),
@@ -1023,6 +1027,27 @@ impl FakeRoonCore {
 
     pub async fn set_zones(&self, zones: Vec<Value>) {
         self.state.write().await.zones = zones;
+    }
+
+    /// Simulate a Core that applies changes only later via subscription callbacks.
+    pub async fn defer_settings(&self) {
+        self.state.write().await.defer_settings = true;
+    }
+
+    /// Hold the next snapshot after capturing its contents, not the subscription.
+    pub async fn hold_zone_read(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.state.write().await.zone_read_gate = Some(gate.clone());
+        gate
+    }
+
+    pub async fn zone_read_held(&self) -> bool {
+        self.state.read().await.zone_read_gate.is_none()
+    }
+
+    pub async fn push_zone_change(&self, change: Value) {
+        let (id, subscriber) = self.state.read().await.zone_push.clone().unwrap();
+        send(&subscriber, "CONTINUE", "Changed", id, Some(&change)).await;
     }
 
     pub async fn core_name(&self) -> String {
@@ -1468,6 +1493,13 @@ async fn serve_connection(stream: TcpStream, state: Arc<RwLock<CoreState>>, root
             continue;
         };
 
+        // Apply a single-field write before processing the next get_zones.
+        // INFERRED: model ordered writes, not the time a real Core takes to apply one.
+        if RequestKind::of(&request.name) == RequestKind::ChangeSettings {
+            handle_request(request, state.clone(), writer.clone(), root_title.clone()).await;
+            continue;
+        }
+
         // One task per request: a real Core pipelines, and serialising here would
         // make it impossible to have several adapter requests in flight, which is
         // exactly what #405's correlation tests need.
@@ -1577,8 +1609,36 @@ async fn handle_request(
             )
             .await;
         }
+        RequestKind::ChangeSettings => {
+            let mut state = core.write().await;
+            let deferred = state.defer_settings;
+            let zone = state
+                .zones
+                .iter_mut()
+                .find(|zone| zone["zone_id"] == body["zone_or_output_id"]);
+            let Some(zone) = zone else {
+                drop(state);
+                respond(&core, &writer, "COMPLETE", "InvalidZone", req_id, None).await;
+                return;
+            };
+            if !deferred {
+                for key in ["loop", "shuffle", "auto_radio"] {
+                    if let Some(value) = body.get(key) {
+                        zone["settings"][key] = value.clone();
+                    }
+                }
+            }
+            drop(state);
+            respond(&core, &writer, "COMPLETE", "Success", req_id, None).await;
+        }
         RequestKind::GetZones => {
-            let body = json!({ "zones": core.read().await.zones.clone() });
+            let (body, gate) = {
+                let mut state = core.write().await;
+                (json!({ "zones": state.zones }), state.zone_read_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             respond(&core, &writer, "COMPLETE", "Success", req_id, Some(&body)).await;
         }
         RequestKind::SubscribeZones => {
@@ -1709,6 +1769,7 @@ enum RequestKind {
     SubscribeZones,
     UnsubscribeZones,
     TransferZone,
+    ChangeSettings,
     Control,
     Browse,
     Load,
@@ -1731,6 +1792,7 @@ impl RequestKind {
             "com.roonlabs.transport:2/unsubscribe_zones" => Self::UnsubscribeZones,
             // FROM FORK: transport.rs:324, from_zone_or_output_id then to_zone_or_output_id.
             "com.roonlabs.transport:2/transfer_zone" => Self::TransferZone,
+            "com.roonlabs.transport:2/change_settings" => Self::ChangeSettings,
             "com.roonlabs.transport:2/control" => Self::Control,
             "com.roonlabs.browse:1/browse" => Self::Browse,
             "com.roonlabs.browse:1/load" => Self::Load,

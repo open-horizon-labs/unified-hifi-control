@@ -285,7 +285,6 @@ fn endpoints<'a>(s: &'a Session, z: &Object) -> Result<Vec<&'a Object>> {
     }
 }
 
-#[cfg(feature = "standalone")]
 impl Session {
     /// Use Transport membership, not objects still loaded after a regroup.
     /// Read only the fields needed by the ordinary room projection.

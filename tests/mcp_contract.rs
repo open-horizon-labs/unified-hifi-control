@@ -30,6 +30,8 @@
 //! A fixture diff on an "additive only" PR is a bug report, not a chore.
 
 mod mock_servers;
+#[path = "mock_servers/roon_native.rs"]
+mod roon_native;
 
 use axum::{
     body::Body,
@@ -222,9 +224,18 @@ async fn build_state_with_bus(
     lms: Option<Arc<LmsAdapter>>,
     roon: Option<Arc<RoonAdapter>>,
 ) -> AppState {
-    let coordinator = Arc::new(AdapterCoordinator::new(bus.clone()));
     let roon = roon.unwrap_or_else(|| Arc::new(RoonAdapter::new_disconnected(bus.clone())));
     let aggregator = Arc::new(ZoneAggregator::new(bus.clone()));
+    state_with_aggregator(bus, lms, roon, aggregator).await
+}
+
+async fn state_with_aggregator(
+    bus: unified_hifi_control::bus::SharedBus,
+    lms: Option<Arc<LmsAdapter>>,
+    roon: Arc<RoonAdapter>,
+    aggregator: Arc<ZoneAggregator>,
+) -> AppState {
+    let coordinator = Arc::new(AdapterCoordinator::new(bus.clone()));
     let hqp_instances = Arc::new(HqpInstanceManager::new_with_native_sink(
         bus.clone(),
         aggregator.clone(),
@@ -273,6 +284,18 @@ impl TestApp {
     fn with_state(state: AppState) -> Self {
         // The MCP routes and the HTTP mirror for music-action parity.
         let router = Router::new()
+            .route(
+                "/roon/status",
+                get(unified_hifi_control::api::roon_status_handler),
+            )
+            .route(
+                "/api/settings",
+                post(unified_hifi_control::api::api_settings_post_handler),
+            )
+            .route(
+                "/api/queue",
+                post(unified_hifi_control::api::browse::queue_handler),
+            )
             .route(
                 "/api/album",
                 post(unified_hifi_control::api::browse::album_handler),
@@ -558,8 +581,8 @@ async fn tools_list_matches_fixture() {
 
     assert_eq!(
         tools.len(),
-        30,
-        "expected 30 tools with HQPlayer enabled, got {}: {:?}",
+        31,
+        "expected 31 tools with HQPlayer enabled, got {}: {:?}",
         tools.len(),
         tool_names(tools)
     );
@@ -663,6 +686,7 @@ async fn tools_list_order_is_pinned() {
             "hifi_playlist",
             "hifi_profiles",
             "hifi_zone_metadata",
+            "hifi_roon_connection",
         ],
         "tools/list order follows the tool_box! list in src/mcp/tools/mod.rs. \
          APPEND new tools rather than inserting, so this assertion grows by one \
@@ -721,6 +745,7 @@ async fn hqplayer_tools_filtered_when_adapter_disabled() {
             "hifi_playlist",
             "hifi_profiles",
             "hifi_zone_metadata",
+            "hifi_roon_connection",
         ],
         "HQPlayer disabled must yield exactly the non-HQPlayer tools, in order"
     );
@@ -1037,6 +1062,10 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     ("hifi_status", &[]),
+    (
+        "hifi_roon_connection",
+        &[("action", true), ("session_id", false)],
+    ),
     ("hifi_hqplayer_status", &[("zone_id", false)]),
     ("hifi_hqplayer_profiles", &[("zone_id", false)]),
     (
@@ -1188,7 +1217,7 @@ fn tool_catalog_stays_within_the_discovery_budget() {
         )
     });
     for (group, tools, budget) in [
-        ("base with typed extensions and room notes", base, 22_650),
+        ("base with room notes and Roon connection", base, 23_350),
         ("new music domains", domains, 17_000),
     ] {
         let bytes = serde_json::to_vec(&tools).unwrap().len();
@@ -1745,6 +1774,59 @@ async fn hifi_status_shape_is_pinned() {
         "hifi_status keys must stay alphabetical (BTreeMap order); a typed struct \
          would reorder them and change the text clients receive:\n{text}"
     );
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_connection_rejects_unscoped_changes_and_permission_overrides() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    for args in [
+        json!({}),
+        json!({"action": "enable", "session_id": "s"}),
+        json!({"action": "start"}),
+        json!({"action": "stop"}),
+        json!({"action": "use_while_waiting"}),
+        json!({"action": "start", "session_id": "  "}),
+        json!({"action": "stop", "session_id": 42}),
+        json!({"action": "status", "session_id": "s"}),
+        json!({"action": "status", "session_id": null}),
+        json!({"action": "start", "session_id": "s", "server": "untrusted"}),
+        json!({"action": "start", "session_id": "s", "enabled": true}),
+        json!({"action": "use_while_waiting", "session_id": "s", "roon_native_writes": true}),
+    ] {
+        let result = app.call_tool("hifi_roon_connection", args.clone()).await;
+        let env = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{args}: {result}");
+        assert_eq!(
+            env["refusal"]["reason"], "invalid_parameter",
+            "{args}: {result}"
+        );
+        assert!(env.get("data").is_none(), "{args}: {result}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_connection_never_claims_a_session_without_direct_support() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    for args in [
+        json!({"action": "status"}),
+        json!({"action": "start", "session_id": "stale"}),
+        json!({"action": "use_while_waiting", "session_id": "stale"}),
+        json!({"action": "stop", "session_id": "stale"}),
+    ] {
+        let result = app.call_tool("hifi_roon_connection", args.clone()).await;
+        let env = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{args}: {result}");
+        assert_eq!(env["scope"]["provider"], "roon", "{args}: {result}");
+        assert_eq!(
+            env["refusal"]["reason"], "backend_error",
+            "{args}: {result}"
+        );
+        assert!(env.get("data").is_none(), "{args}: {result}");
+    }
 }
 
 #[tokio::test]
@@ -2689,12 +2771,236 @@ async fn zone_group_refuses_every_cross_provider_pairing() {
     }
 }
 
-/// A `TestApp` wired to a real `RoonAdapter` driven against
-/// `tests/mock_servers/roon_core.rs`'s `FakeRoonCore` -- the same harness
-/// `tests/roon_protocol.rs` uses for Roon's own multiroom tests
-/// (`roon_set_group_members_merges_outputs_into_one_zone` and friends), but
-/// wrapped in the real `/mcp` route so `hifi_zone_group`'s routing (#517) is
-/// proved end to end rather than only at the adapter layer.
+/// Use different zone IDs on the two wire protocols so stale ownership is visible.
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_library_access() {
+    use unified_hifi_control::adapters::roon::{supplemental::NativeConfig, RoonRuntimeBridge};
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let core = mock_servers::FakeRoonCore::start().await;
+    let approval = core.hold_registration().await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bus = create_bus();
+    let aggregate = Arc::new(ZoneAggregator::new(bus.clone()));
+    let runtime = build_runtime(aggregate.clone(), 8, 8);
+    let actor = tokio::spawn(runtime.projection_actor.run());
+    let bridge = Arc::new(RoonRuntimeBridge::new(
+        runtime.projection_ingress,
+        runtime.commands.clone(),
+    ));
+    let roon = Arc::new(RoonAdapter::new_configured_with_runtime(
+        bus.clone(),
+        "http://test.invalid".into(),
+        KnobStore::new(),
+        Some(bridge),
+    ));
+    let pin =
+        NativeConfig::new(core.core_id().await, socket.local_addr().unwrap(), [17; 16]).unwrap();
+    let worker = roon.server_supplemental_worker(Some(pin), false).unwrap();
+    let state = state_with_aggregator(bus, None, roon.clone(), aggregate.clone())
+        .await
+        .with_reliable_commands(runtime.commands);
+    let app = TestApp::with_state(state);
+    worker.start().await.unwrap();
+    let runner = roon.clone();
+    let (ip, port) = (core.ip(), core.port());
+    let extension = tokio::spawn(async move {
+        runner
+            .run_event_loop_against_core_for_tests(ip, &port)
+            .await
+    });
+    let http = async |path: &str, body: Option<Value>| {
+        let request = Request::builder()
+            .uri(path)
+            .method(if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            })
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let change = async |action: &str, session: &Value| {
+        app.call_tool(
+            "hifi_roon_connection",
+            json!({"action":action,"session_id":session}),
+        )
+        .await
+    };
+    let wait = async |expected: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = http("/roon/status", None).await;
+                if status["direct"]["state"] == expected {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never saw {expected}"))
+    };
+    let peer = async || {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), socket.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::spawn(roon_native::serve(stream))
+    };
+    let disabled = wait("disabled").await;
+    assert!(disabled["direct"].get("session_id").is_none());
+    assert_eq!(change("start", &json!("old")).await["isError"], true);
+    let enabled = http(
+        "/api/settings",
+        Some(json!({
+            "adapters":{"roon":true,"lms":true,"upnp":true,"openhome":true,"hqplayer":false},
+            "capabilities":{"roon_direct":true,"roon_native_writes":true}
+        })),
+    )
+    .await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    let waiting = wait("available").await;
+    let id = &waiting["direct"]["session_id"];
+    assert_eq!(change("start", id).await["isError"], true);
+    assert_eq!(
+        change("use_while_waiting", id).await["structuredContent"]["outcome"],
+        "accepted"
+    );
+    let pending = peer().await;
+    let direct = wait("ready").await;
+    assert_eq!(direct["connected"], false);
+    assert_eq!(direct["direct"]["temporary"], true);
+    assert_eq!(direct["direct"]["writes_enabled"], false);
+    assert_eq!(change("stop", id).await["isError"], true);
+    let caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":"roon:af"}))
+            .await,
+    );
+    let actions = &caps["zones"][0]["music_actions"];
+    assert!(actions["hifi_control"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pause")));
+    assert!(!actions["hifi_favorites"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("add")));
+    let pause = app
+        .call_tool(
+            "hifi_control",
+            json!({"action":"pause","zone_id":"roon:af"}),
+        )
+        .await;
+    assert_eq!(pause["structuredContent"]["outcome"], "accepted", "{pause}");
+    assert!(core
+        .requests_named("com.roonlabs.transport:2/control")
+        .await
+        .is_empty());
+    approval.notify_one();
+    let paired = peer().await;
+    assert_eq!(pending.await.unwrap(), 1);
+    let official = wait("ready").await;
+    assert_eq!(official["connected"], true);
+    assert_eq!(official["direct"]["temporary"], false);
+    assert_eq!(official["direct"]["writes_enabled"], true);
+    assert!(aggregate.get_zone("roon:af").await.is_none());
+    assert_eq!(
+        change("stop", &direct["direct"]["session_id"]).await["isError"],
+        true
+    );
+    let zone = "roon:zone_fake_1";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while aggregate.get_zone(zone).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let profile = http("/api/profiles", Some(json!({"zone_id":zone}))).await;
+    assert_eq!(profile["data"]["profiles"][0]["name"], "Sam", "{profile}");
+    for mut args in [
+        json!({"action":"play"}),
+        json!({"action":"repeat_track"}),
+        json!({"action":"set_shuffle","enabled":true}),
+        json!({"action":"set_auto_radio","enabled":true}),
+    ] {
+        args["zone_id"] = json!(zone);
+        let result = app.call_tool("hifi_control", args).await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], "accepted",
+            "{result}"
+        );
+    }
+    let status = app
+        .call_tool("hifi_control", json!({"zone_id":zone,"action":"status"}))
+        .await;
+    assert_eq!(
+        status["structuredContent"]["data"]["settings"]["loop"], "loop_one",
+        "{status}"
+    );
+    let queue = http("/api/queue", Some(json!({"zone_id":zone}))).await;
+    assert_eq!(queue["outcome"], "ok", "{queue}");
+    assert_eq!(
+        core.requests_named("com.roonlabs.transport:2/subscribe_queue")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        core.requests_named("com.roonlabs.transport:2/control")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        core.requests_named("com.roonlabs.transport:2/change_settings")
+            .await
+            .len(),
+        3
+    );
+    let stopped = http(
+        "/api/settings",
+        Some(json!({"capabilities":{"roon_connection":{
+            "action":"stop","session_id":official["direct"]["session_id"]
+        }}})),
+    )
+    .await;
+    assert_eq!(stopped["ok"], true);
+    assert_eq!(paired.await.unwrap(), 0);
+    let stopped = wait("stopped").await;
+    assert_eq!(stopped["connected"], true);
+    let resumed = change("start", &stopped["direct"]["session_id"]).await;
+    assert_eq!(
+        resumed["structuredContent"]["outcome"], "accepted",
+        "{resumed}"
+    );
+    let resumed_peer = peer().await;
+    let live = wait("ready").await;
+    let stop = change("stop", &live["direct"]["session_id"]).await;
+    assert_eq!(
+        stop["structuredContent"]["data"]["state"], "stopped",
+        "{stop}"
+    );
+    assert_eq!(resumed_peer.await.unwrap(), 0);
+    assert!(aggregate.get_zone(zone).await.is_some());
+    roon.stop().await;
+    worker.stop().await;
+    tokio::time::timeout(Duration::from_secs(3), extension)
+        .await
+        .expect("stopping the adapter must close the extension socket")
+        .unwrap()
+        .unwrap();
+    core.assert_no_unhandled_requests().await;
+    core.stop().await;
+    actor.abort();
+}
+
 async fn roon_mcp_app(core: &mock_servers::roon_core::FakeRoonCore) -> TestApp {
     let bus = create_bus();
     let roon = std::sync::Arc::new(RoonAdapter::new_configured(
@@ -3926,7 +4232,7 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
     ),
     (
         "state",
-        DisplayOnly("playback state readout; hifi_control.action is the write path"),
+        DisplayOnly("playback or direct connection state; tools take actions, not state values"),
     ),
     (
         "volume",
@@ -4029,6 +4335,23 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         ),
     ),
     // hifi_status / hifi_hqplayer_status readouts.
+    ("session_id", Consumed("hifi_roon_connection.session_id")),
+    (
+        "direct",
+        DisplayOnly("optional Roon connection grouping, not a connection identifier"),
+    ),
+    (
+        "server",
+        DisplayOnly("Roon server label; only the current session_id can target a change"),
+    ),
+    (
+        "temporary",
+        DisplayOnly("whether the direct connection lasts only for this pending registration"),
+    ),
+    (
+        "writes_enabled",
+        DisplayOnly("separate owner permission for library writes; MCP cannot grant it"),
+    ),
     (
         "connected",
         DisplayOnly("boolean health readout; nothing takes a connection state as input"),
@@ -4490,6 +4813,18 @@ async fn no_tool_returns_an_unclassified_field() {
             random: false,
         })
         .expect("McpHqpOptions must serialize"),
+        &mut returned,
+    );
+    // The disconnected test adapter has no direct session. Include both optional
+    // fields from the shared status type to exercise their roles in discovery.
+    collect_keys(
+        &json!({"direct": unified_hifi_control::app::api::RoonDirectStatus {
+            state: "connected".into(),
+            session_id: Some("session".into()),
+            server: Some("Core".into()),
+            temporary: false,
+            writes_enabled: false,
+        }}),
         &mut returned,
     );
     // #395: hifi_play's success payload. Same reasoning — its success path needs a
@@ -6901,8 +7236,8 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
     // capability rather than inventing one.
     task.abort();
     assert_eq!(
-        proved, 70,
-        "{proved} supported cells exercised, expected 70. Update the count when support changes."
+        proved, 72,
+        "{proved} supported cells exercised, expected 72. Update the count when support changes."
     );
 }
 

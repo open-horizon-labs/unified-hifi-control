@@ -50,6 +50,7 @@ pub mod mqtt_bootstrap;
 pub mod mqtt_settings;
 pub mod music_details;
 pub mod provider_auth;
+pub(crate) mod roon_connection;
 pub mod shortcuts;
 pub mod zone_metadata;
 
@@ -1126,6 +1127,9 @@ pub(crate) async fn dispatch_roon_runtime_command(
     zone_id: &str,
     command: Command,
 ) -> anyhow::Result<()> {
+    if let Some(epoch) = state.aggregator.temporary_roon_epoch().await {
+        return roon_connection::temporary_control(state, epoch, zone_id, command).await;
+    }
     dispatch_roon_runtime_command_via(state.reliable_commands.as_ref(), zone_id, command).await
 }
 
@@ -1246,10 +1250,18 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<StatusRespons
 // =============================================================================
 
 /// GET /roon/status - Roon connection status
-pub async fn roon_status_handler(
-    State(state): State<AppState>,
-) -> Json<crate::adapters::roon::RoonStatus> {
-    Json(state.roon.get_status().await)
+pub async fn roon_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    #[derive(Serialize)]
+    struct Status {
+        #[serde(flatten)]
+        extension: crate::adapters::roon::RoonStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        direct: Option<crate::app::api::RoonDirectStatus>,
+    }
+    Json(Status {
+        extension: state.roon.get_status().await,
+        direct: roon_connection::status(&state).await,
+    })
 }
 
 /// GET /roon/zones - List all Roon zones
@@ -3965,6 +3977,8 @@ pub fn load_app_settings() -> AppSettings {
 }
 
 fn apply_settings_defaults(settings: &mut AppSettings) {
+    // Session commands have no persistent meaning, including in hand-edited files.
+    settings.capabilities.roon_connection = None;
     // Always return an explicit boolean, including for older files and fresh installs.
     settings.capabilities.roon_native_writes =
         Some(settings.capabilities.roon_native_writes_enabled());
@@ -4119,7 +4133,14 @@ fn save_settings_locked(settings: &impl Serialize) -> bool {
 
 /// GET /api/settings - Get app settings
 pub async fn api_settings_get_handler() -> impl IntoResponse {
-    Json(load_app_settings())
+    let mut settings = load_app_settings();
+    settings.capabilities.roon_direct.get_or_insert_with(|| {
+        matches!(
+            crate::adapters::roon::supplemental::NativeConfig::from_owner(),
+            Ok(Some(_))
+        )
+    });
+    Json(settings)
 }
 
 #[derive(Debug, Serialize)]
@@ -4150,6 +4171,19 @@ pub async fn api_settings_post_handler(
     State(state): State<AppState>,
     Json(new_settings): Json<AppSettings>,
 ) -> impl IntoResponse {
+    if let Some(command) = new_settings.capabilities.roon_connection {
+        if new_settings.capabilities.roon_direct.is_some()
+            || new_settings.capabilities.roon_native_writes.is_some()
+        {
+            return Json(
+                serde_json::json!({"ok":false,"error":"Change Roon permissions separately from connection actions."}),
+            );
+        }
+        return Json(match roon_connection::change(&state, command).await {
+            Ok(_) => serde_json::json!({"ok":true}),
+            Err(error) => serde_json::json!({"ok":false,"error":error.to_string()}),
+        });
+    }
     // Never queue a stale snapshot behind an in-flight lifecycle change.
     let Ok(_update) = state.coordinator.settings_update.try_acquire() else {
         return Json(
@@ -4177,6 +4211,9 @@ pub async fn api_settings_post_handler(
         }
         if new_settings.zone_names.is_none() {
             new_settings.zone_names = current.zone_names.clone();
+        }
+        if new_settings.capabilities.roon_direct.is_none() {
+            new_settings.capabilities.roon_direct = current.capabilities.roon_direct;
         }
         if new_settings.capabilities.roon_native_writes.is_none() {
             new_settings.capabilities.roon_native_writes = current.capabilities.roon_native_writes;
@@ -4207,6 +4244,11 @@ pub async fn api_settings_post_handler(
     // wait until the rest of the update succeeds.
     if !roon_native_writes {
         state.aggregator.set_roon_native_writes(false);
+    }
+    let direct_changed =
+        old_settings.capabilities.roon_direct != new_settings.capabilities.roon_direct;
+    if direct_changed && new_settings.capabilities.roon_direct == Some(false) {
+        roon_connection::allow(&state, false).await;
     }
 
     // Compare adapter enabled states and start/stop as needed
@@ -4307,6 +4349,11 @@ pub async fn api_settings_post_handler(
                             state.aggregator.set_roon_native_writes(
                                 old_settings.capabilities.roon_native_writes_enabled(),
                             );
+                            if direct_changed {
+                                roon_connection::allow(&state, old_settings.capabilities.roon_direct.unwrap_or_else(|| {
+                                    matches!(crate::adapters::roon::supplemental::NativeConfig::from_owner(), Ok(Some(_)))
+                                })).await;
+                            }
                         }
                         return Json(serde_json::json!({
                             "ok": false,
@@ -4345,6 +4392,9 @@ pub async fn api_settings_post_handler(
 
     // Settings were persisted up front; all requested runtime transitions succeeded.
     state.aggregator.set_roon_native_writes(roon_native_writes);
+    if direct_changed && new_settings.capabilities.roon_direct == Some(true) {
+        roon_connection::allow(&state, true).await;
+    }
     Json(serde_json::json!({"ok": true}))
 }
 
@@ -5107,6 +5157,39 @@ mod tests {
             after.adapters.lms,
             "the change actually being made must land"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_roon_consent_survives_legacy_updates_but_not_stale_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        env::set_var("UHC_CONFIG_DIR", dir.path());
+        let state = app_state_with_startable(Arc::new(FakeAdapter("lms"))).await;
+        let post = |body| {
+            api_settings_post_handler(
+                State(state.clone()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        for body in [
+            serde_json::json!({"capabilities":{"roon_direct":true}}),
+            serde_json::json!({"hide_knobs_page":true}),
+        ] {
+            assert_eq!(response_json(post(body).await).await["ok"], true);
+            let settings = response_json(api_settings_get_handler().await).await;
+            assert_eq!(settings["capabilities"]["roon_direct"], true);
+            assert_eq!(settings["capabilities"]["roon_native_writes"], false);
+        }
+        let stale = serde_json::json!({"capabilities":{
+            "roon_connection":{"action":"use_while_waiting","session_id":"old"},
+            "roon_native_writes":true,
+        }});
+        assert_eq!(response_json(post(stale).await).await["ok"], false);
+        let settings = response_json(api_settings_get_handler().await).await;
+        assert_eq!(settings["hide_knobs_page"], true);
+        assert_eq!(settings["capabilities"]["roon_native_writes"], false);
+        assert!(settings["capabilities"].get("roon_connection").is_none());
+        env::remove_var("UHC_CONFIG_DIR");
     }
 
     #[tokio::test]
