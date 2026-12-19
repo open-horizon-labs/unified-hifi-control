@@ -119,16 +119,13 @@ This includes:
 2. **Test**: `cargo test --test api_contract` fails if routes change
 3. **CI**: PRs changing the contract require `api-change-approved` label
 
-### If you think API needs to change
+### Approving API changes
 
-1. **ASK FIRST** - Describe the proposed change and get explicit approval
-2. Only after approval: update `api_routes.txt` and implementation
-3. User adds `api-change-approved` label to PR
+1. Describe the proposed API changes and get explicit user approval before changing the implementation or `api_routes.txt`.
+2. **An unambiguous “approved” in chat is sufficient.** Once the user approves the API changes, apply `api-change-approved` to the matching PR on their behalf. Do not ask them to repeat the approval or apply the label themselves.
+3. Approval covers only the changes described. If the PR includes other API changes, get approval for those before labeling it. Never infer approval because a change seems minor or safe.
 
-**NEVER:**
-- Add the `api-change-approved` label yourself
-- Update `api_routes.txt` without explicit approval
-- Assume API changes are "minor" or "safe"
+The label records the user's API approval. Merging still requires passing CI, testing, and explicit merge approval.
 
 ## Engineering Philosophy
 

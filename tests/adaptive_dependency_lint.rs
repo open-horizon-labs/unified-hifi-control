@@ -532,7 +532,7 @@ fn lint_contract_layer_uses_no_panicking_paths() {
 fn lint_public_api_route_contract_is_untouched() {
     // #323 defines a contract; it adds no routes. This guards against a later commit on
     // this branch quietly editing the route contract, which requires explicit maintainer
-    // approval and an `api-change-approved` label that must never be self-applied.
+    // approval before applying the `api-change-approved` label.
     let routes = fs::read_to_string("tests/fixtures/api_routes.txt")
         .expect("tests/fixtures/api_routes.txt readable");
     for forbidden in [
