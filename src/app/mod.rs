@@ -158,11 +158,9 @@ pub fn App() -> Element {
 /// One nonempty, decoded Library URL component. Dioxus escapes it on display.
 /// A real parse error also lets Routable report malformed paths rather than
 /// constructing a route error from String's uninhabited `Infallible`.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibrarySegment(pub String);
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl std::str::FromStr for LibrarySegment {
     type Err = &'static str;
 
@@ -174,7 +172,6 @@ impl std::str::FromStr for LibrarySegment {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl std::fmt::Display for LibrarySegment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
