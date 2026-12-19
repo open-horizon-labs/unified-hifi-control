@@ -1135,7 +1135,7 @@ mod shared_endpoints {
 
         assert_eq!(status, StatusCode::OK);
         let json = assert_json("GET /api/settings", &body);
-        assert!(json.is_object());
+        assert!(json["capabilities"]["mcp_admin"].is_boolean());
     }
 
     /// Test: GET /knob/devices - Registered knob devices

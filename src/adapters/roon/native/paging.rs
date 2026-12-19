@@ -3,6 +3,10 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+mod history;
+
+const PAGE_SIZE: u32 = 100;
+
 struct Query {
     kind: &'static str,
     retain: Method,
@@ -14,6 +18,12 @@ impl Query {
         use Method::*;
         let (kind, retain, release, dispose) = match method {
             TrackQuery => ("TrackLite", RetainPage, ReleasePage, Dispose),
+            HistoryQuery => (
+                "HistoryPlay",
+                HistoryRetainPage,
+                HistoryReleasePage,
+                HistoryDispose,
+            ),
             AlbumQuery => ("AlbumLite", AlbumRetainPage, AlbumReleasePage, AlbumDispose),
             PlaylistItems => (
                 "PlaylistItem",
@@ -43,6 +53,13 @@ struct Rows {
     wrappers: Vec<u64>,
 }
 impl Rows {
+    fn next_page(&mut self) {
+        self.consumed = 0;
+        self.ids.clear();
+        self.wrappers.clear();
+        // A sparse update to a previous row is not a new page member.
+    }
+
     fn observe(&mut self, g: &Graph, kind: &str, want: usize) -> Option<()> {
         let pushes = g.pushed.as_ref()?;
         for &id in &pushes[self.consumed..] {
@@ -97,22 +114,71 @@ impl Session {
             (1..=1000).contains(&limit) && offset <= i32::MAX as u32 - limit,
             "invalid native page"
         );
+        let oid = self.open_query(target, method, profile, &criteria).await?;
+        let result = self.read_pages(oid, &query, offset, limit).await;
+        self.close_query(oid, &query).await?;
+        result
+    }
+
+    async fn open_query(
+        &mut self,
+        target: u64,
+        method: Method,
+        profile: &[u8],
+        criteria: &[u8],
+    ) -> Result<u64> {
         let params = self.inline(
             Schema::VirtualQueryParameters,
-            &[("PageSize", Writer::new().int(100).finish())],
+            &[("PageSize", Writer::new().flex(PAGE_SIZE).finish())],
         )?;
         let args = Writer::new()
             .sooid(profile)
-            .bytes(&criteria)
+            .bytes(criteria)
             .bytes(&params)
             .finish();
         let payload = self.call(target, method, args).await?;
         let oid = Reader::new(&payload).long()?;
         ensure!(oid >= 2, "missing virtual query reference");
-        let result = self.read_pages(oid, &query, offset, limit).await;
+        Ok(oid)
+    }
+
+    async fn close_query(&mut self, oid: u64, query: &Query) -> Result<()> {
         self.send(oid, query.dispose, Vec::new()).await?;
-        self.release_objects(&[oid]).await?;
-        result
+        self.release_objects(&[oid]).await
+    }
+
+    async fn retained_page(
+        &mut self,
+        oid: u64,
+        q: &Query,
+        page: u32,
+        want: usize,
+        rows: &mut Rows,
+        ready: impl Fn(&Graph, &[u64]) -> bool,
+    ) -> Result<()> {
+        let arg = Writer::new().flex(page).finish();
+        self.graph.pushed = Some(Vec::new());
+        if let Err(error) = self.call(oid, q.retain, arg.clone()).await {
+            self.graph.pushed = None;
+            return Err(error);
+        }
+        let observed = self
+            .wait_for(5000, |g| {
+                rows.observe(g, q.kind, want)?;
+                ready(g, &rows.ids[..want]).then_some(())
+            })
+            .await;
+        self.graph.pushed = None;
+        if !self.broken {
+            self.send(oid, q.release, arg).await?;
+            self.release_objects(&rows.wrappers).await?;
+        }
+        observed?;
+        ensure!(
+            rows.ids.len() <= PAGE_SIZE as usize,
+            "ambiguous native page membership"
+        );
+        Ok(())
     }
 
     async fn read_pages(&mut self, oid: u64, q: &Query, offset: u32, limit: u32) -> Result<Value> {
@@ -138,26 +204,13 @@ impl Session {
         let mut budget = ProjectionBudget::default();
         let mut at = offset;
         while at < end {
-            let page = at / 100;
-            let skip = (at % 100) as usize;
-            let next = end.min((page + 1) * 100);
+            let page = at / PAGE_SIZE;
+            let skip = (at % PAGE_SIZE) as usize;
+            let next = end.min((page + 1) * PAGE_SIZE);
             let want = skip + (next - at) as usize;
-            let arg = Writer::new().flex(page).finish();
-            self.graph.pushed = Some(Vec::new());
             let mut rows = Rows::default();
-            let acquired = self.call(oid, q.retain, arg.clone()).await;
-            let result = if acquired.is_ok() {
-                let observed = self.wait_for(5000, |g| rows.observe(g, q.kind, want)).await;
-                self.graph.pushed = None;
-                self.send(oid, q.release, arg).await?;
-                self.release_objects(&rows.wrappers).await?;
-                observed
-            } else {
-                self.graph.pushed = None;
-                acquired.map(drop)
-            };
-            result?;
-            ensure!(rows.ids.len() <= 100, "ambiguous native page membership");
+            self.retained_page(oid, q, page, want, &mut rows, |_, _| true)
+                .await?;
             for &item in &rows.ids[skip..want] {
                 items.push(self.project_object(item, 2, &mut budget)?);
             }

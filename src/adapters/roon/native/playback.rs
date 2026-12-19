@@ -201,7 +201,7 @@ fn reference(value: &Value) -> Result<u64> {
 
 type Fields = Map<String, Value>;
 
-fn fields<'a>(g: &'a Graph, v: &'a Value) -> Result<&'a Fields> {
+pub(super) fn fields<'a>(g: &'a Graph, v: &'a Value) -> Result<&'a Fields> {
     if v.get("$ref").is_some() {
         return Ok(&g
             .get(reference(v)?)
@@ -220,7 +220,7 @@ fn field<'a>(f: &'a Fields, name: &str) -> &'a Value {
 
 // DataList (inline or referenced), ordinary array, or LengthPrefixed list.
 // Partial lists must never be used to infer membership or a missing control.
-fn items<'a>(g: &'a Graph, v: &'a Value, codec: u8) -> Result<Cow<'a, [Value]>> {
+pub(super) fn items<'a>(g: &'a Graph, v: &'a Value, codec: u8) -> Result<Cow<'a, [Value]>> {
     match v {
         Value::Null => Ok(Cow::Borrowed(&[])),
         Value::Array(a) => Ok(Cow::Borrowed(a)),

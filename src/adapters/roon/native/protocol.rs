@@ -15,6 +15,12 @@ macro_rules! methods {
 }
 
 methods! {
+    // VirtualHistoryQuery lifecycle: arthursoares/roon-api-reverse-engineering
+    // 8311e7068ed2a5e2fe0ac71b3dd0b3b32b3c6ef9, history-export.ts (MIT).
+     HistoryQuery => "Sooloos.Broker.Api.Library::VirtualHistoryQuery(System.Sooid, Sooloos.Broker.Api.HistoryQueryCriteria, Sooloos.Broker.Api.VirtualQueryParameters, Base.ResultCallback<Sooloos.Broker.Api.VirtualHistoryPlayQuery>)",
+     HistoryRetainPage => "Sooloos.Broker.Api.VirtualHistoryPlayQuery::RetainPage(int, Base.ResultCallback)",
+     HistoryReleasePage => "Sooloos.Broker.Api.VirtualHistoryPlayQuery::ReleasePage(int, Base.ResultCallback)",
+     HistoryDispose => "Sooloos.Broker.Api.VirtualHistoryPlayQuery::Dispose()",
     TrackQuery => "Sooloos.Broker.Api.Library::VirtualTrackQuery(System.Sooid, Sooloos.Broker.Api.TrackQueryCriteria, Sooloos.Broker.Api.VirtualQueryParameters, Base.ResultCallback<Sooloos.Broker.Api.VirtualTrackLiteQuery>)",
     RetainPage => "Sooloos.Broker.Api.VirtualTrackLiteQuery::RetainPage(int, Base.ResultCallback)",
     ReleasePage => "Sooloos.Broker.Api.VirtualTrackLiteQuery::ReleasePage(int, Base.ResultCallback)",

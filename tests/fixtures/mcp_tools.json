@@ -1,4 +1,52 @@
 {
+  "hifi_admin": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Manage adapters and Roon permissions. Requires MCP opt-in in Settings. No credentials.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "settings_read lists switches; set changes one.",
+          "type": "string"
+        },
+        "confirm": {
+          "description": "For set: true only after user confirmation.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "For set: desired on/off state.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "description": "Only when enabling roon_history: exact ID from hifi_profiles. Shares past plays with MCP clients.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "setting": {
+          "description": "For set: exact name from settings_read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    }
+  },
   "hifi_album": {
     "annotations": {
       "readOnlyHint": true

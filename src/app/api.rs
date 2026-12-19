@@ -239,18 +239,30 @@ pub struct RoonConnectionCommand {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CapabilitySettings {
+    /// Server MCP may manage switches only after a separate Settings opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_admin: Option<bool>,
     /// Only an explicit choice overrides legacy server configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_direct: Option<bool>,
     /// Absent in a settings update means leave the owner's choice unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_native_writes: Option<bool>,
+    /// Omit to preserve consent; an empty string explicitly stops importing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_history_profile_id: Option<String>,
     /// One request for the displayed registration, never a saved preference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_connection: Option<RoonConnectionCommand>,
 }
 
 impl CapabilitySettings {
+    pub fn roon_history_profile(&self) -> Option<&str> {
+        self.roon_history_profile_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
     pub fn roon_native_writes_enabled(&self) -> bool {
         self.roon_native_writes.unwrap_or(false)
     }

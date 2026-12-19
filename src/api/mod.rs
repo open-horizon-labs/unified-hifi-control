@@ -3979,7 +3979,12 @@ pub fn load_app_settings() -> AppSettings {
 fn apply_settings_defaults(settings: &mut AppSettings) {
     // Session commands have no persistent meaning, including in hand-edited files.
     settings.capabilities.roon_connection = None;
-    // Always return an explicit boolean, including for older files and fresh installs.
+    // Always return explicit booleans, including for older files and fresh installs.
+    settings.capabilities.mcp_admin.get_or_insert(false);
+    settings
+        .capabilities
+        .roon_history_profile_id
+        .get_or_insert_with(String::new);
     settings.capabilities.roon_native_writes =
         Some(settings.capabilities.roon_native_writes_enabled());
 
@@ -4024,6 +4029,18 @@ static SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// point: a caller that loaded beforehand would be acting on state that another writer may already
 /// have replaced.
 fn mutate_app_settings(mutate: impl FnOnce(&mut AppSettings)) -> bool {
+    try_mutate_app_settings(|current| {
+        mutate(current);
+        Ok(())
+    })
+    .is_ok()
+}
+
+/// A rejected edit must not write even an unchanged snapshot. Return the
+/// committed settings so a caller never has to re-read after releasing the lock.
+fn try_mutate_app_settings<T>(
+    mutate: impl FnOnce(&mut AppSettings) -> Result<T, SettingsUpdateError>,
+) -> Result<(T, AppSettings), SettingsUpdateError> {
     let _guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4040,15 +4057,19 @@ fn mutate_app_settings(mutate: impl FnOnce(&mut AppSettings)) -> bool {
         Ok(None) => (AppSettings::default(), None),
         Err(error) => {
             tracing::error!(%error, "Could not load app settings for update");
-            return false;
+            return Err(SettingsUpdateError::Save);
         }
     };
     apply_settings_defaults(&mut settings);
-    mutate(&mut settings);
-    save_settings_locked(&StoredSettings {
+    let result = mutate(&mut settings)?;
+    let stored = StoredSettings {
         settings,
         zone_metadata,
-    })
+    };
+    if !save_settings_locked(&stored) {
+        return Err(SettingsUpdateError::Save);
+    }
+    Ok((result, stored.settings))
 }
 
 /// Only the on-disk representation contains room metadata, and only the dedicated
@@ -4131,15 +4152,21 @@ fn save_settings_locked(settings: &impl Serialize) -> bool {
     }
 }
 
+impl AppSettings {
+    pub(crate) fn direct_roon_allowed(&self) -> bool {
+        self.capabilities.roon_direct.unwrap_or_else(|| {
+            matches!(
+                crate::adapters::roon::supplemental::NativeConfig::from_owner(),
+                Ok(Some(_))
+            )
+        })
+    }
+}
+
 /// GET /api/settings - Get app settings
 pub async fn api_settings_get_handler() -> impl IntoResponse {
     let mut settings = load_app_settings();
-    settings.capabilities.roon_direct.get_or_insert_with(|| {
-        matches!(
-            crate::adapters::roon::supplemental::NativeConfig::from_owner(),
-            Ok(Some(_))
-        )
-    });
+    settings.capabilities.roon_direct = Some(settings.direct_roon_allowed());
     Json(settings)
 }
 
@@ -4169,11 +4196,13 @@ pub async fn spotify_account_handler(
 /// POST /api/settings - Update app settings with dynamic adapter enable/disable
 pub async fn api_settings_post_handler(
     State(state): State<AppState>,
-    Json(new_settings): Json<AppSettings>,
+    Json(mut new_settings): Json<AppSettings>,
 ) -> impl IntoResponse {
     if let Some(command) = new_settings.capabilities.roon_connection {
         if new_settings.capabilities.roon_direct.is_some()
             || new_settings.capabilities.roon_native_writes.is_some()
+            || new_settings.capabilities.roon_history_profile_id.is_some()
+            || new_settings.capabilities.mcp_admin.is_some()
         {
             return Json(
                 serde_json::json!({"ok":false,"error":"Change Roon permissions separately from connection actions."}),
@@ -4184,62 +4213,99 @@ pub async fn api_settings_post_handler(
             Err(error) => serde_json::json!({"ok":false,"error":error.to_string()}),
         });
     }
-    // Never queue a stale snapshot behind an in-flight lifecycle change.
-    let Ok(_update) = state.coordinator.settings_update.try_acquire() else {
-        return Json(
-            serde_json::json!({"ok":false,"error":"Another settings update is in progress. Reload settings and try again."}),
-        );
-    };
-    // Carry the zone fields forward when the body did not mention them. This endpoint saves its
-    // request body wholesale, and its main caller -- the settings page -- builds an `AppSettings`
-    // from its own form fields, which do not include the zone preferences. Without this, toggling
-    // any adapter would unhide every zone the user had hidden. An explicit `"hidden_zones": []`
-    // still clears.
-    //
-    // The merge happens inside the write lock, and reads the settings from inside it too. Doing the
-    // load outside would reintroduce exactly the race the carry-forward exists to prevent: a zone
-    // hidden between the load and the save would be carried forward from stale state and lost.
-    let mut new_settings = new_settings;
-    let mut old_settings = AppSettings::default();
-    let saved = mutate_app_settings(|current| {
-        old_settings = current.clone();
-        if new_settings.hidden_zones.is_none() {
-            new_settings.hidden_zones = current.hidden_zones.clone();
+    let profile = new_settings.capabilities.roon_history_profile_id.take();
+    let result = update_settings(&state, profile, |current| {
+        // Legacy clients omit zone preferences and permissions. Carry those
+        // forward under the same lock as the replacement, including revocations.
+        let mut next = new_settings;
+        next.hidden_zones = next.hidden_zones.or_else(|| current.hidden_zones.take());
+        next.zone_order = next.zone_order.or_else(|| current.zone_order.take());
+        next.zone_names = next.zone_names.or_else(|| current.zone_names.take());
+        let caps = &mut next.capabilities;
+        caps.mcp_admin = caps.mcp_admin.or(current.capabilities.mcp_admin);
+        caps.roon_direct = caps.roon_direct.or(current.capabilities.roon_direct);
+        caps.roon_native_writes = caps
+            .roon_native_writes
+            .or(current.capabilities.roon_native_writes);
+        *current = next;
+        Ok(())
+    })
+    .await;
+    Json(match result {
+        Ok(_) => serde_json::json!({"ok":true}),
+        Err(error) => serde_json::json!({"ok":false,"error":error.to_string()}),
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SettingsUpdateError {
+    #[error("Another settings update is in progress. Reload settings and try again.")]
+    Busy,
+    #[error("Failed to save settings")]
+    Save,
+    #[error("Could not enable {name}: {detail}")]
+    Start { name: &'static str, detail: String },
+    #[error("In Settings → Capabilities, turn on Allow agents to manage settings via MCP.")]
+    AdminDisabled,
+    #[error("Choose a setting from settings_read.")]
+    UnknownSetting,
+    #[error("Connect directly to your paired Roon Server and choose a current profile.")]
+    HistoryProfile,
+}
+
+/// Both the Settings form and scoped MCP edits use this transaction. The edit
+/// sees the latest file, never a snapshot read before taking the lifecycle lock.
+pub(crate) async fn update_settings(
+    state: &AppState,
+    profile: Option<String>,
+    edit: impl FnOnce(&mut AppSettings) -> Result<(), SettingsUpdateError>,
+) -> Result<AppSettings, SettingsUpdateError> {
+    let _update = state
+        .coordinator
+        .settings_update
+        .try_acquire()
+        .map_err(|_| SettingsUpdateError::Busy)?;
+    // Never await a native read under the file lock. Turning off works offline,
+    // as do unrelated changes from clients that round-trip the current ID.
+    if let Some(id) = profile.as_deref().filter(|id| !id.is_empty()) {
+        if state.app_settings().capabilities.roon_history_profile() != Some(id)
+            && !roon_connection::has_profile(state, id).await
+        {
+            return Err(SettingsUpdateError::HistoryProfile);
         }
-        if new_settings.zone_order.is_none() {
-            new_settings.zone_order = current.zone_order.clone();
-        }
-        if new_settings.zone_names.is_none() {
-            new_settings.zone_names = current.zone_names.clone();
-        }
-        if new_settings.capabilities.roon_direct.is_none() {
-            new_settings.capabilities.roon_direct = current.capabilities.roon_direct;
-        }
-        if new_settings.capabilities.roon_native_writes.is_none() {
-            new_settings.capabilities.roon_native_writes = current.capabilities.roon_native_writes;
-        }
+    }
+    let (old_settings, new_settings) = try_mutate_app_settings(|current| {
+        let old = current.clone();
+        edit(current)?;
+        current.capabilities.roon_history_profile_id =
+            profile.or_else(|| old.capabilities.roon_history_profile_id.clone());
         // Provenance for the MQTT toggle (#613), decided here rather than
         // taken from the body: a request that flips `mqtt` from off to on is
         // a person clicking a switch, which is exactly what makes the
         // "Home Assistant isn't receiving this" warning fair to show. Turning
         // it off clears the flag, so a later automatic enable does not
         // inherit a choice made about a different broker.
-        new_settings.mqtt_enabled_by = if new_settings.adapters.mqtt {
-            if current.adapters.mqtt {
-                current.mqtt_enabled_by
+        current.mqtt_enabled_by = if current.adapters.mqtt {
+            if old.adapters.mqtt {
+                old.mqtt_enabled_by
             } else {
                 credentials::MqttEnableSource::User
             }
         } else {
             credentials::MqttEnableSource::Automatic
         };
-        *current = new_settings.clone();
-    });
-
-    if !saved {
-        return Json(serde_json::json!({"ok": false, "error": "Failed to save settings"}));
-    }
+        Ok(old)
+    })?;
     let roon_native_writes = new_settings.capabilities.roon_native_writes_enabled();
+    let previous = old_settings.capabilities.roon_history_profile();
+    let next = new_settings.capabilities.roon_history_profile();
+    let history = state
+        .reliable_commands
+        .as_ref()
+        .filter(|_| previous != next);
+    if let Some(gateway) = history.filter(|_| previous.is_some()) {
+        gateway.set_roon_history_profile(None).await;
+    }
     // Revoke immediately, before awaiting any adapter transition. New grants
     // wait until the rest of the update succeeds.
     if !roon_native_writes {
@@ -4248,7 +4314,7 @@ pub async fn api_settings_post_handler(
     let direct_changed =
         old_settings.capabilities.roon_direct != new_settings.capabilities.roon_direct;
     if direct_changed && new_settings.capabilities.roon_direct == Some(false) {
-        roon_connection::allow(&state, false).await;
+        roon_connection::allow(state, false).await;
     }
 
     // Compare adapter enabled states and start/stop as needed
@@ -4350,15 +4416,17 @@ pub async fn api_settings_post_handler(
                                 old_settings.capabilities.roon_native_writes_enabled(),
                             );
                             if direct_changed {
-                                roon_connection::allow(&state, old_settings.capabilities.roon_direct.unwrap_or_else(|| {
-                                    matches!(crate::adapters::roon::supplemental::NativeConfig::from_owner(), Ok(Some(_)))
-                                })).await;
+                                roon_connection::allow(state, old_settings.direct_roon_allowed())
+                                    .await;
+                            }
+                            if let Some(gateway) = history {
+                                gateway.set_roon_history_profile(previous).await;
                             }
                         }
-                        return Json(serde_json::json!({
-                            "ok": false,
-                            "error": format!("Could not enable {name}: {error}"),
-                        }));
+                        return Err(SettingsUpdateError::Start {
+                            name,
+                            detail: error.to_string(),
+                        });
                     }
                 }
             } else {
@@ -4393,9 +4461,12 @@ pub async fn api_settings_post_handler(
     // Settings were persisted up front; all requested runtime transitions succeeded.
     state.aggregator.set_roon_native_writes(roon_native_writes);
     if direct_changed && new_settings.capabilities.roon_direct == Some(true) {
-        roon_connection::allow(&state, true).await;
+        roon_connection::allow(state, true).await;
     }
-    Json(serde_json::json!({"ok": true}))
+    if let Some(gateway) = history.filter(|_| next.is_some()) {
+        gateway.set_roon_history_profile(next).await;
+    }
+    Ok(new_settings)
 }
 
 /// One row of the zone management list.
@@ -5172,12 +5243,13 @@ mod tests {
             )
         };
         for body in [
-            serde_json::json!({"capabilities":{"roon_direct":true}}),
+            serde_json::json!({"capabilities":{"roon_direct":true, "mcp_admin":true}}),
             serde_json::json!({"hide_knobs_page":true}),
         ] {
             assert_eq!(response_json(post(body).await).await["ok"], true);
             let settings = response_json(api_settings_get_handler().await).await;
             assert_eq!(settings["capabilities"]["roon_direct"], true);
+            assert_eq!(settings["capabilities"]["mcp_admin"], true);
             assert_eq!(settings["capabilities"]["roon_native_writes"], false);
         }
         let stale = serde_json::json!({"capabilities":{
@@ -5318,6 +5390,60 @@ mod tests {
             !state.coordinator.is_running("hqplayer").await,
             "an unconfigured adapter must stay idle, not be marked running"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn mcp_admin_rolls_back_failed_starts_and_revokes_live_writes() {
+        use crate::mcp::tools::admin::{handle_admin, HifiAdminTool};
+
+        let dir = tempfile::tempdir().unwrap();
+        env::set_var("UHC_CONFIG_DIR", dir.path());
+        let state = app_state_with_startable(Arc::new(FailingAdapter("lms"))).await;
+        state.coordinator.register("lms", false).await;
+        let mut settings = AppSettings::default();
+        settings.capabilities.mcp_admin = Some(true);
+        settings.hidden_zones = Some(vec!["roon:private".into()]);
+        assert!(save_app_settings(&settings));
+        let set = |name: &str, enabled| {
+            handle_admin(
+                &state,
+                HifiAdminTool {
+                    action: "set".into(),
+                    setting: Some(name.into()),
+                    enabled: Some(enabled),
+                    confirm: Some(true),
+                    profile_id: None,
+                },
+            )
+        };
+        {
+            let _busy = state.coordinator.settings_update.try_acquire().unwrap();
+            let busy = set("roon_native_writes", true).await.unwrap();
+            assert_eq!(busy.is_error, Some(true));
+            assert!(!load_app_settings()
+                .capabilities
+                .roon_native_writes_enabled());
+        }
+        let grant = set("roon_native_writes", true).await.unwrap();
+        assert_ne!(grant.is_error, Some(true));
+        let lease = state.aggregator.roon_native_write_grant().unwrap();
+
+        let failed = set("lms", true).await.unwrap();
+        assert_eq!(failed.is_error, Some(true));
+        assert!(!serde_json::to_string(&failed)
+            .unwrap()
+            .contains("connection refused"));
+        let after = load_app_settings();
+        assert!(!after.adapters.lms);
+        assert!(!state.coordinator.is_enabled("lms").await);
+        assert_eq!(after.hidden_zone_ids(), ["roon:private"]);
+        assert!(!lease.is_cancelled());
+
+        let revoke = set("roon_native_writes", false).await.unwrap();
+        assert_ne!(revoke.is_error, Some(true));
+        assert!(lease.is_cancelled());
+        env::remove_var("UHC_CONFIG_DIR");
     }
 
     /// The other half of issue #544: a *configured* adapter whose runtime

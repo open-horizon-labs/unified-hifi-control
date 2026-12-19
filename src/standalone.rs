@@ -803,7 +803,22 @@ mod tests {
         assert!(!engine
             .tools()
             .iter()
-            .any(|tool| tool.name.starts_with("hifi_hqplayer") || tool.name == "hifi_devices"));
+            .any(|tool| tool.name.starts_with("hifi_hqplayer")
+                || matches!(tool.name.as_str(), "hifi_devices" | "hifi_admin")));
+        let admin = engine
+            .call_tool(
+                "hifi_admin".into(),
+                Some(Map::from_iter([(
+                    "action".into(),
+                    Value::from("settings_read"),
+                )])),
+            )
+            .await?;
+        assert_eq!(admin["isError"], true);
+        assert!(admin["structuredContent"]["refusal"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("embedded MCP"));
         // Cached tools must follow the same switches as a fresh list; inventory can
         // otherwise succeed against an inactive device service.
         let disabled = engine

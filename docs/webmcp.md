@@ -30,10 +30,8 @@ without any MCP client configuration.
 
 ## Tool policy
 
-UHC's MCP surface today is entirely playback/content tools (`hifi_zones`,
-`hifi_control`, `hifi_search`, ...). [#543](https://github.com/open-horizon-labs/unified-hifi-control/issues/543)
-plans an owner/admin tool (`hifi_admin`) for credential and
-provider-configuration operations.
+The server's opt-in `hifi_admin` tool can change adapter settings and Roon
+permissions. The in-page bridge never registers it, even after opt-in.
 
 A WebMCP tool runs with the *page's* ambient authority -- there is no
 separate consent step per tool the way an external MCP client integration
@@ -50,8 +48,7 @@ controller session. So the bridge is **deny-by-default**, in
   like admin/owner/credential surface (`/^hifi_admin/i`, `/\bowner\b/i`,
   `/\badmin\b/i`, `/\bcredential/i`) is still refused.
 
-When `hifi_admin` (or any future owner-only tool) lands, it must **not** be
-added to `TOOL_ALLOWLIST`.
+Keep `hifi_admin` and future owner-only tools out of `TOOL_ALLOWLIST`.
 
 ## Controller-auth
 

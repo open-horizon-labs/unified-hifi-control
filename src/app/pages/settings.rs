@@ -356,12 +356,14 @@ enum ProviderActionState {
 /// A Settings switch is persisted server-side before the page is refreshed.
 /// This keeps adapter lifecycle changes transactional and gives the next page
 /// render one authoritative configuration to hydrate from.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SettingsToggle {
+    RoonHistory(String),
     Adapter(AdapterToggle, bool),
     HideKnobs(bool),
     RoonDirect(bool),
     RoonNativeWrites(bool),
+    McpAdmin(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -406,9 +408,13 @@ fn settings_with_toggle(mut settings: AppSettings, toggle: SettingsToggle) -> Ap
         }
         SettingsToggle::Adapter(AdapterToggle::Mqtt, enabled) => settings.adapters.mqtt = enabled,
         SettingsToggle::HideKnobs(enabled) => settings.hide_knobs_page = !enabled,
+        SettingsToggle::McpAdmin(enabled) => settings.capabilities.mcp_admin = Some(enabled),
         SettingsToggle::RoonDirect(enabled) => settings.capabilities.roon_direct = Some(enabled),
         SettingsToggle::RoonNativeWrites(enabled) => {
             settings.capabilities.roon_native_writes = Some(enabled);
+        }
+        SettingsToggle::RoonHistory(profile) => {
+            settings.capabilities.roon_history_profile_id = Some(profile);
         }
     }
     settings
@@ -450,6 +456,8 @@ fn persist_settings_then_reload(requested: impl serde::Serialize + 'static) {
     });
 }
 
+const ROON_EDITS_LABEL: &str = "Allow edits through the direct Roon connection";
+
 #[component]
 fn FeatureToggle(
     label: &'static str,
@@ -480,7 +488,8 @@ fn FeatureToggle(
                 "Enable MQTT/Home Assistant" => "adapters.mqtt",
                 "Show Controllers page" => "hide_knobs_page",
                 "Allow direct Roon connection" => "capabilities.roon_direct",
-                "Allow native Roon writes" => "capabilities.roon_native_writes",
+                ROON_EDITS_LABEL => "capabilities.roon_native_writes",
+                "Allow agents to manage settings via MCP" => "capabilities.mcp_admin",
                 _ => "",
             },
             onclick: move |event| onclick.call(event),
@@ -520,11 +529,114 @@ fn roon_action(status: &RoonStatus) -> Option<RoonAction> {
     })
 }
 
+#[derive(serde::Deserialize)]
+struct HistoryProfile {
+    id: String,
+    name: Option<String>,
+}
+
 #[component]
-fn RoonCapabilities(
+fn RoonHistoryChoice(
+    saved: String,
+    zone: Option<String>,
+    disabled: bool,
+    on_save: EventHandler<String>,
+) -> Element {
+    #[derive(serde::Deserialize)]
+    struct Profiles {
+        profiles: Vec<HistoryProfile>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        data: Profiles,
+    }
+
+    let ready = zone.is_some();
+    let mut selected = use_signal(|| saved.clone());
+    let mut profiles = use_resource(use_reactive!(|zone| async move {
+        let body = serde_json::json!({"zone_id": zone?});
+        crate::app::api::post_json::<_, Reply>("/api/profiles", &body)
+            .await
+            .ok()
+            .map(|reply| reply.data.profiles)
+    }));
+    let result = profiles.read();
+    let choices = result
+        .as_ref()
+        .and_then(Option::as_deref)
+        .unwrap_or_default();
+    let missing = !saved.is_empty() && !choices.iter().any(|p| p.id == saved);
+    let changed = *selected.read() != saved
+        && (selected.read().is_empty() || choices.iter().any(|p| p.id == *selected.read()));
+    rsx! {
+        div { class: "border-t border-default pt-5",
+            label { r#for: "roon-history-profile", class: "font-medium", "Roon listening history" }
+            p { id: "roon-history-help", class: "text-secondary text-sm",
+                "Share up to 28 days of one profile’s past plays with MCP clients. Roon doesn’t identify rooms. No edit permission needed."
+            }
+            div { class: "mt-3 flex flex-wrap items-center gap-2",
+                select {
+                    id: "roon-history-profile",
+                    class: "input w-auto max-w-full min-w-48",
+                    aria_describedby: "roon-history-help",
+                    disabled: disabled || (choices.is_empty() && saved.is_empty()),
+                    onchange: move |event| selected.set(event.value()),
+                    option { value: "", selected: selected.read().is_empty(), "Off" }
+                    if missing {
+                        option { value: "{saved}", selected: *selected.read() == saved, "Saved profile (unavailable)" }
+                    }
+                    for profile in choices {
+                        option {
+                            key: "{profile.id}",
+                            value: "{profile.id}",
+                            selected: profile.id == *selected.read(),
+                            if let Some(name) = profile.name.as_deref().filter(|name| !name.trim().is_empty()) {
+                                "{name}"
+                            } else {
+                                "Unnamed profile"
+                            }
+                            if choices.iter().filter(|p| p.name == profile.name).nth(1).is_some() {
+                                " ({profile.id})"
+                            }
+                        }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "btn btn-outline disabled:opacity-50",
+                    disabled: disabled || !changed,
+                    onclick: move |_| on_save.call(selected()),
+                    if selected.read().is_empty() && !saved.is_empty() {
+                        "Stop importing"
+                    } else {
+                        "Import history"
+                    }
+                }
+            }
+            p { class: "mt-2 text-sm text-secondary", role: "status",
+                if !ready {
+                    "Connect directly to your paired Roon Server to choose a profile."
+                } else if result.is_none() {
+                    "Loading profiles…"
+                } else if choices.is_empty() || missing {
+                    "Can’t find the profile on this server. "
+                    button { r#type: "button", class: "underline", onclick: move |_| profiles.restart(), "Reload profiles" }
+                } else if !saved.is_empty() {
+                    "UHC refreshes every 15 minutes. Choose Off to clear imported plays."
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ServerCapabilities(
     enabled: bool,
     direct_allowed: bool,
     writes_allowed: bool,
+    history_profile: String,
+    managed_zones: Resource<Option<ManagedZonesResponse>>,
+    mcp_admin: bool,
     loaded: bool,
     settings_failed: bool,
     status: Resource<Option<RoonStatus>>,
@@ -535,6 +647,17 @@ fn RoonCapabilities(
     let result = status.read();
     let current = result.as_ref().and_then(Option::as_ref);
     let direct = current.and_then(|s| s.direct.as_ref());
+    let paired_session = direct
+        .filter(|d| enabled && direct_allowed && d.state == "ready" && !d.temporary)
+        .and_then(|d| d.session_id.as_deref());
+    let history_zone = paired_session.and_then(|_| {
+        let zones = managed_zones.read();
+        let zones = &zones.as_ref()?.as_ref()?.zones;
+        zones
+            .iter()
+            .find(|z| z.zone_id.starts_with("roon:") && !z.hidden)
+            .map(|z| z.zone_id.clone())
+    });
     let action = if enabled && direct_allowed && loaded {
         current.and_then(roon_action)
     } else {
@@ -594,7 +717,7 @@ fn RoonCapabilities(
                     div { class: "min-w-0",
                         p { class: "font-medium", "Allow direct Roon connection" }
                         p { class: "text-secondary text-sm",
-                            "Let UHC connect directly to your paired Roon Server for actions the extension doesn’t support. This connection uses an unofficial interface."
+                            "Browse profiles, Favorites and Listen Later on your paired Roon Server. This unofficial connection works without edit permission. Choose a profile below to import past plays."
                         }
                         if enabled && direct_allowed {
                             if let Some(direct) = direct {
@@ -617,9 +740,9 @@ fn RoonCapabilities(
                                         " This session allows playback only and ends when you approve the extension."
                                     } else if direct.state == "ready" {
                                         if direct.writes_enabled {
-                                            " Library edits are enabled."
+                                            " Edits allowed."
                                         } else {
-                                            " Library edits are off."
+                                            " Read-only."
                                         }
                                     }
                                 }
@@ -644,9 +767,19 @@ fn RoonCapabilities(
                     }
                 }
 
+                RoonHistoryChoice {
+                    saved: history_profile,
+                    zone: history_zone,
+                    disabled,
+                    on_save: move |profile| {
+                        saving.set(true);
+                        on_toggle.call(SettingsToggle::RoonHistory(profile));
+                    },
+                }
+
                 div { class: "border-t border-default pt-5 flex items-start gap-4",
                     FeatureToggle {
-                        label: "Allow native Roon writes",
+                        label: ROON_EDITS_LABEL,
                         enabled: writes_allowed,
                         disabled,
                         onclick: move |_| {
@@ -655,9 +788,34 @@ fn RoonCapabilities(
                         }
                     }
                     div {
-                        p { class: "font-medium", "Allow native Roon writes" }
+                        p { class: "font-medium", "{ROON_EDITS_LABEL}" }
+                        p { class: "text-secondary text-sm", "Turn this on to let apps and agents:" }
+                        ul { class: "my-2 list-disc pl-5 text-sm text-secondary space-y-1",
+                            li { "Add or remove Favorites." }
+                            li { "Manage Listen Later." }
+                            li { "Add albums to your library." }
+                            li { "Edit playlists and remove queued tracks." }
+                        }
                         p { class: "text-secondary text-sm",
-                            "Let authorized controllers edit your library and queue over the paired direct connection. This permission never applies while waiting for approval."
+                            "These changes appear in Roon and require an approved extension. Leave this off for browsing and normal playback."
+                        }
+                    }
+                }
+
+                div { class: "border-t border-default pt-5 flex items-start gap-4",
+                    FeatureToggle {
+                        label: "Allow agents to manage settings via MCP",
+                        enabled: mcp_admin,
+                        disabled,
+                        onclick: move |_| {
+                            saving.set(true);
+                            on_toggle.call(SettingsToggle::McpAdmin(!mcp_admin));
+                        }
+                    }
+                    div {
+                        p { class: "font-medium", "Allow agents to manage settings via MCP (alpha)" }
+                        p { class: "text-secondary text-sm",
+                            "Any MCP client can turn adapters on or off, allow Roon edits and choose whose Roon history to share. Enable only on a trusted network."
                         }
                     }
                 }
@@ -2321,10 +2479,17 @@ pub fn Settings() -> Element {
                 }
             }
 
-            RoonCapabilities {
+            ServerCapabilities {
                 enabled: roon_enabled(),
                 direct_allowed: roon_direct(),
                 writes_allowed: roon_native_writes(),
+                history_profile: confirmed_settings.read().as_ref().unwrap_or(&initial_settings)
+                    .capabilities.roon_history_profile().unwrap_or_default().to_owned(),
+                managed_zones,
+                mcp_admin: confirmed_settings.read().as_ref().map_or(
+                    initial_settings.capabilities.mcp_admin == Some(true),
+                    |s| s.capabilities.mcp_admin == Some(true),
+                ),
                 loaded: confirmed_settings.read().is_some(),
                 settings_failed: matches!(settings.read().as_ref(), Some(None)),
                 status: roon_status,
@@ -3910,12 +4075,22 @@ mod tests {
         settings.capabilities = serde_json::from_value(serde_json::json!({
             "roon_native_writes": true,
             "roon_direct": true,
+            "roon_history_profile_id": "1122",
+            "mcp_admin": true,
             "roon_connection": {"action": "use_while_waiting", "session_id": "stale"}
         }))
         .unwrap();
 
         for (toggle, expected) in [
             (SettingsToggle::HideKnobs(false), serde_json::json!({})),
+            (
+                SettingsToggle::RoonHistory(String::new()),
+                serde_json::json!({"roon_history_profile_id": ""}),
+            ),
+            (
+                SettingsToggle::McpAdmin(false),
+                serde_json::json!({"mcp_admin": false}),
+            ),
             (
                 SettingsToggle::RoonDirect(false),
                 serde_json::json!({"roon_direct": false}),

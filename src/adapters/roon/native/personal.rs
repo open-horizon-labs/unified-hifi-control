@@ -214,7 +214,7 @@ fn profile_view(p: &Object) -> Result<Value> {
     Ok(json!({"id":id,"name":p.field("Name").as_str()}))
 }
 
-fn profile(s: &Session, id: &str) -> Result<(u64, Vec<u8>)> {
+pub(super) fn profile(s: &Session, id: &str) -> Result<(u64, Vec<u8>)> {
     let (oid, pid) = s.profile(id)?;
     ensure!(
         !pid.is_empty()

@@ -123,7 +123,7 @@ impl Worker {
         bridge
             .commands
             .roon_connection
-            .initialize(pin, enabled, server)?;
+            .initialize(pin, enabled, server, &bridge.ingress)?;
         Some(Arc::new(Self {
             bridge,
             lifecycle: Semaphore::new(1),
@@ -239,6 +239,8 @@ async fn supervise(
         };
         if let Some(rooms) = source.rooms.as_mut() {
             rooms.retire(bridge).await;
+        } else if let Some(history) = bridge.commands.roon_connection.history() {
+            history.disconnect().await;
         }
         let Some(result) = attempt else { break };
         if let Err(error) = result {
@@ -343,8 +345,22 @@ impl<'a> Publisher<'a> {
             writes_enabled: !matches!(access, Access::Temporary { library: false }),
         }))
         .await?;
+        let control = self
+            .bridge
+            .commands
+            .roon_connection
+            .history()
+            .filter(|_| !temporary);
+        let history = async {
+            if let Some(control) = control {
+                control.run(config.address, config.broker_id).await;
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::pin!(history);
         loop {
             let work = tokio::select! {
+                _ = &mut history => unreachable!(),
                 result=session.idle()=>{
                     result?;
                     if let Some(rooms) = self.rooms.as_mut() {

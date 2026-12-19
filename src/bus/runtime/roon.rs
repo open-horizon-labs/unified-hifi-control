@@ -106,6 +106,11 @@ impl NativeRoonProjection {
 }
 
 impl CommandGateway {
+    /// Apply the owner's persisted selection, independently of library edits.
+    pub async fn set_roon_history_profile(&self, profile: Option<&str>) {
+        self.roon_connection.select_history(profile).await;
+    }
+
     pub(crate) fn register_roon_native(
         &self,
         epoch: u64,
