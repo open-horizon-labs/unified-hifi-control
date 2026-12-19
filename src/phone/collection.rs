@@ -1,7 +1,7 @@
 //! Profile-bound native library selections. These are not extension search/play IDs.
 use super::{payload, Shelf};
 use crate::{
-    adapters::roon::native::{playback, Request as NativeRequest},
+    adapters::roon::native::{plain_credit, playback, Request as NativeRequest},
     api::AppState,
     bus::{runtime::CommandDeadlines, Zone},
     mcp::tools::library,
@@ -111,12 +111,9 @@ pub(super) fn media(
         .or_else(|| text(&album["PerformedBy"]))
         .or_else(|| text(&album["artist"]))
         .unwrap_or_default();
-    static CREDIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\[\[\d+\|([^\]]*)\]\]").expect("valid Roon credit pattern")
-    });
     Ok(json!({
         "id":format!("{room}|{profile}|{kind}|{token}"), "kind":kind,
-        "title":title, "artist":CREDIT.replace_all(artist, "$1"),
+        "title":title, "artist":plain_credit(artist),
         "album":text(&album["Title"]).or_else(|| text(&album["title"])),
     }))
 }

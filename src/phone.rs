@@ -209,7 +209,7 @@ async fn queue_page(state: &crate::api::AppState, room: &str, offset: u32) -> Re
     let args = json!({"zone_id":room, "offset":offset});
     // Only native Roon and LMS have paged MCP reads. Use the same registered
     // adapter for the other two, without changing the public tool contract.
-    let extension = room.starts_with("roon:") && !state.roon.phone_direct().await;
+    let extension = room.starts_with("roon:") && !state.aggregator.phone_direct();
     let data = if extension || room.starts_with("musicassistant:") {
         let provider = if extension { "roon" } else { "musicassistant" };
         state
@@ -312,7 +312,7 @@ async fn discovery(
         matches!(ZoneTarget::classify(room), ZoneTarget::Roon),
         "Choose a Roon room."
     );
-    if state.roon.phone_direct().await {
+    if state.aggregator.phone_direct() {
         return direct::discovery(state, room, offset).await;
     }
     let page = state
@@ -402,7 +402,7 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
     // them to a subtitle. Use the same mintability rules and play-ref handler.
     let mut rows = Vec::new();
     match ZoneTarget::classify(room) {
-        ZoneTarget::Roon if state.roon.phone_direct().await => {
+        ZoneTarget::Roon if state.aggregator.phone_direct() => {
             return direct::search(state, room, &query).await;
         }
         ZoneTarget::Roon => {
@@ -422,7 +422,15 @@ async fn search(state: &crate::api::AppState, room: &str, query: String) -> Resu
             }
         }
         ZoneTarget::Lms => {
-            for hit in state.lms.search_for_player(&query, room).await? {
+            let hits = state
+                .adapter_registry
+                .library_content(
+                    "lms",
+                    "library_matches",
+                    &json!({"zone_id":room,"query":query}),
+                )
+                .await?;
+            for hit in serde_json::from_value::<Vec<crate::adapters::lms::LmsSearchResult>>(hits)? {
                 let Some(target) = LmsPlayTarget::mintable(&hit) else {
                     continue;
                 };
@@ -646,7 +654,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
             if let Some(expected) = expected {
                 Box::pin(expected.check(engine, &room)).await?;
             }
-            if room.starts_with("roon:") && state.roon.phone_direct().await {
+            if room.starts_with("roon:") && state.aggregator.phone_direct() {
                 return direct::play(state, &room, &id, enqueue).await;
             }
             let token = id

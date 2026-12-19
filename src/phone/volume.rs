@@ -15,7 +15,7 @@ pub(super) async fn adjust(state: &AppState, zone: &Zone, steps: i32) -> Result<
         return Ok(Value::Null);
     };
     let direct_epoch = if action == "volume_set" {
-        state.roon.direct_epoch().await
+        state.aggregator.phone_direct_epoch().await
     } else {
         None
     };

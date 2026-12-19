@@ -59,7 +59,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore, SemaphorePermit};
 use tokio::time::interval;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -1156,46 +1156,57 @@ impl LmsRuntimeBridge {
         self.commands.clone()
     }
 
+    async fn publication_permit(&self) -> Result<SemaphorePermit<'_>> {
+        self.publication_gate
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("LMS publication lane closed"))
+    }
+
     async fn publish_zone(
         &self,
         zone: Zone,
         caused_by: Option<crate::bus::runtime::CommandId>,
     ) -> Result<()> {
+        self.publish_zone_in_lane(self.publication_permit().await?, zone, caused_by)
+            .await
+    }
+
+    async fn publish_zone_in_lane(
+        &self,
+        permit: SemaphorePermit<'_>,
+        zone: Zone,
+        caused_by: Option<crate::bus::runtime::CommandId>,
+    ) -> Result<()> {
+        let key = format!("zone:{}", zone.zone_id);
         self.publish(
-            ProjectionPayload::Zone(Box::new(zone.clone())),
-            format!("zone:{}", zone.zone_id),
+            permit,
+            ProjectionPayload::Zone(Box::new(zone)),
+            key,
             caused_by,
         )
         .await
     }
 
     async fn publish_removed(&self, zone_id: PrefixedZoneId) -> Result<()> {
+        let key = format!("zone:{zone_id}");
         self.publish(
-            ProjectionPayload::ZoneRemoved {
-                zone_id: zone_id.clone(),
-            },
-            format!("zone:{zone_id}"),
+            self.publication_permit().await?,
+            ProjectionPayload::ZoneRemoved { zone_id },
+            key,
             None,
         )
         .await
     }
 
+    // Hold the lane through ingress so sequence allocation and admission have the same order.
     async fn publish(
         &self,
+        _permit: SemaphorePermit<'_>,
         payload: ProjectionPayload,
         key: String,
         caused_by: Option<crate::bus::runtime::CommandId>,
     ) -> Result<()> {
-        // Keep the single-owner permit through admission. A sequence is only meaningful in the
-        // order the actor receives it; allocating under one task and admitting under another
-        // permits exactly the dual-ingestion inversion this bridge exists to remove. The data lock
-        // itself is released before awaiting ingress, satisfying the no-await-under-lock invariant.
-        let _publication_permit = self
-            .publication_gate
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow!("LMS publication lane closed"))?;
         let (epoch, sequence) = {
             let mut cursor = self.publication.lock().await;
             cursor.sequence = cursor.sequence.saturating_add(1);
@@ -1993,7 +2004,7 @@ impl LmsAdapter {
     /// first page. XMLBrowser IDs locate a node in this search, not durable
     /// playback targets; request URLs as a separate playback handle.
     #[cfg(feature = "standalone")]
-    pub(crate) async fn search_for_player(
+    async fn search_for_player(
         &self,
         query: &str,
         player_id: &str,
@@ -3505,19 +3516,18 @@ async fn publish_cached_lms_zone(
     bridge: &LmsRuntimeBridge,
     player_id: &str,
 ) -> Result<bool> {
-    // The terminal poll failure takes the write lock to retire membership.
-    // Keep this read lease through projection admission so an older CLI
-    // snapshot cannot be queued after that retirement.
-    let state = state.read().await;
-    match state.players.get(player_id) {
-        Some(player) => {
-            bridge
-                .publish_zone(lms_player_to_zone(player), None)
-                .await?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    // Reserve admission before reading membership. An outage either clears the
+    // player before this read or publishes its removal behind this snapshot.
+    let permit = bridge.publication_permit().await?;
+    let zone = {
+        let state = state.read().await;
+        state.players.get(player_id).map(lms_player_to_zone)
+    };
+    let Some(zone) = zone else {
+        return Ok(false);
+    };
+    bridge.publish_zone_in_lane(permit, zone, None).await?;
+    Ok(true)
 }
 
 /// Handle a parsed CLI event
@@ -3920,13 +3930,15 @@ impl AdapterLogic for LmsAdapter {
         };
         if let Some(players) = lost_players {
             for player_id in players.into_keys() {
-                let zone_id = PrefixedZoneId::lms(player_id);
+                let prefixed_zone_id = PrefixedZoneId::lms(player_id);
                 if let Some(bridge) = self.runtime_bridge.as_ref() {
-                    if let Err(error) = bridge.publish_removed(zone_id).await {
+                    if let Err(error) = bridge.publish_removed(prefixed_zone_id).await {
                         warn!(%error, "could not retire LMS player after server loss");
                     }
                 } else {
-                    ctx.bus.publish(BusEvent::ZoneRemoved { zone_id });
+                    ctx.bus.publish(BusEvent::ZoneRemoved {
+                        zone_id: prefixed_zone_id,
+                    });
                 }
             }
         }
@@ -4115,6 +4127,18 @@ impl LibraryAdapter for LmsAdapter {
             "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
             | "play_next_ref" => self.modes_content(operation, params).await,
             "now_playing" => self.recording_content(operation, params).await,
+            #[cfg(feature = "standalone")]
+            "library_matches" => {
+                let query = params["query"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Missing LMS search query"))?;
+                let zone = params["zone_id"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Missing LMS search zone"))?;
+                Ok(serde_json::to_value(
+                    self.search_for_player(query, zone).await?,
+                )?)
+            }
             #[cfg(feature = "standalone")]
             "current_favorite" => self.current_favorite(params).await,
             "collections_favorite_folders" => {

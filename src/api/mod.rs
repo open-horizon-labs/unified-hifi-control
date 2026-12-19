@@ -343,9 +343,6 @@ pub struct AppState {
     /// Playback devices linked to zones (#774, alpha): links, ceilings, and the one command path
     /// every surface uses to reach an amplifier.
     pub devices: Arc<crate::devices::service::DeviceService>,
-    /// An embedded engine's own adapter selection. `None` (the server) reads the operator's
-    /// settings file on every lookup so live toggles apply without a restart.
-    settings: Option<Arc<AppSettings>>,
 }
 
 impl AppState {
@@ -366,43 +363,7 @@ impl AppState {
         start_time: Instant,
         shutdown: CancellationToken,
     ) -> Self {
-        Self::new_with_settings(
-            roon,
-            hqplayer,
-            hqp_instances,
-            hqp_zone_links,
-            lms,
-            openhome,
-            upnp,
-            knobs,
-            bus,
-            aggregator,
-            coordinator,
-            startable_adapters,
-            start_time,
-            shutdown,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_settings(
-        roon: Arc<RoonAdapter>,
-        hqplayer: Arc<HqpAdapter>,
-        hqp_instances: Arc<HqpInstanceManager>,
-        hqp_zone_links: Arc<HqpZoneLinkService>,
-        lms: Arc<LmsAdapter>,
-        openhome: Arc<OpenHomeAdapter>,
-        upnp: Arc<UPnPAdapter>,
-        knobs: KnobStore,
-        bus: SharedBus,
-        aggregator: Arc<ZoneAggregator>,
-        coordinator: Arc<AdapterCoordinator>,
-        startable_adapters: Vec<Arc<dyn Startable>>,
-        start_time: Instant,
-        shutdown: CancellationToken,
-        settings: Option<Arc<AppSettings>>,
-    ) -> Self {
+        let embedded = coordinator.embedded_settings.is_some();
         let hqp_images: Arc<dyn HqpImageSource> = hqp_instances.clone();
         let adapter_registry = Arc::new(AdapterRegistry::default());
         let devices = Arc::new(crate::devices::service::DeviceService::new(
@@ -417,7 +378,7 @@ impl AppState {
             devices.clone(),
             knobs.clone(),
         ));
-        let provider_auth = Arc::new(if settings.is_some() {
+        let provider_auth = Arc::new(if embedded {
             provider_auth::ProviderAuthState::unavailable()
         } else {
             provider_auth::ProviderAuthState::default()
@@ -438,12 +399,12 @@ impl AppState {
             musicassistant: Arc::new(ReconfigurableMusicAssistant::new(bus.clone())),
             adapter_registry,
             provider_auth,
-            controller_auth: if settings.is_some() {
+            controller_auth: if embedded {
                 controller_auth::ControllerAuthState::unavailable()
             } else {
                 controller_auth::ControllerAuthState::new()
             },
-            apple_bridges: if settings.is_some() {
+            apple_bridges: if embedded {
                 // Standalone players have no incoming bridge; don't read or initialize
                 // server credential paths inherited from the host process.
                 apple_bridge::AppleBridgeRegistry::default()
@@ -479,12 +440,11 @@ impl AppState {
             mqtt,
             hiphi_connector: crate::cloud_connector::runtime::ConnectorSupervisor::default(),
             devices,
-            settings,
         }
     }
 
     pub(crate) fn embedded_settings(&self) -> Option<&AppSettings> {
-        self.settings.as_deref()
+        self.coordinator.embedded_settings.as_ref()
     }
 
     /// The settings that govern this state: pinned for an embedded engine, else read from disk.

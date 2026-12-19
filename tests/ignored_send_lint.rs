@@ -55,10 +55,14 @@ impl IgnoredSendVisitor {
     fn inspect_macro_tokens(&mut self, tokens: TokenStream) {
         let rendered = tokens.to_string();
         for statement in rendered.split(';') {
-            let ignored_let = statement.contains("let _ =") && statement.contains(". send");
+            // proc_macro2 renders method calls as `. send (...)`. Match the
+            // method token, not unrelated predicates such as `.sendable()`.
+            if !statement.contains(". send (") {
+                continue;
+            }
+            let ignored_let = statement.contains("let _ =");
             let trimmed = statement.trim();
-            let bare_send = trimmed.contains(". send")
-                && !trimmed.contains('=')
+            let bare_send = !trimmed.contains('=')
                 && !trimmed.starts_with("if ")
                 && !trimmed.starts_with("match ")
                 && !trimmed.contains(". is_err")
@@ -252,6 +256,14 @@ fn detects_bare_send_inside_macro_tokens() {
         !visitor.violations.is_empty(),
         "Should detect bare send results hidden inside macro token streams"
     );
+}
+
+#[test]
+fn macro_predicates_with_a_send_prefix_are_not_channel_writes() {
+    let syntax = syn::parse_file("fn check() { assert!(track.sendable()); }").unwrap();
+    let mut visitor = IgnoredSendVisitor::new("test.rs".into());
+    visitor.visit_file(&syntax);
+    assert!(visitor.violations.is_empty());
 }
 
 #[test]

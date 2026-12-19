@@ -5587,7 +5587,9 @@ async fn run_roon_loop(
                                         result = Err(error);
                                     }
                                 }
-                                let _ = reply.send(result);
+                                if reply.send(result).is_err() {
+                                    tracing::debug!("Roon refresh caller stopped waiting");
+                                }
                             }
                         }
                     }

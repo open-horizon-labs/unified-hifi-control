@@ -16,6 +16,9 @@ const CHANGED: &str = "The HQPlayer pairing changed. Refresh the room and try ag
 const OFFLINE: &str = "The selected HQPlayer is not available.";
 
 impl PhoneHqp {
+    // Match Tokio's default reader limit, including on 32-bit hosts.
+    pub(crate) const PAIRING_PERMITS: u32 = u32::MAX >> 3;
+
     async fn paired(&self, state: &AppState, room: &str) -> bool {
         if let Some(name) = room.strip_prefix("hqplayer:") {
             return name == self.name;
@@ -71,7 +74,12 @@ async fn link(
         !room.starts_with("hqplayer:"),
         "Select a source room to pair."
     );
-    let _guard = session.pairing.write().await;
+    // Tokio queues later commands behind this edit while earlier commands drain.
+    let _edit = session
+        .pairing
+        .acquire_many(PhoneHqp::PAIRING_PERMITS)
+        .await
+        .context(OFFLINE)?;
     ensure!(
         state.aggregator.get_zone(&room).await.is_some(),
         "The pinned room is no longer available."
@@ -119,7 +127,7 @@ pub(super) async fn run(engine: &StandaloneEngine, request: Request) -> Result<V
         | Request::HqpControl { room, target, .. } => (room, target),
         _ => unreachable!(),
     };
-    let _guard = session.pairing.read().await;
+    let _command = session.pairing.acquire().await.context(OFFLINE)?;
     ensure!(
         state.aggregator.get_zone(room).await.is_some(),
         "The pinned room is no longer available."

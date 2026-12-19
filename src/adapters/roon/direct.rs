@@ -4,14 +4,14 @@
 use super::{
     native::Session,
     supplemental::{self, NativeConfig, RoonSupplementalObservation as Observation},
-    BusZone, PrefixedZoneId, RoonAdapter, RoonRuntimeBridge, PHONE_EXTENSION_ID,
+    BusZone, PrefixedZoneId, RoonAdapter, RoonRuntimeBridge,
 };
 use crate::aggregator::ZoneAggregator;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -71,9 +71,8 @@ pub(super) struct Offer {
 }
 
 struct Running {
-    listener: Option<String>,
     stop: CancellationToken,
-    task: JoinHandle<()>,
+    drained: CancellationToken,
 }
 
 impl Drop for Offer {
@@ -84,11 +83,7 @@ impl Drop for Offer {
 
 impl Offer {
     pub(super) async fn describe(&self, status: &mut Value) {
-        let active = self.active.lock().await;
-        if self.lifetime.is_cancelled() {
-            return;
-        }
-        let direct = if active.is_none() {
+        let direct = if !self.aggregate.phone_direct() {
             "available"
         } else {
             match self.aggregate.roon_supplemental().await {
@@ -97,6 +92,9 @@ impl Offer {
                 _ => "connecting",
             }
         };
+        if self.lifetime.is_cancelled() {
+            return;
+        }
         status["directID"] = self.id.as_str().into();
         status["direct"] = direct.into();
     }
@@ -110,20 +108,39 @@ impl Offer {
         self.stop().await;
     }
 
+    fn start(&self, bridge: Arc<RoonRuntimeBridge>, listener: Option<String>) -> Running {
+        let stop = self.lifetime.child_token();
+        let lease = stop.clone();
+        let config = self.config.clone();
+        let library = self.library;
+        if !library {
+            self.aggregate.set_roon_native_writes(true);
+        }
+        let drained = CancellationToken::new();
+        let signal = drained.clone().drop_guard();
+        self.aggregate.select_phone_roon(stop.clone(), listener);
+        tokio::spawn(async move {
+            let _signal_on_exit = signal;
+            supplemental::serve_direct(&bridge, &config, &lease, library).await;
+        });
+        Running { stop, drained }
+    }
+
     async fn stop(&self) {
-        // Serialize Stop, Enable and registration. Never hold the adapter state
-        // lock while draining a source or waiting on the projection actor.
-        let mut active = self.active.lock().await;
-        if let Some(running) = active.as_mut() {
+        // Keep the drain signal reachable even if the caller abandons Stop.
+        // Only a new start can replace it, after the last room is withdrawn.
+        let drained = {
+            let active = self.active.lock().await;
+            let Some(running) = active.as_ref() else {
+                return;
+            };
             running.stop.cancel();
             if !self.library {
                 self.aggregate.set_roon_native_writes(false);
             }
-            if let Err(error) = (&mut running.task).await {
-                tracing::warn!(%error, "direct Roon session did not shut down cleanly");
-            }
-            *active = None;
-        }
+            running.drained.clone()
+        };
+        drained.cancelled().await;
     }
 }
 
@@ -154,40 +171,6 @@ impl RoonAdapter {
             .clone()
     }
 
-    pub(crate) fn is_phone(&self) -> bool {
-        self.identity.id == PHONE_EXTENSION_ID
-    }
-
-    /// Capture the epoch before any other asynchronous command work. Holding
-    /// the offer gate here keeps takeover from substituting another session.
-    pub(crate) async fn direct_epoch(&self) -> Option<u64> {
-        let offer = self.offer().await?;
-        let active = offer.active.lock().await;
-        let running = active.as_ref()?;
-        match offer.aggregate.roon_supplemental().await {
-            Some(Observation::Ready { epoch, .. }) if !running.stop.is_cancelled() => Some(epoch),
-            _ => None,
-        }
-    }
-
-    pub(crate) async fn phone_direct(&self) -> bool {
-        match self.offer().await {
-            Some(offer) => offer.active.lock().await.is_some() && !offer.lifetime.is_cancelled(),
-            None => false,
-        }
-    }
-
-    pub(crate) async fn direct_listener(&self) -> Option<String> {
-        self.offer()
-            .await?
-            .active
-            .lock()
-            .await
-            .as_ref()?
-            .listener
-            .clone()
-    }
-
     pub(crate) async fn direct_choice(&self, request: Value) -> Result<()> {
         let choice = serde_json::from_value::<Choice>(request)?;
         let (id, enabled, listener) = match choice {
@@ -214,27 +197,18 @@ impl RoonAdapter {
         );
         let listener = listener.filter(|id| !id.is_empty());
         if enabled.is_none() {
-            active
-                .as_mut()
-                .context("Direct Roon is not active.")?
-                .listener = listener;
-        } else if active.is_none() {
+            let running = active
+                .as_ref()
+                .filter(|s| !s.stop.is_cancelled())
+                .context("Direct Roon is not active.")?;
+            offer
+                .aggregate
+                .select_phone_roon(running.stop.clone(), listener);
+        } else if active.as_ref().is_none_or(|s| s.drained.is_cancelled()) {
             let bridge = self.runtime_bridge.clone().context("No Roon runtime.")?;
-            let stop = offer.lifetime.child_token();
-            let lease = stop.clone();
-            let config = offer.config.clone();
-            let library = offer.library;
-            if !library {
-                offer.aggregate.set_roon_native_writes(true);
-            }
-            let task = tokio::spawn(async move {
-                supplemental::serve_direct(&bridge, &config, &lease, library).await;
-            });
-            *active = Some(Running {
-                listener,
-                stop,
-                task,
-            });
+            *active = Some(offer.start(bridge, listener));
+        } else if active.as_ref().is_some_and(|s| s.stop.is_cancelled()) {
+            anyhow::bail!("Direct Roon is stopping.");
         }
         Ok(())
     }

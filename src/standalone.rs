@@ -32,7 +32,7 @@ use crate::{
         library_commands::LibraryCommandWorker,
         lms,
         musicassistant::{MusicAssistantAdapter, MusicAssistantConfig},
-        openhome, roon, upnp, Startable,
+        openhome, roon, upnp,
     },
     aggregator::ZoneAggregator,
     api::{AdapterSettings, AppSettings, AppState},
@@ -231,8 +231,8 @@ impl StandaloneConfig {
 /// default name across phone configurations: that would silently move saved links.
 pub(crate) struct PhoneHqp {
     pub name: String,
-    // FFI requests can overlap. Exclude link edits from admission through readback.
-    pub pairing: tokio::sync::RwLock<()>,
+    // Each FFI command holds one permit through readback. Link edits need all of them.
+    pub pairing: tokio::sync::Semaphore,
 }
 
 impl PhoneHqp {
@@ -243,7 +243,7 @@ impl PhoneHqp {
         let digest = Sha256::digest(endpoint.as_bytes());
         Self {
             name: format!("phone-{}", hex::encode(&digest[..16])),
-            pairing: tokio::sync::RwLock::new(()),
+            pairing: tokio::sync::Semaphore::new(Self::PAIRING_PERMITS as usize),
         }
     }
 }
@@ -329,8 +329,7 @@ impl StandaloneEngine {
         crate::tls::install_crypto_provider();
         let bus = bus::create_bus();
         let changes = bus.subscribe();
-        let coordinator = Arc::new(AdapterCoordinator::new(bus.clone()));
-        coordinator.register_from_settings(&settings.adapters).await;
+        let coordinator = Arc::new(AdapterCoordinator::embedded(bus.clone(), settings).await);
         let (updates, companion_changes) = watch::channel(());
         let aggregator = Arc::new(ZoneAggregator::new(bus.clone()).with_companion_updates(updates));
         let runtime = bus::runtime::build_runtime(aggregator.clone(), 16, 64);
@@ -391,7 +390,7 @@ impl StandaloneEngine {
                 commands.clone(),
             ))),
         ));
-        let mut state = AppState::new_with_settings(
+        let mut state = AppState::new(
             roon,
             hqp,
             instances,
@@ -406,7 +405,6 @@ impl StandaloneEngine {
             Vec::new(),
             Instant::now(),
             CancellationToken::new(),
-            Some(Arc::new(settings)),
         )
         .with_reliable_commands(commands.clone());
         // Native lists can exceed the conversation cache. Keep every selection
@@ -418,7 +416,7 @@ impl StandaloneEngine {
 
         // Finish fallible configuration before spawning any adapter. Only selected clients
         // participate in lifecycle, including on shutdown or rollback after a partial start.
-        let adapters: &mut Vec<Arc<dyn Startable>> = Arc::make_mut(&mut state.startable_adapters);
+        let adapters = Arc::make_mut(&mut state.startable_adapters);
         if config.music_assistant {
             let ma = MusicAssistantConfig {
                 host: config.ma_host.trim().to_owned(),
@@ -655,7 +653,7 @@ impl StandaloneEngine {
             .app_settings()
             .capabilities
             .roon_native_writes_enabled();
-        if !library && !self.state.roon.phone_direct().await {
+        if !library && !self.state.aggregator.phone_direct() {
             return "disabled";
         }
         if self.roon_issue.is_some() {

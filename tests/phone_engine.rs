@@ -207,7 +207,8 @@ async fn standalone_discovers_both_sources_and_queues_only_an_exact_ref_in_the_p
     );
 
     check_playback(&engine, &core, &lms, player, &zone).await;
-    check_browsing(&engine, &core, &lms, player, &zone).await;
+    check_lms_browsing(&engine, &lms, player, &zone).await;
+    check_roon_browsing(&engine, &core, &zone).await;
     Box::pin(check_guarded_play(&engine, &core)).await;
     check_refresh(&engine, &core, &zone).await;
     engine.shutdown().await;
@@ -369,9 +370,12 @@ async fn check_playback(
     assert_eq!(offset, 153);
 }
 
-async fn check_browsing(
+fn play(room: &str, id: &str) -> Request {
+    request(json!({"op":"play","room":room,"id":id,"enqueue":true}))
+}
+
+async fn check_lms_browsing(
     engine: &StandaloneEngine,
-    core: &FakeRoonCore,
     lms: &MockLmsServer,
     player: &str,
     zone: &str,
@@ -407,8 +411,6 @@ async fn check_browsing(
     .unwrap();
     let token = hits[0]["id"].as_str().unwrap();
     lms.clear_commands().await;
-    let play =
-        |room: &str, id: &str| request(json!({"op":"play", "room":room, "id":id, "enqueue":true}));
     let preview = companion_request(
         engine,
         json!({"op":"cue","action":"preview","room":zone,"query":"kind of blue"}),
@@ -435,6 +437,9 @@ async fn check_browsing(
         lms.write_commands(player).await,
         [vec!["playlistcontrol", "cmd:add", "album_id:101"]]
     );
+}
+
+async fn check_roon_browsing(engine: &StandaloneEngine, core: &FakeRoonCore, zone: &str) {
     // Discovery works on the extension alone, not just when a native listener was selected.
     let room = "roon:zone_fake_1";
     // Real Roon returns a direct hit alongside category buckets. The first

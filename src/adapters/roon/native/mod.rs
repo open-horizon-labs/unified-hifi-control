@@ -234,7 +234,7 @@ impl Session {
     }
 }
 
-fn plain_credit(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn plain_credit(text: &str) -> std::borrow::Cow<'_, str> {
     static CREDIT: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\[\[\d+\|([^\]]*)\]\]"));
     match CREDIT.as_ref() {

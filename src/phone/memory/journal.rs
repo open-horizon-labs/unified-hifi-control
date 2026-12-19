@@ -604,10 +604,10 @@ impl Journal {
             let Some(recording) = &seen.recording else {
                 continue;
             };
-            if !self.rooms.contains_key(seen.id) {
-                self.rooms.insert(seen.id.to_owned(), Room::default());
-            }
-            let room = self.rooms.get_mut(seen.id).expect("observed room exists");
+            let room = match self.rooms.get_mut(seen.id) {
+                Some(room) => room,
+                None => self.rooms.entry(seen.id.to_owned()).or_default(),
+            };
             if room.seen_at == seen_at {
                 continue;
             }
@@ -664,13 +664,14 @@ impl Journal {
         // Don't rescan rooms with only past listening on every tick.
         let rooms = &mut self.rooms;
         self.active.retain(|id| {
-            let room = rooms.get_mut(id).expect("active room exists");
-            if room.seen_at == seen_at {
-                return true;
-            }
-            room.sample = None;
-            if room.plays.is_empty() && room.votes.is_empty() {
-                rooms.remove(id);
+            if let Some(room) = rooms.get_mut(id) {
+                if room.seen_at == seen_at {
+                    return true;
+                }
+                room.sample = None;
+                if room.plays.is_empty() && room.votes.is_empty() {
+                    rooms.remove(id);
+                }
             }
             false
         });

@@ -255,14 +255,14 @@ pub async fn handle_control(
     // lacks. Server routing remains an independent owner policy.
     #[cfg(feature = "standalone")]
     let use_extension_or_temporary = target == ZoneTarget::Roon
-        && state.roon.is_phone()
+        && state.embedded_settings().is_some()
         && matches!(
             backend_action,
             "play" | "pause" | "play_pause" | "next" | "previous" | "seek"
         );
     #[cfg(feature = "standalone")]
     let epoch = if use_extension_or_temporary {
-        state.roon.direct_epoch().await
+        state.aggregator.phone_direct_epoch().await
     } else {
         None
     };

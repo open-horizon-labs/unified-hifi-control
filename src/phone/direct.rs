@@ -20,11 +20,10 @@ fn listener<'a>(profiles: &'a Value, selected: Option<&str>) -> Result<&'a str> 
 
 async fn profile(state: &AppState, room: &str) -> Result<String> {
     let profiles = collection::profiles(state, room).await?;
-    ensure!(
-        state.roon.phone_direct().await,
-        "The Roon connection changed. Select the music again."
-    );
-    let selected = state.roon.direct_listener().await;
+    let selected = state
+        .aggregator
+        .phone_listener()
+        .context("The Roon connection changed. Select the music again.")?;
     let id = listener(&profiles, selected.as_deref())?;
     Ok(id.to_owned())
 }

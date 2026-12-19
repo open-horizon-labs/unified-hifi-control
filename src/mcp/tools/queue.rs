@@ -158,8 +158,8 @@ pub async fn handle_queue(
     #[cfg(feature = "standalone")]
     let prefer_extension = target == ZoneTarget::Roon
         && operation == "queue_read"
-        && state.roon.is_phone()
-        && !state.roon.phone_direct().await;
+        && state.embedded_settings().is_some()
+        && !state.aggregator.phone_direct();
     #[cfg(not(feature = "standalone"))]
     let prefer_extension = false;
     let native = lms_native

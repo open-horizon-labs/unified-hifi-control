@@ -60,8 +60,18 @@ pub struct ZoneAggregator {
     observed_playback: PlaybackObservationHistory,
     roon_native_write_grant: watch::Sender<Option<CancellationToken>>,
     #[cfg(feature = "standalone")]
+    phone_roon: watch::Sender<Option<PhoneRoon>>,
+    #[cfg(feature = "standalone")]
     companion_updates: Option<watch::Sender<()>>,
     bus: SharedBus,
+}
+
+/// The temporary selection is private to this embedded host. Its lease is
+/// cancelled before the extension can publish a replacement session.
+#[cfg(feature = "standalone")]
+struct PhoneRoon {
+    lease: CancellationToken,
+    listener: Option<String>,
 }
 
 /// Every canonical projection value shares one lock and revision domain. This lets a coherent
@@ -217,6 +227,8 @@ impl ZoneAggregator {
             adapter_errors: Arc::new(RwLock::new(HashMap::new())),
             observed_playback,
             roon_native_write_grant: watch::Sender::new(None),
+            #[cfg(feature = "standalone")]
+            phone_roon: watch::Sender::new(None),
             #[cfg(feature = "standalone")]
             companion_updates: None,
             bus,
@@ -876,6 +888,40 @@ impl ZoneAggregator {
 
     pub(crate) fn roon_native_write_grant(&self) -> Option<CancellationToken> {
         self.roon_native_write_grant.borrow().clone()
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) fn select_phone_roon(&self, lease: CancellationToken, listener: Option<String>) {
+        self.phone_roon
+            .send_replace(Some(PhoneRoon { lease, listener }));
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) fn phone_direct(&self) -> bool {
+        self.phone_roon
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| !s.lease.is_cancelled())
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) fn phone_listener(&self) -> Option<Option<String>> {
+        self.phone_roon
+            .borrow()
+            .as_ref()
+            .filter(|s| !s.lease.is_cancelled())
+            .map(|s| s.listener.clone())
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) async fn phone_direct_epoch(&self) -> Option<u64> {
+        let lease = self.phone_roon.borrow().as_ref()?.lease.clone();
+        match self.roon_supplemental().await {
+            Some(RoonSupplementalObservation::Ready { epoch, .. }) if !lease.is_cancelled() => {
+                Some(epoch)
+            }
+            _ => None,
+        }
     }
 
     /// Read the private Roon supplemental projection; never part of zone/transport state.
@@ -2291,27 +2337,19 @@ mod device_configuration_order_tests {
             device_id,
             source_id: None,
         };
-        let installing = tokio::spawn({
-            let aggregator = aggregator.clone();
-            let link = link.clone();
-            async move {
-                aggregator
-                    .install_device_configuration(vec![link], HashMap::new())
-                    .await;
-            }
-        });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), changes.changed())
-                .await
-                .is_err()
+        // Drive the install to the locked projection, not merely to a timer.
+        let mut installing = std::pin::pin!(
+            aggregator.install_device_configuration(vec![link.clone()], HashMap::new())
         );
+        assert!(futures::poll!(&mut installing).is_pending());
+        assert!(!changes.has_changed().unwrap());
         drop(gate);
+        installing.await;
         tokio::time::timeout(std::time::Duration::from_secs(1), changes.changed())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(aggregator.get_device_link(zone_id).await, Some(link));
-        installing.await.unwrap();
     }
 
     #[cfg(feature = "standalone")]

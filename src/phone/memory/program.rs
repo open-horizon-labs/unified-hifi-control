@@ -176,22 +176,22 @@ impl Program {
 
     /// Space repeated artists out, including across the song now playing, without
     /// dropping or adding anything.
-    pub(super) fn sequence(&self, candidates: Vec<Value>) -> Vec<Value> {
+    pub(super) fn sequence(&self, mut candidates: Vec<Value>) -> Vec<Value> {
         let mut result = Vec::with_capacity(candidates.len());
         let mut artists = HashMap::new();
-        let mut groups: Vec<VecDeque<(usize, Value)>> = Vec::new();
-        for (index, track) in candidates.into_iter().enumerate() {
-            let artist = identity(text(&track, "artist"));
+        let mut groups: Vec<VecDeque<usize>> = Vec::new();
+        for (index, track) in candidates.iter().enumerate() {
+            let artist = identity(text(track, "artist"));
             let group = *artists.entry(artist).or_insert_with(|| {
                 groups.push(VecDeque::new());
                 groups.len() - 1
             });
-            groups[group].push_back((index, track));
+            groups[group].push_back(index);
         }
         let mut heads: BTreeSet<_> = groups
-            .iter()
+            .iter_mut()
             .enumerate()
-            .filter_map(|(group, rows)| rows.front().map(|(index, _)| (*index, group)))
+            .filter_map(|(group, rows)| rows.pop_front().map(|index| (index, group)))
             .collect();
         let mut last = self
             .current
@@ -205,10 +205,9 @@ impl Program {
             .or_else(|| heads.first())
         {
             heads.remove(&head);
-            let group = head.1;
-            let (_, track) = groups[group].pop_front().expect("a head has a track");
-            result.push(track);
-            if let Some(&(index, _)) = groups[group].front() {
+            let (index, group) = head;
+            result.push(candidates[index].take());
+            if let Some(index) = groups[group].pop_front() {
                 heads.insert((index, group));
             }
             previous = last;
