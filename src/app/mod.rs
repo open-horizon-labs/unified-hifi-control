@@ -155,6 +155,32 @@ pub fn App() -> Element {
     }
 }
 
+/// One nonempty, decoded Library URL component. Dioxus escapes it on display.
+/// A real parse error also lets Routable report malformed paths rather than
+/// constructing a route error from String's uninhabited `Infallible`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibrarySegment(pub String);
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl std::str::FromStr for LibrarySegment {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.is_empty() {
+            return Err("empty library path segment");
+        }
+        Ok(Self(value.into()))
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl std::fmt::Display for LibrarySegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Application routes.
 ///
 /// Library is the home page (#550). Source, view, and durable collection
@@ -167,14 +193,17 @@ pub enum Route {
     #[route("/")]
     LibraryHome {},
     #[route("/library/:source")]
-    LibrarySource { source: String },
+    LibrarySource { source: LibrarySegment },
     #[route("/library/:source/:view")]
-    LibraryView { source: String, view: String },
+    LibraryView {
+        source: LibrarySegment,
+        view: LibrarySegment,
+    },
     #[route("/library/:source/:view/:location")]
     LibraryLocation {
-        source: String,
-        view: String,
-        location: String,
+        source: LibrarySegment,
+        view: LibrarySegment,
+        location: LibrarySegment,
     },
     // #560: was `/zones`, which collides with the JSON protocol route
     // `GET /zones` (knobs::knob_zones_handler, registered in main.rs) --
@@ -206,30 +235,14 @@ mod tests {
     #[test]
     fn library_routes_are_canonical_and_provider_neutral() {
         assert_eq!(Route::LibraryHome {}.to_string(), "/");
-        assert_eq!(
-            Route::LibrarySource {
-                source: "roon".to_string(),
-            }
-            .to_string(),
-            "/library/roon"
-        );
-        assert_eq!(
-            Route::LibraryView {
-                source: "lms".to_string(),
-                view: "playlists".to_string(),
-            }
-            .to_string(),
-            "/library/lms/playlists"
-        );
-        assert_eq!(
-            Route::LibraryLocation {
-                source: "musicassistant".to_string(),
-                view: "browse".to_string(),
-                location: "loc_4fNE3TqO1n0Yzg".to_string(),
-            }
-            .to_string(),
-            "/library/musicassistant/browse/loc_4fNE3TqO1n0Yzg"
-        );
+        for path in [
+            "/library/roon",
+            "/library/lms/playlists",
+            "/library/musicassistant/browse/loc_4fNE3TqO1n0Yzg",
+        ] {
+            assert_eq!(path.parse::<Route>().unwrap().to_string(), path);
+        }
+        assert!("/library/roon//loc_123".parse::<Route>().is_err());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::app::api::{
 };
 use crate::app::components::{Layout, ZonesStrip};
 use crate::app::sse::{use_sse, SseEvent};
-use crate::app::Route;
+use crate::app::{LibrarySegment, Route};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
@@ -35,14 +35,18 @@ fn library_route(source: Option<String>, view: Option<String>, location: Option<
     let Some(source) = source else {
         return Route::LibraryHome {};
     };
+    let source = LibrarySegment(source);
     let view = view.filter(|value| !value.is_empty());
     match (view, location) {
         (Some(view), Some(location)) => Route::LibraryLocation {
             source,
-            view,
-            location,
+            view: LibrarySegment(view),
+            location: LibrarySegment(location),
         },
-        (Some(view), None) if view != "browse" => Route::LibraryView { source, view },
+        (Some(view), None) if view != "browse" => Route::LibraryView {
+            source,
+            view: LibrarySegment(view),
+        },
         _ => Route::LibrarySource { source },
     }
 }
@@ -1327,18 +1331,22 @@ pub fn LibraryHome() -> Element {
 }
 
 #[component]
-pub fn LibrarySource(source: String) -> Element {
-    rsx! { Library { source: Some(source), tab: None, location: None } }
+pub fn LibrarySource(source: LibrarySegment) -> Element {
+    rsx! { Library { source: Some(source.0), tab: None, location: None } }
 }
 
 #[component]
-pub fn LibraryView(source: String, view: String) -> Element {
-    rsx! { Library { source: Some(source), tab: Some(view), location: None } }
+pub fn LibraryView(source: LibrarySegment, view: LibrarySegment) -> Element {
+    rsx! { Library { source: Some(source.0), tab: Some(view.0), location: None } }
 }
 
 #[component]
-pub fn LibraryLocation(source: String, view: String, location: String) -> Element {
-    rsx! { Library { source: Some(source), tab: Some(view), location: Some(location) } }
+pub fn LibraryLocation(
+    source: LibrarySegment,
+    view: LibrarySegment,
+    location: LibrarySegment,
+) -> Element {
+    rsx! { Library { source: Some(source.0), tab: Some(view.0), location: Some(location.0) } }
 }
 
 fn empty_state_heading(tab: Tab) -> &'static str {
