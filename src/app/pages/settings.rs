@@ -662,11 +662,15 @@ fn ServerCapabilities(
                     }
                     div {
                         p { class: "font-medium", "{ROON_EDITS_LABEL}" }
-                        p { class: "text-secondary text-sm",
-                            "Turn this on to let apps and agents change Favorites and Listen Later, add albums to your library, edit playlists and remove tracks from the queue. These changes appear in Roon."
+                        p { class: "text-secondary text-sm", "Turn this on to let apps and agents:" }
+                        ul { class: "my-2 list-disc pl-5 text-sm text-secondary space-y-1",
+                            li { "Add or remove Favorites." }
+                            li { "Manage Listen Later." }
+                            li { "Add albums to your library." }
+                            li { "Edit playlists and remove queued tracks." }
                         }
-                        p { class: "mt-1 text-secondary text-sm",
-                            "Leave this off for browsing and normal playback. Edits require an approved Roon extension."
+                        p { class: "text-secondary text-sm",
+                            "These changes appear in Roon and require an approved extension. Leave this off for browsing and normal playback."
                         }
                     }
                 }
