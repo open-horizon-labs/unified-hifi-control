@@ -362,6 +362,7 @@ enum SettingsToggle {
     HideKnobs(bool),
     RoonDirect(bool),
     RoonNativeWrites(bool),
+    McpAdmin(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -406,6 +407,7 @@ fn settings_with_toggle(mut settings: AppSettings, toggle: SettingsToggle) -> Ap
         }
         SettingsToggle::Adapter(AdapterToggle::Mqtt, enabled) => settings.adapters.mqtt = enabled,
         SettingsToggle::HideKnobs(enabled) => settings.hide_knobs_page = !enabled,
+        SettingsToggle::McpAdmin(enabled) => settings.capabilities.mcp_admin = Some(enabled),
         SettingsToggle::RoonDirect(enabled) => settings.capabilities.roon_direct = Some(enabled),
         SettingsToggle::RoonNativeWrites(enabled) => {
             settings.capabilities.roon_native_writes = Some(enabled);
@@ -481,6 +483,7 @@ fn FeatureToggle(
                 "Show Controllers page" => "hide_knobs_page",
                 "Allow direct Roon connection" => "capabilities.roon_direct",
                 "Allow native Roon writes" => "capabilities.roon_native_writes",
+                "Allow agents to manage settings via MCP" => "capabilities.mcp_admin",
                 _ => "",
             },
             onclick: move |event| onclick.call(event),
@@ -521,10 +524,11 @@ fn roon_action(status: &RoonStatus) -> Option<RoonAction> {
 }
 
 #[component]
-fn RoonCapabilities(
+fn ServerCapabilities(
     enabled: bool,
     direct_allowed: bool,
     writes_allowed: bool,
+    mcp_admin: bool,
     loaded: bool,
     settings_failed: bool,
     status: Resource<Option<RoonStatus>>,
@@ -658,6 +662,24 @@ fn RoonCapabilities(
                         p { class: "font-medium", "Allow native Roon writes" }
                         p { class: "text-secondary text-sm",
                             "Let authorized controllers edit your library and queue over the paired direct connection. This permission never applies while waiting for approval."
+                        }
+                    }
+                }
+
+                div { class: "border-t border-default pt-5 flex items-start gap-4",
+                    FeatureToggle {
+                        label: "Allow agents to manage settings via MCP",
+                        enabled: mcp_admin,
+                        disabled,
+                        onclick: move |_| {
+                            saving.set(true);
+                            on_toggle.call(SettingsToggle::McpAdmin(!mcp_admin));
+                        }
+                    }
+                    div {
+                        p { class: "font-medium", "Allow agents to manage settings via MCP (alpha)" }
+                        p { class: "text-secondary text-sm",
+                            "Any client with MCP access can turn adapters on or off and change both Roon permissions, including library writes. Enable only on a trusted network."
                         }
                     }
                 }
@@ -2321,10 +2343,14 @@ pub fn Settings() -> Element {
                 }
             }
 
-            RoonCapabilities {
+            ServerCapabilities {
                 enabled: roon_enabled(),
                 direct_allowed: roon_direct(),
                 writes_allowed: roon_native_writes(),
+                mcp_admin: confirmed_settings.read().as_ref().map_or(
+                    initial_settings.capabilities.mcp_admin == Some(true),
+                    |s| s.capabilities.mcp_admin == Some(true),
+                ),
                 loaded: confirmed_settings.read().is_some(),
                 settings_failed: matches!(settings.read().as_ref(), Some(None)),
                 status: roon_status,
@@ -3910,12 +3936,17 @@ mod tests {
         settings.capabilities = serde_json::from_value(serde_json::json!({
             "roon_native_writes": true,
             "roon_direct": true,
+            "mcp_admin": true,
             "roon_connection": {"action": "use_while_waiting", "session_id": "stale"}
         }))
         .unwrap();
 
         for (toggle, expected) in [
             (SettingsToggle::HideKnobs(false), serde_json::json!({})),
+            (
+                SettingsToggle::McpAdmin(false),
+                serde_json::json!({"mcp_admin": false}),
+            ),
             (
                 SettingsToggle::RoonDirect(false),
                 serde_json::json!({"roon_direct": false}),

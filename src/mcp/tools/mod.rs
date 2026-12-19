@@ -18,6 +18,7 @@
 //! fixture pins it. Appending leaves the existing entries untouched, so the diff
 //! reads as additive. Inserting mid-list shifts everything below it.
 
+pub mod admin;
 pub mod apple_music;
 pub mod capabilities;
 pub mod collections;
@@ -46,6 +47,7 @@ pub use crate::music_actions::{
     },
     playlist::HifiPlaylistTool,
 };
+pub use admin::HifiAdminTool;
 pub use apple_music::HifiAppleMusicTool;
 pub use capabilities::HifiCapabilitiesTool;
 pub use collections::HifiCollectionsTool;
@@ -115,6 +117,7 @@ tool_box!(
         HifiProfilesTool,
         HifiZoneMetadataTool,
         HifiRoonConnectionTool,
+        HifiAdminTool,
     ]
 );
 
@@ -156,6 +159,7 @@ pub fn static_name(name: &str) -> Option<&'static str> {
         "hifi_profiles" => "hifi_profiles",
         zone_metadata::TOOL_NAME => zone_metadata::TOOL_NAME,
         roon_connection::TOOL_NAME => roon_connection::TOOL_NAME,
+        admin::TOOL_NAME => admin::TOOL_NAME,
         "hifi_collections" => "hifi_collections",
         "hifi_zone_group" => "hifi_zone_group",
         "hifi_hqplayer_outputs" => "hifi_hqplayer_outputs",
@@ -180,6 +184,7 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
         "hifi_now_playing" => &["zone_id", "extended"],
         zone_metadata::TOOL_NAME => &["zone_id", "action", "metadata"],
         roon_connection::TOOL_NAME => &["action", "session_id"],
+        admin::TOOL_NAME => &["action", "setting", "enabled", "confirm"],
         "hifi_music_details" => &["zone_id", "language"],
         "hifi_album" => &[
             "zone_id",

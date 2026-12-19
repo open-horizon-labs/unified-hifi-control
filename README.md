@@ -283,6 +283,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_listening_history` | Recall or group recent plays by room, provider, time, genre, artist, album or recording |
 | `hifi_control` | Play, pause, next, previous, volume control |
 | `hifi_roon_connection` | Check, start or stop a permitted direct Roon connection on the server |
+| `hifi_admin` | Read and change server adapter switches and Roon permissions (alpha, opt-in) |
 | `hifi_search` | Search provider catalogs *(Roon, LMS, Spotify)* |
 | `hifi_play` | Search and play/queue in one command *(Roon, LMS, Spotify)* |
 | `hifi_play_ref` | Play or queue an exact search result |
@@ -303,6 +304,24 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 *Spotify is a controller for existing Spotify Connect devices, not a receiver. Spotify search, exact play/queue-add, queue read, playlists, liked tracks, repeat, and shuffle require the corresponding OAuth scopes. New Development Mode applications cannot use the removed categories, featured-playlists, or new-releases browse endpoints; UHC defaults to that mode. Existing Extended Quota applications can explicitly retain those legacy browse calls with `UHC_SPOTIFY_QUOTA_MODE=extended`. Spotify exposes no active-queue jump/reorder/remove/clear/transfer operations, and Transfer Playback selects one device rather than synchronizing a multiroom group. Transport controls work with all enabled adapters.*
 
+### Manage adapters through MCP (alpha)
+
+In **Settings → Capabilities**, turn on **Allow agents to manage settings via MCP**.
+It defaults to off. This lets **every client with access to this server's MCP endpoint**
+change adapters and both Roon permissions, including native library writes. Use it only
+on a trusted network. Turning it off blocks further admin calls without undoing prior changes.
+
+1. Call `hifi_admin` with `{"action":"settings_read"}` to list the switches and their saved values.
+2. With the user's confirmation, change one switch, for example
+   `{"action":"set","setting":"roon_direct","enabled":true,"confirm":true}`.
+   `roon_native_writes` is a separate choice. The response lists the updated settings.
+3. Check `hifi_roon_connection` with `{"action":"status"}` for direct Roon, or `hifi_status`
+   and `hifi_zones` for playback. An enabled adapter may still need setup.
+
+The tool cannot grant itself access or read or change credentials. It is not available in
+WebMCP or embedded players. HTTP clients can set `capabilities.mcp_admin` in the full
+`/api/settings` document; omitting it preserves the current choice.
+
 ### Extended music controls
 
 Call `hifi_capabilities` with `zone_id` from `hifi_zones`. A zone's `music_actions` lists live extensions to the provider baseline. When an extension disappears, refresh discovery before using its references. The HTTP mirrors accept the same typed fields as MCP: `POST /api/album`, `/api/artist`, `/api/profiles`, `/api/library`, `/api/favorites`, `/api/listen_later` and `/api/playlist`.
@@ -315,7 +334,7 @@ For profiles, Favorites, Listen Later, catalog details and guarded queue edits, 
 
 Before approval, **Use direct while waiting** permits playback for this registration only, not library edits. Approval hands the rooms to the extension. **Stop direct connection** leaves the extension running.
 
-For automation, read `GET /roon/status` (`direct`) or `hifi_status` (`roon.direct`). Use `hifi_roon_connection` with `{"action":"status"}` first. Pass the returned `session_id` with `use_while_waiting` (only at the listener's request), `stop`, or `start` (resume a stopped paired connection). The same command goes in `POST /api/settings` as `{"capabilities":{"roon_connection":{"action":"stop","session_id":"…"}}}`. Commands never save preferences. To change permission, update `capabilities.roon_direct` or `capabilities.roon_native_writes` in the full settings document instead. MCP cannot grant either permission.
+For automation, read `GET /roon/status` (`direct`) or `hifi_status` (`roon.direct`). Use `hifi_roon_connection` with `{"action":"status"}` first. Pass the returned `session_id` with `use_while_waiting` (only at the listener's request), `stop`, or `start` (resume a stopped paired connection). The same command goes in `POST /api/settings` as `{"capabilities":{"roon_connection":{"action":"stop","session_id":"…"}}}`. Commands never save preferences. To change permission, use `hifi_admin` after opt-in or update `capabilities.roon_direct` or `capabilities.roon_native_writes` in the full settings document.
 
 The standard Roon extension can read up to 50 queue items and move playback, including the queue, between rooms. Pause the destination first. In the Library room picker, choose **Transfer**, or use `hifi_queue` with `{"action":"transfer","zone_id":"roon:office","target_zone_id":"roon:kitchen"}`. Replace both IDs with distinct zones from `hifi_zones`. An accepted transfer is not confirmation: check both rooms with `hifi_now_playing`. Do not retry a timed-out transfer blindly.
 

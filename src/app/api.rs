@@ -239,6 +239,9 @@ pub struct RoonConnectionCommand {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CapabilitySettings {
+    /// Server MCP may manage switches only after a separate Settings opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_admin: Option<bool>,
     /// Only an explicit choice overrides legacy server configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_direct: Option<bool>,

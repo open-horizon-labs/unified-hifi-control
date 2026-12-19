@@ -59,6 +59,10 @@ impl HifiMcpHandler {
             tools::static_name(&requested),
         ) {
             if !embedded_tool_enabled(&settings.adapters, name) {
+                if name == tools::admin::TOOL_NAME {
+                    return Envelope::read(name, "unavailable")
+                        .failed("Server settings are unavailable through embedded MCP.");
+                }
                 if name == tools::roon_connection::TOOL_NAME {
                     return Envelope::read(name, "unavailable")
                         .failed("Direct Roon control is unavailable through embedded MCP.");
@@ -76,6 +80,11 @@ impl HifiMcpHandler {
         }
         let tool: HifiTools = match HifiTools::try_from(params) {
             Ok(tool) => tool,
+            Err(_) if requested == tools::admin::TOOL_NAME => {
+                let detail = "Expected action, optional setting, and boolean enabled and confirm. Never send credentials.";
+                return Envelope::read(tools::admin::TOOL_NAME, "parse_arguments")
+                    .refused(detail, Refusal::invalid_parameter("arguments", &[], detail));
+            }
             Err(_) if requested == tools::zone_metadata::TOOL_NAME => {
                 // Serde may quote malformed room notes in its error message.
                 let detail =
@@ -139,6 +148,7 @@ impl HifiMcpHandler {
             HifiTools::HifiSearchTool(args) => tools::library::handle_search(state, args).await,
             HifiTools::HifiPlayTool(args) => tools::library::handle_play(state, args).await,
             HifiTools::HifiStatusTool(_) => tools::status::handle_status(state).await,
+            HifiTools::HifiAdminTool(args) => tools::admin::handle_admin(state, args).await,
             HifiTools::HifiRoonConnectionTool(args) => {
                 tools::roon_connection::handle_roon_connection(state, args).await
             }
@@ -183,7 +193,7 @@ impl HifiMcpHandler {
 // even for callers retaining an old tool list.
 fn embedded_tool_enabled(adapters: &AdapterSettings, name: &str) -> bool {
     match name {
-        tools::roon_connection::TOOL_NAME => false,
+        tools::roon_connection::TOOL_NAME | tools::admin::TOOL_NAME => false,
         "hifi_devices" => adapters.devices,
         "hifi_spotify" => adapters.spotify,
         "hifi_apple_music" => adapters.applemusic,

@@ -355,7 +355,7 @@ fn lms_reconfiguration_cancels_both_observers_before_retiring_lms_projection() {
             .any(|call| call == "start_adapter_and_companions"),
         "LMS reconfiguration must restart the CLI companion with the poller"
     );
-    let settings = facts(named_body(&api, "api_settings_post_handler"));
+    let settings = facts(named_body(&api, "update_settings"));
     assert!(
         settings
             .method_calls
