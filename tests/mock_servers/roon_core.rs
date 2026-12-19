@@ -1025,6 +1025,11 @@ impl FakeRoonCore {
         gate
     }
 
+    /// The register handler has claimed the gate, so a retry can arm its own.
+    pub async fn registration_held(&self) -> bool {
+        self.state.read().await.registration_gate.is_none()
+    }
+
     pub async fn set_zones(&self, zones: Vec<Value>) {
         self.state.write().await.zones = zones;
     }
