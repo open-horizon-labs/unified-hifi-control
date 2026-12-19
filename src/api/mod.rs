@@ -3981,6 +3981,10 @@ fn apply_settings_defaults(settings: &mut AppSettings) {
     settings.capabilities.roon_connection = None;
     // Always return explicit booleans, including for older files and fresh installs.
     settings.capabilities.mcp_admin.get_or_insert(false);
+    settings
+        .capabilities
+        .roon_history_profile_id
+        .get_or_insert_with(String::new);
     settings.capabilities.roon_native_writes =
         Some(settings.capabilities.roon_native_writes_enabled());
 
@@ -4192,11 +4196,12 @@ pub async fn spotify_account_handler(
 /// POST /api/settings - Update app settings with dynamic adapter enable/disable
 pub async fn api_settings_post_handler(
     State(state): State<AppState>,
-    Json(new_settings): Json<AppSettings>,
+    Json(mut new_settings): Json<AppSettings>,
 ) -> impl IntoResponse {
     if let Some(command) = new_settings.capabilities.roon_connection {
         if new_settings.capabilities.roon_direct.is_some()
             || new_settings.capabilities.roon_native_writes.is_some()
+            || new_settings.capabilities.roon_history_profile_id.is_some()
             || new_settings.capabilities.mcp_admin.is_some()
         {
             return Json(
@@ -4208,7 +4213,8 @@ pub async fn api_settings_post_handler(
             Err(error) => serde_json::json!({"ok":false,"error":error.to_string()}),
         });
     }
-    let result = update_settings(&state, |current| {
+    let profile = new_settings.capabilities.roon_history_profile_id.take();
+    let result = update_settings(&state, profile, |current| {
         // Legacy clients omit zone preferences and permissions. Carry those
         // forward under the same lock as the replacement, including revocations.
         let mut next = new_settings;
@@ -4243,12 +4249,15 @@ pub(crate) enum SettingsUpdateError {
     AdminDisabled,
     #[error("Choose a setting from settings_read.")]
     UnknownSetting,
+    #[error("Connect directly to your paired Roon Server and choose a current profile.")]
+    HistoryProfile,
 }
 
 /// Both the Settings form and scoped MCP edits use this transaction. The edit
 /// sees the latest file, never a snapshot read before taking the lifecycle lock.
 pub(crate) async fn update_settings(
     state: &AppState,
+    profile: Option<String>,
     edit: impl FnOnce(&mut AppSettings) -> Result<(), SettingsUpdateError>,
 ) -> Result<AppSettings, SettingsUpdateError> {
     let _update = state
@@ -4256,9 +4265,20 @@ pub(crate) async fn update_settings(
         .settings_update
         .try_acquire()
         .map_err(|_| SettingsUpdateError::Busy)?;
+    // Never await a native read under the file lock. Turning off works offline,
+    // as do unrelated changes from clients that round-trip the current ID.
+    if let Some(id) = profile.as_deref().filter(|id| !id.is_empty()) {
+        if state.app_settings().capabilities.roon_history_profile() != Some(id)
+            && !roon_connection::has_profile(state, id).await
+        {
+            return Err(SettingsUpdateError::HistoryProfile);
+        }
+    }
     let (old_settings, new_settings) = try_mutate_app_settings(|current| {
         let old = current.clone();
         edit(current)?;
+        current.capabilities.roon_history_profile_id =
+            profile.or_else(|| old.capabilities.roon_history_profile_id.clone());
         // Provenance for the MQTT toggle (#613), decided here rather than
         // taken from the body: a request that flips `mqtt` from off to on is
         // a person clicking a switch, which is exactly what makes the
@@ -4277,6 +4297,15 @@ pub(crate) async fn update_settings(
         Ok(old)
     })?;
     let roon_native_writes = new_settings.capabilities.roon_native_writes_enabled();
+    let previous = old_settings.capabilities.roon_history_profile();
+    let next = new_settings.capabilities.roon_history_profile();
+    let history = state
+        .reliable_commands
+        .as_ref()
+        .filter(|_| previous != next);
+    if let Some(gateway) = history.filter(|_| previous.is_some()) {
+        gateway.set_roon_history_profile(None).await;
+    }
     // Revoke immediately, before awaiting any adapter transition. New grants
     // wait until the rest of the update succeeds.
     if !roon_native_writes {
@@ -4390,6 +4419,9 @@ pub(crate) async fn update_settings(
                                 roon_connection::allow(state, old_settings.direct_roon_allowed())
                                     .await;
                             }
+                            if let Some(gateway) = history {
+                                gateway.set_roon_history_profile(previous).await;
+                            }
                         }
                         return Err(SettingsUpdateError::Start {
                             name,
@@ -4430,6 +4462,9 @@ pub(crate) async fn update_settings(
     state.aggregator.set_roon_native_writes(roon_native_writes);
     if direct_changed && new_settings.capabilities.roon_direct == Some(true) {
         roon_connection::allow(state, true).await;
+    }
+    if let Some(gateway) = history.filter(|_| next.is_some()) {
+        gateway.set_roon_history_profile(next).await;
     }
     Ok(new_settings)
 }
@@ -5378,6 +5413,7 @@ mod tests {
                     setting: Some(name.into()),
                     enabled: Some(enabled),
                     confirm: Some(true),
+                    profile_id: None,
                 },
             )
         };

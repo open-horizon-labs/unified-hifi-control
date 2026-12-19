@@ -37,6 +37,41 @@ pub(crate) async fn change(
     status(state).await.context("Direct Roon is unavailable.")
 }
 
+/// Validate consent against the current paired account, never a temporary
+/// session or a client-supplied server. The reader checks membership again.
+pub(super) async fn has_profile(state: &AppState, profile: &str) -> bool {
+    use crate::adapters::roon::{native::personal, supplemental::RoonSupplementalObservation};
+    let Some(gateway) = state.reliable_commands.as_ref() else {
+        return false;
+    };
+    let Some(RoonSupplementalObservation::Ready {
+        epoch,
+        temporary: false,
+        ..
+    }) = state.aggregator.roon_supplemental().await
+    else {
+        return false;
+    };
+    let now = Instant::now();
+    let Ok(reply) = gateway
+        .request_roon_at_epoch(
+            &state.aggregator,
+            Request::Personal(personal::Action::Profiles),
+            CommandDeadlines {
+                dispatch_by: now + Duration::from_secs(2),
+                confirm_by: now + Duration::from_secs(10),
+            },
+            Some(epoch),
+        )
+        .await
+    else {
+        return false;
+    };
+    reply.data["profiles"]
+        .as_array()
+        .is_some_and(|profiles| profiles.iter().any(|p| p["id"].as_str() == Some(profile)))
+}
+
 pub(super) async fn allow(state: &AppState, enabled: bool) {
     if let Some(gateway) = &state.reliable_commands {
         gateway.roon_connection.allow(enabled).await;

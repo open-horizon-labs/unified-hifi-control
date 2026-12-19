@@ -308,7 +308,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 In **Settings → Capabilities**, turn on **Allow agents to manage settings via MCP**.
 It defaults to off. This lets **every client with access to this server's MCP endpoint**
-change adapters and both Roon permissions, including permission to edit your library. Use it only
+change adapters, allow Roon edits and choose whose Roon history to share. Use it only
 on a trusted network. Turning it off blocks further admin calls without undoing prior changes.
 
 1. Call `hifi_admin` with `{"action":"settings_read"}` to list the switches and their saved values.
@@ -337,7 +337,7 @@ For normal playback, volume and queue transfers, the official extension is enoug
 - **Allow direct Roon connection** lets you browse profiles, Favorites, Listen Later and catalog details on your paired Roon Server. This unofficial connection is read-only unless you also allow edits. You don't need to enter an IP address.
 - **Allow edits through the direct Roon connection** (`roon_native_writes`) lets apps and agents with access to UHC change Roon itself. For example, they can mark a track as a Favorite, add an album to your library, mark a Listen Later album as played, edit a playlist or remove tracks from a room's queue. This is a standing permission, not approval for a single change. Turning it off blocks future direct edits without undoing earlier ones.
 
-If you only want to see what's in Roon, leave edits off. If you also enable [MCP administration](#manage-adapters-through-mcp-alpha), any MCP client can turn edits back on. Neither Roon switch imports [past plays](#optional-roon-profile-backfill).
+If you only want to browse or [import past plays](#optional-roon-profile-backfill), leave edits off. If you also enable [MCP administration](#manage-adapters-through-mcp-alpha), any MCP client can turn edits back on.
 
 Existing installations can still pin `UHC_ROON_NATIVE_CORE_ID` and `UHC_ROON_NATIVE_HOST` (LAN IP, TCP 9332); supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits) for non-UUID IDs. A pin enables direct access unless Settings explicitly disables it.
 
@@ -373,21 +373,19 @@ Whole-home queries omit hidden zones and Apple Music. Specify the exact Apple Mu
 
 #### Optional Roon profile backfill
 
-The official extension supplies live plays. To include earlier plays from one Roon profile, UHC needs a separate, read-only Node.js exporter. The QNAP package doesn't include or configure it. A **Direct connection ready** message confirms access to Roon, not a history import. Leave edit permission off for this setup.
+The official extension supplies live plays. To share past plays from **one profile** with MCP clients, go to **Settings → Capabilities**, allow the direct Roon connection and wait for **Direct connection ready** on your paired server. Under **Roon listening history**, choose a profile and click **Import history**. UHC never picks a profile for you. This works on QNAP without Node.js or edit permission.
+
+UHC reads up to 10,000 plays from the past 28 days on connection and refreshes every 15 minutes. Disconnecting clears imported plays from memory. Reconnecting uses the saved profile. Choose **Off → Stop importing** to clear the selection and imported plays without deleting anything in Roon.
+
+With MCP administration enabled, use `hifi_profiles` to identify the listener. After confirmation, call `hifi_admin` with `{"action":"set","setting":"roon_history","enabled":true,"profile_id":"…","confirm":true}`. To stop, set `enabled` to `false` and omit `profile_id`. HTTP clients can set `capabilities.roon_history_profile_id` in the full `/api/settings` document. Omit it to preserve the selection or send `""` to clear it.
 
 Call `hifi_listening_history` with `{"provider":"roon"}` **without** `zone_id`. Check `coverage.roon_backfill`:
 
-- `unavailable`: UHC has no usable import. The exporter may be off, still loading, disconnected or failing. This does **not** mean the profile has no plays.
-- `partial`: UHC received an export, which can be empty or omit unresolved tracks.
+- `unavailable`: No profile is selected, the connection is down, or the import is still loading or failed. This does **not** mean the profile has no plays.
+- `partial`: UHC received a bounded history snapshot, which can be empty. Roon doesn't identify rooms, so unmatched plays have `zone_id: null`. Completion is not a rating.
 - `excluded`: the query leaves out profile history, for example because it names a room.
 
-Enabling the exporter makes the selected profile's history available to local MCP clients. Roon doesn't identify rooms in this export, so unmatched plays have `zone_id: null`. Completion, where available, is not a rating.
-
-1. On the bridge host, install Node.js 18 or newer and build [this revision of `roon-internal-api`](https://github.com/arthursoares/roon-api-reverse-engineering/tree/8311e7068ed2a5e2fe0ac71b3dd0b3b32b3c6ef9/roon-internal-api) with `npm install && npm run build` in that directory. Use a trusted installation; UHC runs its code with the bridge's permissions.
-2. Set `UHC_ROON_HISTORY_CORE_ID` to the paired extension Core ID, `UHC_ROON_HISTORY_HOST` to its private or loopback IP and `UHC_ROON_HISTORY_BROKER_ID` to its 32-hex-digit server broker ID. Verify all three refer to the same Core. Set `UHC_ROON_HISTORY_PROFILE_ID` to the owner's raw profile Sooid in hex, not a display name.
-3. Set `UHC_ROON_HISTORY_NODE` to the absolute Node executable path and `UHC_ROON_HISTORY_API_DIR` to the absolute `roon-internal-api` directory containing `dist/`. Set `UHC_ROON_HISTORY_ENABLED=1` and restart UHC. The Core must also be paired and connected through the extension.
-
-UHC requests up to 10,000 recent plays on connection and refreshes after 15 minutes. If the client or pairing is unavailable, live observations remain separate. To stop importing, remove `UHC_ROON_HISTORY_ENABLED` and restart.
+Upgrading from the Node.js exporter? UHC no longer runs it or uses `UHC_ROON_HISTORY_*`. Choose the profile in Settings to resume imports.
 
 ### WebMCP (alpha)
 

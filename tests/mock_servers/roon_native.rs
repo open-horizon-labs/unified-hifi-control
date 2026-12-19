@@ -5,6 +5,9 @@ use tokio::{
     net::TcpStream,
 };
 
+#[path = "roon_native/history.rs"]
+mod history;
+
 async fn read_number(peer: &mut TcpStream) -> std::io::Result<u32> {
     let mut n = 0;
     loop {
@@ -30,6 +33,15 @@ async fn read_frame(peer: &mut TcpStream) -> std::io::Result<(u8, u8, Vec<u8>)> 
     Ok((header & 63, id, body))
 }
 
+fn number(out: &mut Vec<u8>, n: u64) {
+    let mut shift = n.max(1).ilog2() / 7 * 7;
+    while shift > 0 {
+        out.push((n >> shift) as u8 | 0x80);
+        shift -= 7;
+    }
+    out.push(n as u8 & 0x7f);
+}
+
 fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
     let mut body = vec![id, name.len() as u8];
     body.extend_from_slice(name.as_bytes());
@@ -39,8 +51,8 @@ fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
         body.extend_from_slice(member.as_bytes());
         body.push(kind);
     }
-    assert!(body.len() < 128);
-    out.extend([7, body.len() as u8]);
+    out.push(7);
+    number(out, body.len() as u64);
     out.extend(body);
 }
 
@@ -104,6 +116,7 @@ async fn native_peer(
     mut peer: TcpStream,
     pauses: &mut usize,
     delayed: bool,
+    history: Option<&mut history::History>,
 ) -> std::io::Result<()> {
     let mut hello = [0; 38];
     peer.read_exact(&mut hello).await?;
@@ -126,8 +139,15 @@ async fn native_peer(
                 assert_eq!(hex::encode(body), "bcd36e8478a3e111b2725b4a6188709b");
                 let mut out = Vec::new();
                 inventory(&mut out, delayed);
+                if history.is_some() {
+                    // Alex follows Sam; a client selecting the first profile gets no plays.
+                    out.extend_from_slice(b"\x03\x0d\x09\x03\x01\x02\x33\x44\x02\x04Alex\x00");
+                }
                 out.extend([0xc0, id, 2, 0, 2]);
                 peer.write_all(&out).await?;
+                if let Some(history) = history {
+                    return history.serve(&mut peer).await;
+                }
                 if delayed {
                     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                     peer.write_all(ENDPOINT).await?;
@@ -154,8 +174,25 @@ pub(super) async fn serve(peer: TcpStream) -> usize {
 }
 
 pub(super) async fn serve_with_delay(peer: TcpStream, delayed: bool) -> usize {
+    serve_peer(peer, delayed, None).await
+}
+
+/// Return the queried profile, or None if the client disconnected without querying.
+pub(super) async fn serve_history(peer: TcpStream, now: u64) -> Option<String> {
+    let mut history = history::History::new(now);
+    assert_eq!(serve_peer(peer, false, Some(&mut history)).await, 0);
+    history.finish()
+}
+
+async fn serve_peer(
+    peer: TcpStream,
+    delayed: bool,
+    history: Option<&mut history::History>,
+) -> usize {
     let mut pauses = 0;
-    let err = native_peer(peer, &mut pauses, delayed).await.unwrap_err();
+    let err = native_peer(peer, &mut pauses, delayed, history)
+        .await
+        .unwrap_err();
     assert!(matches!(
         err.kind(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset

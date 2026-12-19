@@ -290,7 +290,8 @@ impl TestApp {
             )
             .route(
                 "/api/settings",
-                post(unified_hifi_control::api::api_settings_post_handler),
+                get(unified_hifi_control::api::api_settings_get_handler)
+                    .post(unified_hifi_control::api::api_settings_post_handler),
             )
             .route(
                 "/api/queue",
@@ -1071,6 +1072,7 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("setting", false),
             ("enabled", false),
             ("confirm", false),
+            ("profile_id", false),
         ],
     ),
     (
@@ -1232,7 +1234,7 @@ fn tool_catalog_stays_within_the_discovery_budget() {
     for (group, tools, budget) in [
         ("base with room notes and Roon connection", base, 23_350),
         ("new music domains", domains, 17_000),
-        ("server administration", admin, 675),
+        ("server administration", admin, 815),
     ] {
         let bytes = serde_json::to_vec(&tools).unwrap().len();
         assert!(bytes <= budget, "{group}: {bytes} bytes exceeds {budget}");
@@ -1860,6 +1862,40 @@ async fn admin_requires_current_opt_in_and_never_returns_arbitrary_input() {
 
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
+async fn admin_history_import_needs_consent_and_never_guesses_a_profile() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    let select = json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":"3344","confirm":true});
+    let denied = app.call_tool("hifi_admin", select.clone()).await;
+    assert!(result_text(&denied).contains("Settings"), "{denied}");
+    save_admin_permission(&app, true).await;
+    for args in [
+        json!({"action":"set","setting":"roon_history","enabled":true,"confirm":true}),
+        json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":"3344"}),
+        json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":"not-a-profile","confirm":true}),
+        json!({"action":"set","setting":"roon_history","enabled":false,"profile_id":"3344","confirm":true}),
+        json!({"action":"set","setting":"roon_native_writes","enabled":true,"profile_id":"3344","confirm":true}),
+        json!({"action":"settings_read","profile_id":"3344"}),
+    ] {
+        let refused = app.call_tool("hifi_admin", args).await;
+        assert_eq!(
+            refused["structuredContent"]["outcome"], "invalid",
+            "{refused}"
+        );
+    }
+    let refused = app.call_tool("hifi_admin", select).await;
+    assert_eq!(refused["isError"], true, "no paired session: {refused}");
+    let settings = app
+        .call_tool("hifi_admin", json!({"action":"settings_read"}))
+        .await;
+    assert!(settings["structuredContent"]["data"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"setting":"roon_history","enabled":false})));
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
 async fn admin_changes_one_switch_at_a_time_and_refreshes_live_permissions_and_tools() {
     let _settings = SettingsFixture::with_hidden_zones(&["roon:private-room"]);
     let app = TestApp::new().await;
@@ -1883,7 +1919,7 @@ async fn admin_changes_one_switch_at_a_time_and_refreshes_live_permissions_and_t
     }
     assert_eq!(
         expected.as_array().unwrap().len(),
-        adapters.as_object().unwrap().len() + 2
+        adapters.as_object().unwrap().len() + 3
     );
     for (setting, enabled) in [
         ("roon_direct", true),
@@ -3064,8 +3100,16 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
         .requests_named("com.roonlabs.transport:2/control")
         .await
         .is_empty());
+    let now = chrono::Utc::now().timestamp() as u64;
+    let history_peer = async || {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), socket.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::spawn(roon_native::serve_history(stream, now))
+    };
     approval.notify_one();
-    let paired = peer().await;
+    let paired = history_peer().await;
     assert_eq!(pending.await.unwrap(), 1);
     let official = wait("ready").await;
     assert_eq!(official["connected"], true);
@@ -3085,7 +3129,9 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
     .await
     .unwrap();
     let profile = http("/api/profiles", Some(json!({"zone_id":zone}))).await;
-    assert_eq!(profile["data"]["profiles"][0]["name"], "Sam", "{profile}");
+    let profiles = profile["data"]["profiles"].as_array().unwrap();
+    assert!(profiles.contains(&json!({"id":"1122","name":"Sam"})));
+    assert!(profiles.contains(&json!({"id":"3344","name":"Alex"})));
     for mut args in [
         json!({"action":"play"}),
         json!({"action":"repeat_track"}),
@@ -3126,6 +3172,100 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
             .len(),
         3
     );
+    // Profile reads are a paired, read-only operation. No history query may
+    // ride the command socket, and selecting Alex must never import Sam.
+    save_admin_permission(&app, true).await;
+    let set = async |args: Value| app.call_tool("hifi_admin", args).await;
+    let writes_off =
+        set(json!({"action":"set","setting":"roon_native_writes","enabled":false,"confirm":true}))
+            .await;
+    assert_eq!(writes_off["structuredContent"]["outcome"], "accepted");
+    let select = async |id: &str| {
+        set(json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":id,"confirm":true})).await
+    };
+    assert_eq!(select("abcd").await["isError"], true);
+    let selected = select("3344").await;
+    assert_eq!(
+        selected["structuredContent"]["outcome"], "accepted",
+        "{selected}"
+    );
+    assert!(selected["structuredContent"]["data"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"setting":"roon_history","enabled":true,"profile_id":"3344"})));
+    let history = async || {
+        let result = app
+            .call_tool("hifi_listening_history", json!({"provider":"roon"}))
+            .await;
+        result["structuredContent"]["data"].clone()
+    };
+    let imported = async |id: &str| {
+        let reader = history_peer().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(reader.await.unwrap().as_deref(), Some(id));
+            loop {
+                let data = history().await;
+                if data["coverage"]["roon_backfill"] == "partial" {
+                    break data;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let data = imported("3344").await;
+    let rows: Vec<_> = data["plays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|play| play["source"] == "roon_history")
+        .collect();
+    assert_eq!(rows.len(), 2, "{data}");
+    assert_eq!(rows[0]["title"], "Blue Train");
+    assert_eq!(rows[0]["artist"], "John Coltrane");
+    assert_eq!(rows[0]["started_at"], now - 60);
+    assert_eq!(rows[1]["started_at"], now - 3600);
+    assert_eq!(rows[0]["completion_pct"], 100.0);
+    assert_eq!(rows[1]["completion_pct"], 50.0);
+    assert!(rows[0]["recording_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("roon:"));
+    assert_eq!(rows[0]["recording_id"], rows[1]["recording_id"]);
+    assert!(rows[0]["zone_id"].is_null());
+    let mut settings = http("/api/settings", None).await;
+    assert_eq!(settings["capabilities"]["roon_history_profile_id"], "3344");
+    settings["capabilities"] = json!({});
+    assert_eq!(
+        http("/api/settings", Some(settings.clone())).await["ok"],
+        true
+    );
+    assert_eq!(history().await["coverage"]["roon_backfill"], "partial");
+    settings["capabilities"] = json!({"roon_history_profile_id":"1122"});
+    assert_eq!(http("/api/settings", Some(settings)).await["ok"], true);
+    assert_eq!(history().await["coverage"]["roon_backfill"], "unavailable");
+    assert_eq!(imported("1122").await["coverage"]["unknown_zone_plays"], 0);
+
+    // Stop during a hung history handshake. Revocation must cancel the read
+    // without waiting for the two-minute refresh deadline.
+    assert_eq!(
+        select("3344").await["structuredContent"]["outcome"],
+        "accepted"
+    );
+    let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), socket.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut hello = [0; 38];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_exact(&mut stalled, &mut hello),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&hello[..6], b"ROON\x01\x04");
     let stopped = http(
         "/api/settings",
         Some(json!({"capabilities":{"roon_connection":{
@@ -3134,8 +3274,24 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
     )
     .await;
     assert_eq!(stopped["ok"], true);
-    assert_eq!(paired.await.unwrap(), 0);
+    assert_eq!(paired.await.unwrap(), None);
+    let eof = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut stalled, &mut hello),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(eof, 0);
     let stopped = wait("stopped").await;
+    assert_eq!(history().await["coverage"]["roon_backfill"], "unavailable");
+    let cleared =
+        set(json!({"action":"set","setting":"roon_history","enabled":false,"confirm":true})).await;
+    assert_eq!(cleared["structuredContent"]["outcome"], "accepted");
+    assert_eq!(
+        http("/api/settings", None).await["capabilities"]["roon_history_profile_id"],
+        ""
+    );
     assert_eq!(stopped["connected"], true);
     let resumed = change("start", &stopped["direct"]["session_id"]).await;
     assert_eq!(

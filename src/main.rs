@@ -474,6 +474,9 @@ mod server {
         tracing::info!("ZoneAggregator started");
         tokio::spawn(projection_actor.run());
         tracing::info!("Reliable projection runtime started");
+        reliable_commands
+            .set_roon_history_profile(app_settings.capabilities.roon_history_profile())
+            .await;
 
         // Build the complete lifecycle list. Provider adapters are registered
         // with the API registry below, but the coordinator owns their start

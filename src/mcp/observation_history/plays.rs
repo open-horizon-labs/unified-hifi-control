@@ -1,6 +1,6 @@
 //! A play is a run of one recording, not a transport callback or an intent.
 use super::{bounded, PlaybackObservationHistory, MAX_TEXT_LENGTH, MAX_ZONES};
-use crate::adapters::roon::history::{RoonHistoryPlay, MAX_HISTORY_PLAYS};
+use crate::adapters::roon::history::{RoonHistoryPlay, HISTORY_DAYS as DAYS, MAX_HISTORY_PLAYS};
 use crate::bus::{is_applemusic_zone_id, NowPlaying, PlaybackState, PrefixedZoneId};
 use crate::cloud_connector::music::{MusicDetails, MusicIdentity};
 use serde::Serialize;
@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-const DAYS: u64 = 28;
 const WINDOW: u64 = DAYS * 86_400;
 const PLAYS_PER_ZONE: usize = 4096;
 // Do not bill silence, suspend or a disconnected provider as time listened.

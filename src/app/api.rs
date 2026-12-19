@@ -248,12 +248,21 @@ pub struct CapabilitySettings {
     /// Absent in a settings update means leave the owner's choice unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_native_writes: Option<bool>,
+    /// Omit to preserve consent; an empty string explicitly stops importing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_history_profile_id: Option<String>,
     /// One request for the displayed registration, never a saved preference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roon_connection: Option<RoonConnectionCommand>,
 }
 
 impl CapabilitySettings {
+    pub fn roon_history_profile(&self) -> Option<&str> {
+        self.roon_history_profile_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
     pub fn roon_native_writes_enabled(&self) -> bool {
         self.roon_native_writes.unwrap_or(false)
     }

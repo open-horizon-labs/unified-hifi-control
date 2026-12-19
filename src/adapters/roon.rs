@@ -5190,13 +5190,6 @@ async fn run_roon_loop(
     let restart_needed_for_events = restart_needed.clone();
     let knob_store_for_events = knob_store;
     let runtime_bridge_for_events = runtime_bridge.clone();
-    // Owner-configured history uses a host subprocess and is discovery-host only.
-    let mut history = match (&connect, runtime_bridge_for_events.as_deref()) {
-        (CoreConnect::Discovery, Some(bridge)) => {
-            history::Coordinator::from_owner(bridge.ingress.clone(), shutdown.clone())
-        }
-        _ => None,
-    };
     let (queue_notify, zone_read_notify) = {
         let state = state.read().await;
         (state.queue_notify.clone(), state.zone_read_notify.clone())
@@ -5279,7 +5272,6 @@ async fn run_roon_loop(
             };
 
             let Some((event, msg)) = event_result else {
-                drop(history.take());
                 if let Some(previous) = supplemental_registration.take() {
                     previous.retire().await;
                 }
@@ -5337,9 +5329,6 @@ async fn run_roon_loop(
                     supplemental_registration = runtime_bridge_for_events.as_ref().and_then(|bridge| {
                         bridge.commands.roon_connection.registered(&core, &shutdown_for_events, &token)
                     });
-                    if let Some(history) = history.as_mut() {
-                        history.registered(token.clone());
-                    }
                     let core_name = core.display_name.clone();
                     let core_version = core.display_version.clone();
 
@@ -5411,7 +5400,6 @@ async fn run_roon_loop(
                 }
                 CoreEvent::Lost(mut core) => {
                     // Revoke the native session and history before extension callbacks.
-                    drop(history.take());
                     if let Some(previous) = supplemental_registration.take() {
                         previous.retire().await;
                     }
@@ -5449,9 +5437,6 @@ async fn run_roon_loop(
             if let Some((raw_msg, parsed)) = msg {
                 match parsed {
                     Parsed::RoonState(roon_state) => {
-                        if let Some(history) = history.as_ref() {
-                            history.pairing(&roon_state);
-                        }
                         if let Some(registration) = supplemental_registration.as_mut() {
                             registration.pairing(&roon_state);
                         }

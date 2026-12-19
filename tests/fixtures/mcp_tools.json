@@ -26,6 +26,13 @@
             "null"
           ]
         },
+        "profile_id": {
+          "description": "Only when enabling roon_history: exact ID from hifi_profiles. Shares past plays with MCP clients.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "setting": {
           "description": "For set: exact name from settings_read.",
           "type": [

@@ -14,6 +14,7 @@ struct Setup {
     pin: Option<NativeConfig>,
     server: bool,
     selection: watch::Sender<Selection>,
+    history: Option<history::Control>,
 }
 
 struct Peer {
@@ -143,11 +144,13 @@ impl Pairing {
         pin: Option<NativeConfig>,
         enabled: bool,
         server: bool,
+        ingress: &crate::bus::runtime::ProjectionIngress,
     ) -> Option<()> {
         self.0
             .set(Setup {
                 pin,
                 server,
+                history: server.then(|| history::Control::new(ingress.clone())),
                 selection: watch::channel(Selection {
                     enabled,
                     id: Uuid::nil(),
@@ -157,6 +160,16 @@ impl Pairing {
                 .0,
             })
             .ok()
+    }
+
+    pub(super) fn history(&self) -> Option<&history::Control> {
+        self.0.get()?.history.as_ref()
+    }
+
+    pub(crate) async fn select_history(&self, profile: Option<&str>) {
+        if let Some(history) = self.history() {
+            history.select(profile).await;
+        }
     }
 
     pub(super) fn subscribe(&self) -> Option<watch::Receiver<Selection>> {

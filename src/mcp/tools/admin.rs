@@ -16,7 +16,7 @@ fn setting_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .copied()
         .filter(|name| *name != "lms-cli")
-        .chain(["mqtt", "roon_direct", "roon_native_writes"])
+        .chain(["mqtt", "roon_direct", "roon_native_writes", "roon_history"])
 }
 
 #[mcp_tool(
@@ -37,18 +37,30 @@ pub struct HifiAdminTool {
     pub enabled: Option<bool>,
     /// For set: true only after user confirmation.
     pub confirm: Option<bool>,
+    /// Only when enabling roon_history: exact ID from hifi_profiles. Shares past plays with MCP clients.
+    pub profile_id: Option<String>,
 }
 
 #[derive(Serialize)]
 struct Switch {
     setting: &'static str,
     enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
 }
 
 fn switches(settings: &AppSettings) -> Vec<Switch> {
-    let mut rows = Vec::with_capacity(AVAILABLE_ADAPTERS.len() + 2);
+    let mut rows = Vec::with_capacity(AVAILABLE_ADAPTERS.len() + 3);
     for setting in setting_names() {
+        let mut profile_id = None;
         let enabled = match setting {
+            "roon_history" => {
+                profile_id = settings
+                    .capabilities
+                    .roon_history_profile()
+                    .map(str::to_owned);
+                profile_id.is_some()
+            }
             "roon_direct" => settings.direct_roon_allowed(),
             "roon_native_writes" => settings.capabilities.roon_native_writes_enabled(),
             adapter => {
@@ -58,7 +70,11 @@ fn switches(settings: &AppSettings) -> Vec<Switch> {
                 enabled
             }
         };
-        rows.push(Switch { setting, enabled });
+        rows.push(Switch {
+            setting,
+            enabled,
+            profile_id,
+        });
     }
     rows
 }
@@ -78,8 +94,12 @@ pub(crate) async fn handle_admin(
     match args.action.as_str() {
         "settings_read" => {
             let env = Envelope::read(TOOL_NAME, "settings_read").param("action", "settings_read");
-            if args.setting.is_some() || args.enabled.is_some() || args.confirm.is_some() {
-                let detail = "Omit setting, enabled and confirm for settings_read.";
+            if args.setting.is_some()
+                || args.enabled.is_some()
+                || args.confirm.is_some()
+                || args.profile_id.is_some()
+            {
+                let detail = "Send only action for settings_read.";
                 return env.refused(
                     detail,
                     Refusal::invalid_parameter("action", &["set"], detail),
@@ -126,9 +146,32 @@ pub(crate) async fn handle_admin(
                 );
             }
             let env = env.param("confirm", true);
-            let result = api::update_settings(state, |current| {
+            let history = setting == "roon_history";
+            if (history && enabled) != args.profile_id.is_some()
+                || args.profile_id.as_deref().is_some_and(|id| {
+                    !(2..=256).contains(&id.len())
+                        || !id.len().is_multiple_of(2)
+                        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                let detail =
+                    "Pass a profile_id from hifi_profiles only when enabling roon_history.";
+                return env.refused(
+                    detail,
+                    Refusal::invalid_parameter("profile_id", &[], detail),
+                );
+            }
+            // Check before any profile lookup and again inside the transaction.
+            if history {
+                if let Err(error) = require_permission(&state.app_settings()) {
+                    return env.failed(error);
+                }
+            }
+            let profile = history.then(|| args.profile_id.unwrap_or_default());
+            let result = api::update_settings(state, profile, |current| {
                 require_permission(current)?;
                 match setting {
+                    "roon_history" => (),
                     "roon_direct" => current.capabilities.roon_direct = Some(enabled),
                     "roon_native_writes" => current.capabilities.roon_native_writes = Some(enabled),
                     adapter => {

@@ -184,7 +184,7 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
         "hifi_now_playing" => &["zone_id", "extended"],
         zone_metadata::TOOL_NAME => &["zone_id", "action", "metadata"],
         roon_connection::TOOL_NAME => &["action", "session_id"],
-        admin::TOOL_NAME => &["action", "setting", "enabled", "confirm"],
+        admin::TOOL_NAME => &["action", "setting", "enabled", "confirm", "profile_id"],
         "hifi_music_details" => &["zone_id", "language"],
         "hifi_album" => &[
             "zone_id",
