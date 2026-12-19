@@ -617,7 +617,7 @@ fn ZoneCard(
                                 let zone_id = zone.zone_id.clone();
                                 move |_| super::library::save_last_zone(&zone_id)
                             },
-                            to: Route::LibrarySource { source },
+                            to: Route::LibrarySource { source: crate::app::LibrarySegment(source) },
                             "Browse →"
                         }
                     }
