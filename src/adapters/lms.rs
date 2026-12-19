@@ -39,18 +39,27 @@
 //! - `LMS_POLL_INTERVAL`: Base poll interval in seconds (default: 2)
 //! - When CLI active, polling runs at 15x base interval (default: 30s)
 
+mod catalog;
+mod favorite_folders;
+mod favorites;
+mod modes;
+mod queue;
+mod recording;
+mod saved;
+
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore, SemaphorePermit};
 use tokio::time::interval;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -274,9 +283,23 @@ fn describe_send_failure(command: &str, error: &reqwest::Error) -> anyhow::Error
 
 /// Render a `slim.request` command array for an error message or log line.
 fn describe_command(player_id: Option<&str>, params: &[Value]) -> String {
+    let sensitive_tail = matches!(
+        (
+            params.first().and_then(Value::as_str),
+            params.get(1).and_then(Value::as_str)
+        ),
+        (Some("favorites"), Some("exists" | "add" | "delete"))
+            | (
+                Some("playlist"),
+                Some("load" | "play" | "add" | "insert" | "resume" | "addtracks" | "deletetracks")
+            )
+    );
     let words: Vec<String> = params
         .iter()
-        .map(|p| match p {
+        .enumerate()
+        .map(|(index, p)| match p {
+            _ if sensitive_tail && index >= 2 => "<redacted>".into(),
+            Value::String(s) if s.starts_with("url:") || s.contains("://") => "<redacted>".into(),
             Value::String(s) => s.clone(),
             other => other.to_string(),
         })
@@ -321,16 +344,91 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
 /// Multiplier for poll interval when subscription is active (15x base interval)
 const SUBSCRIPTION_INTERVAL_MULTIPLIER: u64 = 15;
 
-/// How many results [`LmsAdapter::assert_library_id_exists`] (#396) requests
-/// when re-validating a `Library` ref by its mint-time title.
-///
-/// Sized well above any plausible count of library entries sharing one exact
-/// title, so the search-by-title re-validation actually surfaces the target
-/// id rather than missing it purely because too many other entries share the
-/// same title. See that method's own doc comment for why this number exists
-/// at all, and `tests/mcp_refs.rs::lms_a_valid_ref_beyond_the_validation_search_limit_still_resolves`
-/// for the test that found the original value (50) was not generous enough.
-const LIBRARY_VALIDATION_SEARCH_LIMIT: usize = 500;
+const SEARCH_PAGE_SIZE: usize = 50;
+const PLAYLIST_VALIDATION_SEARCH_LIMIT: usize = 500;
+
+const LIBRARY_SEARCH_LOOPS: [(&str, &str, &str, LmsSearchResultType); 3] = [
+    (
+        "albums_loop",
+        "albums_count",
+        "album",
+        LmsSearchResultType::Album,
+    ),
+    (
+        "contributors_loop",
+        "contributors_count",
+        "contributor",
+        LmsSearchResultType::Artist,
+    ),
+    (
+        "tracks_loop",
+        "tracks_count",
+        "track",
+        LmsSearchResultType::Track,
+    ),
+];
+
+#[derive(Default)]
+struct SearchPaging {
+    offset: usize,
+    pages: HashSet<u64>,
+}
+
+impl SearchPaging {
+    fn advance(&mut self, next: Option<usize>, has_rows: bool, signature: u64) -> Result<bool> {
+        if next == Some(self.offset) || (has_rows && !self.pages.insert(signature)) {
+            return Err(anyhow!(
+                "LMS search pagination did not advance at offset {}",
+                self.offset,
+            ));
+        }
+        if let Some(next) = next {
+            self.offset = next;
+        }
+        Ok(next.is_some())
+    }
+}
+
+fn search_count(result: &Value, key: &str) -> Option<usize> {
+    lms_i64(result.get(key)).and_then(|n| usize::try_from(n).ok())
+}
+
+fn library_search_rows<'a>(page: &'a Value, key: &str) -> &'a [Value] {
+    page.get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "standalone")]
+fn global_search_page_signature(rows: &[Value]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for row in rows {
+        if let Some(fields) = row.as_object() {
+            fields.len().hash(&mut hash);
+            for (key, value) in fields {
+                key.hash(&mut hash);
+                if key == "id" {
+                    // XMLBrowser may reissue a session prefix even when it
+                    // ignores the offset. Compare the breadcrumb's positions,
+                    // but keep the server's original ID for subsequent queries.
+                    if let Some((session, positions)) =
+                        value.as_str().and_then(|id| id.split_once('.'))
+                    {
+                        if session.len() == 8 && session.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            positions.hash(&mut hash);
+                            continue;
+                        }
+                    }
+                }
+                value.hash(&mut hash);
+            }
+        } else {
+            row.hash(&mut hash);
+        }
+    }
+    hash.finish()
+}
 
 /// Get the poll interval from LMS_POLL_INTERVAL env var, or use default
 fn get_poll_interval() -> Duration {
@@ -490,49 +588,55 @@ impl LmsRpc {
     }
 
     async fn base_url(&self) -> Result<String> {
-        let state = self.state.read().await;
-        let host = state
-            .host
-            .as_ref()
-            .ok_or_else(|| anyhow!("LMS host not configured"))?;
-        Ok(format!("http://{}:{}", host, state.port))
+        self.state.read().await.base_url()
     }
 
     async fn execute(&self, player_id: Option<&str>, params: Vec<Value>) -> Result<Value> {
-        let base_url = self.base_url().await?;
-        let url = format!("{}/jsonrpc.js", base_url);
+        self.execute_checked(None, player_id, params).await
+    }
 
-        let body = json!({
-            "id": LMS_REQUEST_ID,
-            "method": "slim.request",
-            "params": [player_id.unwrap_or(""), params]
-        });
+    async fn execute_at(
+        &self,
+        base_url: &str,
+        player_id: Option<&str>,
+        params: Vec<Value>,
+    ) -> Result<Value> {
+        self.execute_checked(Some(base_url), player_id, params)
+            .await
+    }
 
-        debug!(
-            player_id = player_id.unwrap_or("<server>"),
-            params = ?body["params"][1],
-            "LMS request"
-        );
-
-        let mut request = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&body);
-
-        // Add basic auth if configured
-        {
+    async fn execute_checked(
+        &self,
+        expected: Option<&str>,
+        player_id: Option<&str>,
+        params: Vec<Value>,
+    ) -> Result<Value> {
+        // Capture endpoint and credentials together, but never hold the lock
+        // over I/O. Queue URLs are private to the server that returned them.
+        let request = {
             let state = self.state.read().await;
+            let mut url = state.base_url()?;
+            if expected.is_some_and(|server| server != url) {
+                return Err(anyhow!("Lyrion server changed; refresh the queue"));
+            }
+            url.push_str("/jsonrpc.js");
+            let mut request = self.client.post(url);
             if let (Some(username), Some(password)) = (&state.username, &state.password) {
                 request = request.basic_auth(username, Some(password));
             }
-        }
+            request
+        };
+        let command = describe_command(player_id, &params);
+        debug!(%command, "LMS request");
+        let request = request.json(&json!({
+            "id": LMS_REQUEST_ID,
+            "method": "slim.request",
+            "params": [player_id.unwrap_or(""), params]
+        }));
 
         // LMS's failure signal is the *absence* of a response, so every branch
         // below has to describe the command that provoked it or the log is
         // useless. See describe_command / LMS_FAILURE_NOTE.
-        let command = describe_command(player_id, &params);
-
         let response = request
             .send()
             .await
@@ -563,21 +667,9 @@ impl LmsRpc {
             ));
         }
 
-        let data: Value = serde_json::from_slice(&body).map_err(|e| {
-            anyhow!(
-                "LMS returned a body that is not JSON for `{}`: {} (first 200 \
-                 bytes: {:?})",
-                command,
-                e,
-                String::from_utf8_lossy(&body[..body.len().min(200)])
-            )
-        })?;
-
-        debug!(
-            player_id = player_id.unwrap_or("<server>"),
-            result = ?data.get("result"),
-            "LMS response"
-        );
+        // Replies echo CLI arguments and may contain private URLs and titles.
+        let mut data: Value = serde_json::from_slice(&body)
+            .map_err(|e| anyhow!("LMS returned a body that is not JSON for `{command}`: {e}"))?;
 
         // Replaces a check for a JSON-RPC `error` member, which was dead code:
         // LMS never emits one (Slim::Web::JSONRPC::requestMethod closes the
@@ -585,13 +677,9 @@ impl LmsRpc {
         // its absence means something that is not a healthy LMS answered - which
         // also catches the hypothetical `error`-emitting responder the old check
         // was aiming at, instead of silently handing callers Value::Null.
-        data.get("result").cloned().ok_or_else(|| {
-            anyhow!(
-                "LMS reply for `{}` has no `result` member: {}",
-                command,
-                truncate_for_log(&data.to_string())
-            )
-        })
+        data.get_mut("result")
+            .map(Value::take)
+            .ok_or_else(|| anyhow!("LMS reply for `{command}` has no `result` member"))
     }
 
     async fn get_player_status(&self, player_id: &str) -> Result<LmsPlayer> {
@@ -909,6 +997,7 @@ impl LmsDurableTarget {
                 id: *id,
             },
             Self::SavedPlaylist { id } => LmsPlayTarget::SavedPlaylist { id: *id },
+            Self::Favorite { url } => LmsPlayTarget::Favorite { url: url.clone() },
             Self::Url { url } => LmsPlayTarget::Url { url: url.clone() },
         }
     }
@@ -920,7 +1009,7 @@ impl LmsDurableTarget {
 /// Extracted from `search_and_play`'s three-way branch (issue #396) so
 /// `hifi_play_ref` can execute a *specific* target — not `results[0]` — via
 /// [`LmsAdapter::play_target`], without `LmsRpc::execute` becoming public.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LmsPlayTarget {
     /// `playlistcontrol cmd:<...> <kind>_id:<id>`. Durable: an LMS database
     /// id, surviving both UHC and LMS restarts. Invalidated only by a rescan
@@ -929,6 +1018,8 @@ pub enum LmsPlayTarget {
     Library { kind: LmsSearchResultType, id: i64 },
     /// Whole saved playlist, validated before using `playlistcontrol playlist_id`.
     SavedPlaylist { id: i64 },
+    /// A saved Favorite's exact LMS URL, checked for membership and playback identity.
+    Favorite { url: String },
     /// `playlist <load|add|insert> <url>`. Mostly durable: a plugin-resolvable
     /// URL that survives restarts and dies only if the plugin is removed or a
     /// subscription lapses.
@@ -944,6 +1035,24 @@ pub enum LmsPlayTarget {
     /// only so `play_target` can still serve `search_and_play`'s existing,
     /// unref'd first-result path unchanged.
     GlobalSearchItem { item_id: String },
+}
+
+impl std::fmt::Debug for LmsPlayTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Library { kind, id } => f
+                .debug_struct("Library")
+                .field("kind", kind)
+                .field("id", id)
+                .finish(),
+            Self::SavedPlaylist { id } => f.debug_struct("SavedPlaylist").field("id", id).finish(),
+            Self::Favorite { .. } => f.debug_struct("Favorite").finish_non_exhaustive(),
+            Self::Url { .. } => f.debug_struct("Url").finish_non_exhaustive(),
+            Self::GlobalSearchItem { .. } => {
+                f.debug_struct("GlobalSearchItem").finish_non_exhaustive()
+            }
+        }
+    }
 }
 
 impl LmsPlayTarget {
@@ -1001,6 +1110,16 @@ struct LmsState {
     cli_subscription_active: bool,
 }
 
+impl LmsState {
+    fn base_url(&self) -> Result<String> {
+        let host = self
+            .host
+            .as_deref()
+            .ok_or_else(|| anyhow!("LMS host not configured"))?;
+        Ok(format!("http://{host}:{}", self.port))
+    }
+}
+
 /// The one lossless ingress for LMS facts when the reliable runtime is composed.
 ///
 /// LMS has two observers -- the HTTP poller and the CLI subscription.  They intentionally share
@@ -1037,46 +1156,57 @@ impl LmsRuntimeBridge {
         self.commands.clone()
     }
 
+    async fn publication_permit(&self) -> Result<SemaphorePermit<'_>> {
+        self.publication_gate
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("LMS publication lane closed"))
+    }
+
     async fn publish_zone(
         &self,
         zone: Zone,
         caused_by: Option<crate::bus::runtime::CommandId>,
     ) -> Result<()> {
+        self.publish_zone_in_lane(self.publication_permit().await?, zone, caused_by)
+            .await
+    }
+
+    async fn publish_zone_in_lane(
+        &self,
+        permit: SemaphorePermit<'_>,
+        zone: Zone,
+        caused_by: Option<crate::bus::runtime::CommandId>,
+    ) -> Result<()> {
+        let key = format!("zone:{}", zone.zone_id);
         self.publish(
-            ProjectionPayload::Zone(Box::new(zone.clone())),
-            format!("zone:{}", zone.zone_id),
+            permit,
+            ProjectionPayload::Zone(Box::new(zone)),
+            key,
             caused_by,
         )
         .await
     }
 
     async fn publish_removed(&self, zone_id: PrefixedZoneId) -> Result<()> {
+        let key = format!("zone:{zone_id}");
         self.publish(
-            ProjectionPayload::ZoneRemoved {
-                zone_id: zone_id.clone(),
-            },
-            format!("zone:{zone_id}"),
+            self.publication_permit().await?,
+            ProjectionPayload::ZoneRemoved { zone_id },
+            key,
             None,
         )
         .await
     }
 
+    // Hold the lane through ingress so sequence allocation and admission have the same order.
     async fn publish(
         &self,
+        _permit: SemaphorePermit<'_>,
         payload: ProjectionPayload,
         key: String,
         caused_by: Option<crate::bus::runtime::CommandId>,
     ) -> Result<()> {
-        // Keep the single-owner permit through admission. A sequence is only meaningful in the
-        // order the actor receives it; allocating under one task and admitting under another
-        // permits exactly the dual-ingestion inversion this bridge exists to remove. The data lock
-        // itself is released before awaiting ingress, satisfying the no-await-under-lock invariant.
-        let _publication_permit = self
-            .publication_gate
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow!("LMS publication lane closed"))?;
         let (epoch, sequence) = {
             let mut cursor = self.publication.lock().await;
             cursor.sequence = cursor.sequence.saturating_add(1);
@@ -1131,10 +1261,12 @@ pub struct LmsAdapter {
 
 impl LmsAdapter {
     pub fn new(bus: SharedBus) -> Self {
-        Self::new_with_runtime(bus, None)
+        let adapter = Self::new_session(bus, None);
+        adapter.load_config_sync();
+        adapter
     }
 
-    fn new_with_runtime(bus: SharedBus, runtime_bridge: Option<Arc<LmsRuntimeBridge>>) -> Self {
+    fn new_session(bus: SharedBus, runtime_bridge: Option<Arc<LmsRuntimeBridge>>) -> Self {
         let state = Arc::new(RwLock::new(LmsState::default()));
         #[allow(clippy::expect_used)] // HTTP client creation only fails if TLS setup fails
         let client = Client::builder()
@@ -1142,17 +1274,14 @@ impl LmsAdapter {
             .build()
             .expect("Failed to create HTTP client");
         let rpc = LmsRpc::new(state.clone(), client);
-        let adapter = Self {
+        Self {
             state,
             rpc,
             bus,
             runtime_bridge,
             shutdown: Arc::new(RwLock::new(CancellationToken::new())),
             task: Arc::new(Mutex::new(None)),
-        };
-        // Load saved config synchronously at startup
-        adapter.load_config_sync();
-        adapter
+        }
     }
 
     /// Load config from disk (sync, for startup)
@@ -1269,16 +1398,24 @@ impl LmsAdapter {
         username: Option<String>,
         password: Option<String>,
     ) {
-        {
-            let mut state = self.state.write().await;
-            state.host = Some(host);
-            state.port = port.unwrap_or(DEFAULT_PORT);
-            state.username = username;
-            state.password = password;
-            state.connected = false;
-        }
-        // Persist to disk
+        self.configure_session(host, port, username, password).await;
         self.save_config().await;
+    }
+
+    /// Set the shared polling and CLI endpoint without copying Keychain credentials to disk.
+    pub(crate) async fn configure_session(
+        &self,
+        host: String,
+        port: Option<u16>,
+        username: Option<String>,
+        password: Option<String>,
+    ) {
+        let mut state = self.state.write().await;
+        state.host = Some(host);
+        state.port = port.unwrap_or(DEFAULT_PORT);
+        state.username = username;
+        state.password = password;
+        state.connected = false;
     }
 
     /// Check if configured
@@ -1806,7 +1943,9 @@ impl LmsAdapter {
         };
 
         // Get top-level providers
-        let result = self.globalsearch_items(&player_id, query, None).await?;
+        let result = self
+            .globalsearch_items(&player_id, query, None, 0, false)
+            .await?;
 
         let items = match Self::get_items_from_result(&result) {
             Some(items) => items,
@@ -1861,23 +2000,128 @@ impl LmsAdapter {
         Ok(results)
     }
 
-    /// Execute a globalsearch items query
+    /// Native selections need all addressable matches, not the conversational
+    /// first page. XMLBrowser IDs locate a node in this search, not durable
+    /// playback targets; request URLs as a separate playback handle.
+    #[cfg(feature = "standalone")]
+    async fn search_for_player(
+        &self,
+        query: &str,
+        player_id: &str,
+    ) -> Result<Vec<LmsSearchResult>> {
+        let player_id = strip_lms_prefix(player_id);
+        let mut results = Vec::new();
+        for provider in self
+            .paged_globalsearch_items(player_id, query, None)
+            .await?
+        {
+            if let Some(hit) = self.parse_global_search_hit(&provider, true) {
+                results.push(hit);
+            } else if let Some(provider_id) = Self::global_search_branch(&provider) {
+                for category in self
+                    .paged_globalsearch_items(player_id, query, Some(provider_id))
+                    .await?
+                {
+                    if let Some(hit) = self.parse_global_search_hit(&category, true) {
+                        results.push(hit);
+                    } else if Self::is_global_search_song_category(&category) {
+                        if let Some(category_id) = Self::global_search_branch(&category) {
+                            let rows = self
+                                .paged_globalsearch_items(player_id, query, Some(category_id))
+                                .await?;
+                            results.extend(
+                                rows.iter()
+                                    .filter_map(|row| self.parse_global_search_hit(row, true)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A provider may only expose positional breadcrumbs. They must not
+        // suppress library fallback when none of those rows can mint a ref.
+        if !results.iter().any(|row| row.id > 0 || row.url.is_some()) {
+            self.visit_library_search_pages(query, None, |kind, entity, row| {
+                results.extend(Self::parse_library_hit(kind, entity, row));
+                false
+            })
+            .await?;
+        }
+        Ok(results)
+    }
+
+    fn is_global_search_song_category(item: &Value) -> bool {
+        matches!(item["name"].as_str(), Some("Songs" | "Everything"))
+    }
+
+    #[cfg(feature = "standalone")]
+    fn global_search_branch(item: &Value) -> Option<&str> {
+        if lms_flag(item.get("hasitems")) && !Self::is_global_search_audio(item) {
+            item["id"].as_str()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "standalone")]
+    async fn paged_globalsearch_items(
+        &self,
+        player_id: &str,
+        query: &str,
+        item_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut paging = SearchPaging::default();
+        let mut total = None;
+        loop {
+            let mut result = self
+                .globalsearch_items(player_id, query, item_id, paging.offset, true)
+                .await?;
+            total = search_count(&result, "count").or(total);
+            let key = if result.get("loop_loop").is_some() {
+                "loop_loop"
+            } else {
+                "items_loop"
+            };
+            let rows = result.get_mut(key).and_then(Value::as_array_mut);
+            let len = rows.as_ref().map_or(0, |rows| rows.len());
+            let end = paging.offset + len;
+            let next = total.map_or(len != 0, |total| total > end).then_some(end);
+            let signature = rows
+                .as_deref()
+                .map_or(0, |rows| global_search_page_signature(rows));
+            let more = paging.advance(next, len != 0, signature)?;
+            if let Some(rows) = rows {
+                items.append(rows);
+            }
+            if !more {
+                return Ok(items);
+            }
+        }
+    }
+
+    /// Execute a globalsearch items query.
     async fn globalsearch_items(
         &self,
         player_id: &str,
         query: &str,
         item_id: Option<&str>,
-    ) -> Result<serde_json::Value> {
+        offset: usize,
+        want_url: bool,
+    ) -> Result<Value> {
         let mut params = vec![
             json!("globalsearch"),
             json!("items"),
-            json!(0),
-            json!(50),
+            json!(offset),
+            json!(SEARCH_PAGE_SIZE),
             json!(format!("search:{}", query)),
         ];
 
         if let Some(id) = item_id {
             params.push(json!(format!("item_id:{}", id)));
+        }
+        if want_url {
+            params.push(json!("want_url:1"));
         }
 
         self.rpc.execute(Some(player_id), params).await
@@ -1901,7 +2145,7 @@ impl LmsAdapter {
     ) -> Result<Vec<LmsSearchResult>> {
         // Get the provider's categories (Everything, Playlists, Artists, Albums, Songs)
         let result = self
-            .globalsearch_items(player_id, query, Some(provider_item_id))
+            .globalsearch_items(player_id, query, Some(provider_item_id), 0, false)
             .await?;
 
         let items = match Self::get_items_from_result(&result) {
@@ -1917,7 +2161,6 @@ impl LmsAdapter {
                 break;
             }
 
-            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let item_id = item.get("id").and_then(|v| v.as_str());
             let has_items = item.get("hasitems").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
             let is_audio = item.get("isaudio").and_then(|v| v.as_i64()).unwrap_or(0) == 1
@@ -1932,8 +2175,10 @@ impl LmsAdapter {
             }
 
             // Drill into "Songs" or "Everything" to get actual tracks
-            if has_items && item_id.is_some() && (name == "Songs" || name == "Everything") {
-                let songs_result = self.globalsearch_items(player_id, query, item_id).await?;
+            if has_items && item_id.is_some() && Self::is_global_search_song_category(item) {
+                let songs_result = self
+                    .globalsearch_items(player_id, query, item_id, 0, false)
+                    .await?;
 
                 if let Some(songs) = Self::get_items_from_result(&songs_result) {
                     for song in songs {
@@ -1958,13 +2203,24 @@ impl LmsAdapter {
     /// - url (for direct playback)
     /// - numeric id > 0 (for library items)
     fn parse_single_item(&self, item: &serde_json::Value) -> Option<LmsSearchResult> {
+        self.parse_global_search_hit(item, false)
+    }
+
+    fn is_global_search_audio(item: &Value) -> bool {
+        lms_i64(item.get("isaudio")) == Some(1) || item["type"].as_str() == Some("audio")
+    }
+
+    fn parse_global_search_hit(&self, item: &Value, native: bool) -> Option<LmsSearchResult> {
         let title = item
             .get("name")
             .or_else(|| item.get("title"))
             .and_then(|v| v.as_str())?;
 
-        let is_audio = item.get("isaudio").and_then(|v| v.as_i64()).unwrap_or(0) == 1
-            || item.get("type").and_then(|v| v.as_str()) == Some("audio");
+        let is_audio = if native {
+            Self::is_global_search_audio(item)
+        } else {
+            item["isaudio"].as_i64() == Some(1) || item["type"].as_str() == Some("audio")
+        };
 
         if !is_audio {
             return None;
@@ -1977,15 +2233,24 @@ impl LmsAdapter {
         let numeric_id = item
             .get("id")
             .and_then(|v| v.as_i64())
-            .or_else(|| item.get("track_id").and_then(|v| v.as_i64()))
+            .or_else(|| {
+                if native {
+                    lms_i64(item.get("track_id"))
+                } else {
+                    item["track_id"].as_i64()
+                }
+            })
             .unwrap_or(0);
 
         // Get URL for direct playback
-        let url = item
-            .get("play")
-            .or_else(|| item.get("url"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let url = if native {
+            item["url"].as_str().or_else(|| item["play"].as_str())
+        } else {
+            item.get("play")
+                .or_else(|| item.get("url"))
+                .and_then(Value::as_str)
+        }
+        .map(String::from);
 
         // Must have at least one playback handle
         if string_item_id.is_none() && url.is_none() && numeric_id <= 0 {
@@ -2016,100 +2281,113 @@ impl LmsAdapter {
     /// Loops with no matches are omitted from the response entirely rather than
     /// returned empty, so absent is normal, not an error.
     async fn search_library(&self, query: &str, limit: usize) -> Result<Vec<LmsSearchResult>> {
-        let result = self
-            .rpc
+        let page = self.search_library_page(query, 0, limit).await?;
+        let mut results = Vec::new();
+        for (key, _, entity, kind) in LIBRARY_SEARCH_LOOPS {
+            let remaining = limit.saturating_sub(results.len());
+            results.extend(
+                library_search_rows(&page, key)
+                    .iter()
+                    .take(remaining)
+                    .filter_map(|row| Self::parse_library_hit(kind, entity, row)),
+            );
+        }
+        debug!(
+            query,
+            results = results.len(),
+            "LMS library search completed (fallback)"
+        );
+        Ok(results)
+    }
+
+    async fn search_library_page(&self, query: &str, offset: usize, limit: usize) -> Result<Value> {
+        self.rpc
             .execute(
                 None,
                 vec![
                     json!("search"),
-                    json!(0),
+                    json!(offset),
                     json!(limit),
-                    json!(format!("term:{}", query)),
+                    json!(format!("term:{query}")),
                 ],
             )
-            .await?;
+            .await
+    }
 
-        let mut results = Vec::new();
+    fn parse_library_hit(
+        kind: LmsSearchResultType,
+        entity: &str,
+        row: &Value,
+    ) -> Option<LmsSearchResult> {
+        Some(LmsSearchResult {
+            result_type: kind,
+            id: loop_entity_id(row, entity)?,
+            title: row[entity].as_str()?.into(),
+            artist: if kind != LmsSearchResultType::Artist {
+                row["artist"].as_str().map(String::from)
+            } else {
+                None
+            },
+            album: if kind == LmsSearchResultType::Track {
+                row["album"].as_str().map(String::from)
+            } else {
+                None
+            },
+            url: None,
+            item_id: None,
+        })
+    }
 
-        // Parse albums — albums_loop[].album_id / .album
-        if let Some(albums) = result.get("albums_loop").and_then(|v| v.as_array()) {
-            for album in albums.iter().take(limit) {
-                if let (Some(id), Some(title)) = (
-                    loop_entity_id(album, "album"),
-                    album.get("album").and_then(|v| v.as_str()),
-                ) {
-                    results.push(LmsSearchResult {
-                        result_type: LmsSearchResultType::Album,
-                        id,
-                        title: title.to_string(),
-                        artist: album
-                            .get("artist")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        album: None,
-                        url: None,
-                        item_id: None,
-                    });
+    /// Visit library search rows until the visitor matches or LMS exhausts the
+    /// relevant typed loops. `count` includes entities we don't represent (for
+    /// example, genres), and is not the offset of any one loop.
+    async fn visit_library_search_pages(
+        &self,
+        query: &str,
+        only: Option<LmsSearchResultType>,
+        mut visit: impl FnMut(LmsSearchResultType, &str, &Value) -> bool,
+    ) -> Result<bool> {
+        let mut paging = SearchPaging::default();
+        // The request offset applies to every loop. Track their coverage
+        // separately in case the server returns differently sized pages.
+        let mut covered = [0usize; LIBRARY_SEARCH_LOOPS.len()];
+        let mut totals = [None; LIBRARY_SEARCH_LOOPS.len()];
+        loop {
+            let page = self
+                .search_library_page(query, paging.offset, SEARCH_PAGE_SIZE)
+                .await?;
+            let mut hash = DefaultHasher::new();
+            let mut next = None::<usize>;
+            let mut has_rows = false;
+            for (index, (key, count_key, entity, kind)) in
+                LIBRARY_SEARCH_LOOPS.into_iter().enumerate()
+            {
+                if only.is_some_and(|only| only != kind) {
+                    continue;
+                }
+                let rows = library_search_rows(&page, key);
+                rows.hash(&mut hash);
+                has_rows |= !rows.is_empty();
+                let overlap = covered[index].saturating_sub(paging.offset);
+                if rows
+                    .iter()
+                    .skip(overlap)
+                    .any(|row| visit(kind, entity, row))
+                {
+                    return Ok(true);
+                }
+                let end = paging.offset + rows.len();
+                covered[index] = covered[index].max(end);
+                totals[index] = search_count(&page, count_key).or(totals[index]);
+                let more = totals[index].map_or(!rows.is_empty(), |total| total > end);
+                if more {
+                    next = Some(next.map_or(end, |candidate| candidate.min(end)));
                 }
             }
-        }
-
-        // Parse artists — contributors_loop[].contributor_id / .contributor
-        // (LMS's own type name here is "contributor", not "artist"; the published
-        // CLI reference still documents this key as artist_id, which live 9.1.2
-        // contradicts.)
-        if let Some(artists) = result.get("contributors_loop").and_then(|v| v.as_array()) {
-            for artist in artists.iter().take(limit.saturating_sub(results.len())) {
-                if let (Some(id), Some(name)) = (
-                    loop_entity_id(artist, "contributor"),
-                    artist.get("contributor").and_then(|v| v.as_str()),
-                ) {
-                    results.push(LmsSearchResult {
-                        result_type: LmsSearchResultType::Artist,
-                        id,
-                        title: name.to_string(),
-                        artist: None,
-                        album: None,
-                        url: None,
-                        item_id: None,
-                    });
-                }
+            if !paging.advance(next, has_rows, hash.finish())? {
+                return Ok(false);
             }
         }
-
-        // Parse tracks — tracks_loop[].track_id / .track
-        if let Some(tracks) = result.get("tracks_loop").and_then(|v| v.as_array()) {
-            for track in tracks.iter().take(limit.saturating_sub(results.len())) {
-                if let (Some(id), Some(title)) = (
-                    loop_entity_id(track, "track"),
-                    track.get("track").and_then(|v| v.as_str()),
-                ) {
-                    results.push(LmsSearchResult {
-                        result_type: LmsSearchResultType::Track,
-                        id,
-                        title: title.to_string(),
-                        artist: track
-                            .get("artist")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        album: track
-                            .get("album")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        url: None,
-                        item_id: None,
-                    });
-                }
-            }
-        }
-
-        debug!(
-            query = query,
-            results = results.len(),
-            "LMS library search completed (fallback)"
-        );
-
-        Ok(results)
     }
 
     // =========================================================================
@@ -2245,19 +2523,12 @@ impl LmsAdapter {
         if path == RADIO_ROOT_PATH {
             return self.list_radio_root(player, offset, limit).await;
         }
-        if let Some(rest) = path.strip_prefix("radio:") {
-            // `radio:<cmd>` is a menu named by `radios`; `radio:<cmd>:<item_id>`
-            // is a level inside it. The item id is XMLBrowser's own, and only
-            // its owning menu can interpret it.
-            let (menu, item_id) = match rest.split_once(':') {
-                Some((menu, item)) => (menu, Some(item)),
-                None => (rest, None),
-            };
+        if path.starts_with("radio:") || path == "favorites:folder" {
             return self
-                .browse_radio(menu, item_id, player, offset, limit)
+                .favorite_browse_page(path, player, &[], offset, limit)
                 .await;
         }
-        Err(anyhow!("unknown LMS collection path {path:?}"))
+        Err(anyhow!("unknown LMS collection path"))
     }
 
     /// LMS's native `tags:ZZ` index preserves its locale-dependent sort order.
@@ -2523,171 +2794,19 @@ impl LmsAdapter {
         Ok(json!({"items": items, "next_offset": next_offset}))
     }
 
-    /// `radios <start> <count>` -- the top of LMS's internet-radio hierarchy.
-    ///
-    /// Each row names a menu (`cmd`: `local`, `music`, `news`, `search`, ...)
-    /// served by whichever radio plugin is installed; on a stock server that is
-    /// TuneIn. The rows are navigable only -- nothing at this level plays --
-    /// so each becomes a `radio:<cmd>` collection path.
-    ///
-    /// Distinct from [`Self::list_favorites`] on purpose: a saved favorite that
-    /// happens to be a stream lives in the favorites list, while this is the
-    /// provider's own station directory. See `collections_content` on why the
-    /// Radio tab reaches this and the Favorites tab does not.
     async fn list_radio_root(
         &self,
         player: Option<&str>,
         offset: usize,
         limit: usize,
     ) -> Result<Value> {
-        let raw = self
-            .rpc
-            .execute(player, vec![json!("radios"), json!(offset), json!(limit)])
-            .await?;
-        // LMS spells this loop with the doubled `s` its command name produces.
-        let items: Vec<Value> = raw
-            .get("radioss_loop")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let title = row.get("name").and_then(Value::as_str)?.to_string();
-                let menu = row.get("cmd").and_then(Value::as_str)?;
-                Some(json!({"title": title, "path": format!("radio:{menu}")}))
-            })
-            .collect();
-        let next_offset = next_offset(&raw, offset, limit, items.len());
-        Ok(json!({"items": items, "next_offset": next_offset}))
+        self.favorite_browse_page(RADIO_ROOT_PATH, player, &[], offset, limit)
+            .await
     }
 
-    /// `<menu> items <start> <count> [item_id:<id>] want_url:1` -- one level of
-    /// a radio menu.
-    ///
-    /// # Two things this level needs that it must ask for
-    ///
-    /// `want_url:1` for the same reason [`Self::list_favorites`] sends it: a
-    /// station's stream url is a requested field, and it is the only playback
-    /// handle a station has. And the query needs a **player**, unlike every
-    /// library query in this file -- a server-level XMLBrowser request is the
-    /// bad-params failure that closes the socket (`tests/fixtures/lms/PROVENANCE.md`).
-    ///
-    /// # Why the ids are not durable
-    ///
-    /// XMLBrowser item ids are minted per request (`4f1345bf.0` one call,
-    /// `755cb784.0` the next) and mean nothing outside the feed LMS cached for
-    /// them. They resolve for as long as that cache lives -- which is how LMS's
-    /// own web UI walks this tree -- but they cannot outlive a server restart,
-    /// so a bookmarked deep radio location can go stale where a library one
-    /// cannot. The location this path hangs off records each step's **title**
-    /// as well, so re-walking the trail by name is possible later without
-    /// changing any token already handed out.
-    async fn browse_radio(
-        &self,
-        menu: &str,
-        item_id: Option<&str>,
-        player: Option<&str>,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value> {
-        let player = player.ok_or_else(|| {
-            anyhow!("LMS radio browsing needs a zone: XMLBrowser refuses a server-level request")
-        })?;
-        let mut params = vec![
-            json!(menu),
-            json!("items"),
-            json!(offset),
-            json!(limit),
-            json!("want_url:1"),
-        ];
-        if let Some(id) = item_id {
-            params.push(json!(format!("item_id:{id}")));
-        }
-        let raw = self.rpc.execute(Some(player), params).await?;
-        let items: Vec<Value> = raw
-            .get("loop_loop")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let title = row
-                    .get("name")
-                    .or_else(|| row.get("title"))
-                    .and_then(Value::as_str)?
-                    .to_string();
-                let id = row.get("id").and_then(Value::as_str);
-                // `hasitems` and `isaudio` are independent: a station can be
-                // playable with nothing inside it, a genre is navigable and
-                // plays nothing, and TuneIn serves rows that are both.
-                let navigable = lms_flag(row.get("hasitems"));
-                let playable = lms_flag(row.get("isaudio"));
-                let mut item = json!({"title": title});
-                if navigable {
-                    if let Some(id) = id {
-                        item["path"] = json!(format!("radio:{menu}:{id}"));
-                    }
-                }
-                if playable {
-                    if let Some(url) = row.get("url").and_then(Value::as_str) {
-                        item["url"] = json!(url);
-                    }
-                }
-                // A row with neither is a label or a dead end; listing it would
-                // be a row that does nothing when tapped.
-                (item.get("path").is_some() || item.get("url").is_some()).then_some(item)
-            })
-            .collect();
-        let next_offset = next_offset(&raw, offset, limit, items.len());
-        Ok(json!({"items": items, "next_offset": next_offset}))
-    }
-
-    /// `favorites items <start> <count>` -- the flat favourites list. LMS
-    /// favorites carry no durable entity id, only a `url` (verified live,
-    /// #403's gap-table note); a folder-shaped favorite (`hasitems`) is
-    /// listed but not itself browsable in this slice -- narrower than a full
-    /// walk, called out in #531's PR body rather than silently dropped.
     async fn list_favorites(&self, offset: usize, limit: usize) -> Result<Value> {
-        let raw = self
-            .rpc
-            .execute(
-                None,
-                vec![
-                    json!("favorites"),
-                    json!("items"),
-                    json!(offset),
-                    json!(limit),
-                    // `favorites items` omits `url` unless the request asks for
-                    // it, and a favorite has no other playback handle -- LMS
-                    // gives them no durable entity id. Without this every row
-                    // failed the `url` guard below and the Favorites and Radio
-                    // tabs came back empty. Same rule as the `tags:` constants
-                    // above: a field that is not requested is simply absent.
-                    // Recorded both ways in
-                    // `tests/fixtures/lms/collections_favorites_*.json`.
-                    json!("want_url:1"),
-                ],
-            )
-            .await?;
-        let items: Vec<Value> = raw
-            .get("loop_loop")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let title = row
-                    .get("name")
-                    .or_else(|| row.get("title"))
-                    .and_then(Value::as_str)?
-                    .to_string();
-                let url = row.get("url").and_then(Value::as_str)?.to_string();
-                // #549: `favorites items` hands back `icon` (usually an
-                // absolute URL) on its own, unlike albums/titles/playlists
-                // tracks -- no `tags:` request needed for it.
-                let image_key = row.get("icon").and_then(Value::as_str).map(str::to_string);
-                Some(json!({"title": title, "url": url, "image_key": image_key}))
-            })
-            .collect();
-        let next_offset = next_offset(&raw, offset, limit, items.len());
-        Ok(json!({"items": items, "next_offset": next_offset}))
+        self.favorite_browse_page("favorites", None, &[], offset, limit)
+            .await
     }
 
     /// Search and play the first matching result
@@ -2757,13 +2876,7 @@ impl LmsAdapter {
             }
         };
 
-        info!(
-            action = action_verb,
-            what = what,
-            player_id = player_id,
-            url = result.url.as_deref().unwrap_or("library"),
-            "LMS search_and_play"
-        );
+        info!(action = action_verb, player_id, "LMS search_and_play");
 
         Ok(format!("{} {}", action_verb, what))
     }
@@ -2830,6 +2943,10 @@ impl LmsAdapter {
                     )
                     .await?;
             }
+            LmsPlayTarget::Favorite { url } => {
+                self.play_collection_favorite(url, player_id, action)
+                    .await?;
+            }
             LmsPlayTarget::Url { url } => {
                 // Direct URL item - use playlist command with URL
                 let method = match action {
@@ -2855,7 +2972,7 @@ impl LmsAdapter {
                         vec![
                             json!("playlists"),
                             json!(0),
-                            json!(LIBRARY_VALIDATION_SEARCH_LIMIT),
+                            json!(PLAYLIST_VALIDATION_SEARCH_LIMIT),
                             json!(format!("search:{title}")),
                         ],
                     )
@@ -2925,56 +3042,20 @@ impl LmsAdapter {
     /// point of validating before a mutating call. A wrong filter name would
     /// have made this method worse than not having it.
     ///
-    /// This version instead reuses [`Self::search_library`] — parsing already
-    /// verified against a recorded live Lyrion 9.1.2 response (#407,
-    /// `tests/fixtures/lms/`) — searching by the title captured when the
-    /// target was found, and checking whether any returned entity of the
-    /// right kind has the target id. A wrong assumption here fails **closed**
-    /// instead: if the title no longer matches anything (or the entity is
-    /// gone), no result carries the target id, and this refuses exactly as it
-    /// should. The trade a wrong assumption could still make is a false
-    /// negative — refusing a still-valid id because the title changed since
-    /// mint time — which is the safe direction to be wrong in.
-    ///
-    /// # A second false-negative source, found and closed during review
-    ///
-    /// Searching by title only surfaces a *bounded* number of matches
-    /// ([`LIBRARY_VALIDATION_SEARCH_LIMIT`]). If more entries than that share
-    /// the exact title captured at mint time (a box set re-release, a
-    /// self-titled album by different artists, a generic "Live"), a
-    /// still-valid id outside that window is wrongly refused —
-    /// `tests/mcp_refs.rs::lms_a_valid_ref_beyond_the_validation_search_limit_still_resolves`
-    /// reproduces this directly (it failed against the original limit of 50
-    /// before this constant was raised). The limit is generous enough that a
-    /// real collision is implausible, but "implausible" is not "impossible";
-    /// this is a known, bounded, fail-*closed* residual risk, not a claim
-    /// that no library can ever trigger it.
-    ///
-    /// # This is not free, and that cost is unmeasured
-    ///
-    /// This method runs unconditionally before every `hifi_play_ref`
-    /// resolution of a `Library` target (`play_target` passes
-    /// `validate_title: Some` for that path) — a full-text `search` over up
-    /// to [`LIBRARY_VALIDATION_SEARCH_LIMIT`] rows, on every such call, not
-    /// only when a ref is actually stale. That is a real latency cost on top
-    /// of the eventual `playlistcontrol` call, and this project ships to
-    /// NAS- and SBC-class hardware (see the Synology/QNAP build targets in
-    /// CI) where a large-library full-text search is not necessarily cheap.
-    /// No benchmark exists for this yet; if `hifi_play_ref` on LMS turns out
-    /// noticeably slower than `hifi_play`'s own query path, this method is
-    /// the place to look first.
+    /// Search by the mint-time title and walk the matching entity loop until
+    /// the exact title and id are present or LMS exhausts the matches. A
+    /// full-text match alone could be a renamed row with a recycled id.
     async fn assert_library_id_exists(
         &self,
         kind: LmsSearchResultType,
         id: i64,
         title: &str,
     ) -> Result<()> {
-        let candidates = self
-            .search_library(title, LIBRARY_VALIDATION_SEARCH_LIMIT)
+        let exists = self
+            .visit_library_search_pages(title, Some(kind), |_, entity, row| {
+                row[entity].as_str() == Some(title) && loop_entity_id(row, entity) == Some(id)
+            })
             .await?;
-        let exists = candidates
-            .iter()
-            .any(|c| c.result_type == kind && c.id == id);
         if !exists {
             anyhow::bail!(
                 "{} id {} (title {:?}) no longer exists in the LMS library (rescanned \
@@ -3435,19 +3516,18 @@ async fn publish_cached_lms_zone(
     bridge: &LmsRuntimeBridge,
     player_id: &str,
 ) -> Result<bool> {
-    let zone = state
-        .read()
-        .await
-        .players
-        .get(player_id)
-        .map(lms_player_to_zone);
-    match zone {
-        Some(zone) => {
-            bridge.publish_zone(zone, None).await?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    // Reserve admission before reading membership. An outage either clears the
+    // player before this read or publishes its removal behind this snapshot.
+    let permit = bridge.publication_permit().await?;
+    let zone = {
+        let state = state.read().await;
+        state.players.get(player_id).map(lms_player_to_zone)
+    };
+    let Some(zone) = zone else {
+        return Ok(false);
+    };
+    bridge.publish_zone_in_lane(permit, zone, None).await?;
+    Ok(true)
 }
 
 /// Handle a parsed CLI event
@@ -3684,8 +3764,12 @@ async fn handle_cli_event(
                         },
                     };
 
-                    // Now lock and update state
+                    // A readback started before a terminal poll outage must not
+                    // repopulate the offline server's membership after the fact.
                     let mut s = state.write().await;
+                    if !s.connected {
+                        return;
+                    }
                     let is_new = !s.players.contains_key(&player_id);
 
                     // Create or update player
@@ -3703,18 +3787,18 @@ async fn handle_cli_event(
                         ..Default::default()
                     };
 
-                    s.players.insert(player_id.clone(), player.clone());
+                    let legacy_zone =
+                        (runtime_bridge.is_none() && is_new).then(|| lms_player_to_zone(&player));
+                    s.players.insert(player_id.clone(), player);
+                    if let Some(zone) = legacy_zone {
+                        bus.publish(BusEvent::ZoneDiscovered { zone });
+                    }
                     drop(s);
-
                     if let Some(bridge) = runtime_bridge {
-                        if let Err(error) =
-                            bridge.publish_zone(lms_player_to_zone(&player), None).await
+                        if let Err(error) = publish_cached_lms_zone(state, bridge, &player_id).await
                         {
                             warn!(%error, player = %player_id, "could not project LMS CLI client readback");
                         }
-                    } else if is_new {
-                        let zone = lms_player_to_zone(&player);
-                        bus.publish(BusEvent::ZoneDiscovered { zone });
                     }
                 }
                 "disconnect" => {
@@ -3836,11 +3920,27 @@ impl AdapterLogic for LmsAdapter {
             }
         }
 
-        // Clean up state on exit
-        {
+        let lost_players = {
             let mut state = self.state.write().await;
             state.connected = false;
             state.running = false;
+            // A whole-server outage ends its membership. A successful poll
+            // on retry will publish the complete new membership.
+            result.is_err().then(|| std::mem::take(&mut state.players))
+        };
+        if let Some(players) = lost_players {
+            for player_id in players.into_keys() {
+                let prefixed_zone_id = PrefixedZoneId::lms(player_id);
+                if let Some(bridge) = self.runtime_bridge.as_ref() {
+                    if let Err(error) = bridge.publish_removed(prefixed_zone_id).await {
+                        warn!(%error, "could not retire LMS player after server loss");
+                    }
+                } else {
+                    ctx.bus.publish(BusEvent::ZoneRemoved {
+                        zone_id: prefixed_zone_id,
+                    });
+                }
+            }
         }
 
         // Publish LmsDisconnected
@@ -4020,6 +4120,48 @@ impl LibraryAdapter for LmsAdapter {
 
     async fn content(&self, operation: &str, params: &Value) -> Result<Value> {
         match operation {
+            "queue_read" | "queue_jump" | "queue_reorder" | "queue_remove" | "queue_clear"
+            | "queue_transfer" | "queue_copy" | "queue_swap" => {
+                self.queue_content(operation, params).await
+            }
+            "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
+            | "play_next_ref" => self.modes_content(operation, params).await,
+            "now_playing" => self.recording_content(operation, params).await,
+            #[cfg(feature = "standalone")]
+            "library_matches" => {
+                let query = params["query"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Missing LMS search query"))?;
+                let zone = params["zone_id"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Missing LMS search zone"))?;
+                Ok(serde_json::to_value(
+                    self.search_for_player(query, zone).await?,
+                )?)
+            }
+            #[cfg(feature = "standalone")]
+            "current_favorite" => self.current_favorite(params).await,
+            "collections_favorite_folders" => {
+                self.favorite_folders_content(operation, params).await
+            }
+            "favorites_probe" | "marks" | "set_favorite" | "favorite_albums" => {
+                self.favorites_content(operation, params).await
+            }
+            "library_albums" | "library_tracks" | "library_genres" | "library_status"
+            | "find_album" | "album_details" | "album_tracks" | "album_track_times"
+            | "artist_details" | "artist_appearances" => {
+                self.catalog_content(operation, params).await
+            }
+            "saved_writes_available"
+            | "list_playlists"
+            | "get_playlist"
+            | "list_playlist_items"
+            | "get_playlist_artists"
+            | "list_playlist_genres"
+            | "create_playlist"
+            | "move_playlist_items"
+            | "remove_playlist_items"
+            | "delete_playlist" => self.saved_content(operation, params).await,
             "multiroom_status" => self.multiroom_status().await,
             "multiroom_set_members" => {
                 let leader = params
@@ -4311,10 +4453,17 @@ pub fn create_lms_adapters_with_runtime(
     bus: SharedBus,
     runtime_bridge: Option<Arc<LmsRuntimeBridge>>,
 ) -> (Arc<LmsAdapter>, Arc<LmsCliAdapter>) {
-    let lms = Arc::new(LmsAdapter::new_with_runtime(
-        bus.clone(),
-        runtime_bridge.clone(),
-    ));
+    let (lms, cli) = create_lms_session(bus, runtime_bridge);
+    lms.load_config_sync();
+    (lms, cli)
+}
+
+/// Construct both observers without importing a server's saved endpoint or credentials.
+pub(crate) fn create_lms_session(
+    bus: SharedBus,
+    runtime_bridge: Option<Arc<LmsRuntimeBridge>>,
+) -> (Arc<LmsAdapter>, Arc<LmsCliAdapter>) {
+    let lms = Arc::new(LmsAdapter::new_session(bus.clone(), runtime_bridge.clone()));
 
     // Create CLI adapter with shared state and the same publication source.
     let cli = Arc::new(LmsCliAdapter::new(
@@ -4334,6 +4483,85 @@ pub fn create_lms_adapters_with_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_lms_poll_failure_withdraws_rooms_until_the_server_recovers() -> Result<()> {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let down = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = Router::new()
+            .route(
+                "/jsonrpc.js",
+                post(|State(down): State<Arc<AtomicBool>>, Json(request): Json<Value>| async move {
+                    if down.load(Ordering::Relaxed) {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    let reply = if request["params"][1][0] == "players" {
+                        json!({"players_loop":[{"playerid":"study","name":"Study","connected":1}]})
+                    } else {
+                        json!({"mode":"play","power":1})
+                    };
+                    Ok(Json(json!({"result":reply})))
+                }),
+            )
+            .with_state(down.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let bus = crate::bus::create_bus();
+        let mut events = bus.subscribe();
+        let aggregator = Arc::new(crate::aggregator::ZoneAggregator::new(bus.clone()));
+        let runtime = crate::bus::runtime::build_runtime(aggregator.clone(), 16, 16);
+        let bridge = Arc::new(LmsRuntimeBridge::new(
+            runtime.projection_ingress,
+            runtime.commands,
+        ));
+        let projection = tokio::spawn(runtime.projection_actor.run());
+        let (adapter, _) = create_lms_session(bus.clone(), Some(bridge));
+        adapter
+            .configure_session("127.0.0.1".into(), Some(port), None, None)
+            .await;
+
+        let run = |shutdown| {
+            let adapter = adapter.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                AdapterLogic::run(adapter.as_ref(), AdapterContext { bus, shutdown }).await
+            })
+        };
+        let wait = async |events: &mut tokio::sync::broadcast::Receiver<BusEvent>| -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(events.recv().await?, BusEvent::LmsConnected { .. }) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await??;
+            Ok(())
+        };
+
+        let first = run(CancellationToken::new());
+        wait(&mut events).await?;
+        assert!(aggregator.get_zone("lms:study").await.is_some());
+        down.store(true, Ordering::Relaxed);
+        let failure_budget = get_poll_interval() * (MAX_CONSECUTIVE_POLL_FAILURES + 1);
+        assert!(tokio::time::timeout(failure_budget, first).await??.is_err());
+        assert!(aggregator.get_zone("lms:study").await.is_none());
+        assert_eq!(adapter.get_status().await.player_count, 0);
+
+        down.store(false, Ordering::Relaxed);
+        let shutdown = CancellationToken::new();
+        let recovered = run(shutdown.clone());
+        wait(&mut events).await?;
+        assert!(aggregator.get_zone("lms:study").await.is_some());
+        shutdown.cancel();
+        recovered.await??;
+        projection.abort();
+        server.abort();
+        Ok(())
+    }
 
     // -------------------------------------------------------------------------
     // LMS JSON type tolerance (#407)
@@ -4561,6 +4789,32 @@ mod tests {
         assert_eq!(LmsPlayTarget::from_search_hit(&nothing), None);
     }
 
+    #[tokio::test]
+    async fn a_reconfigured_server_cannot_receive_an_old_playlists_private_urls() {
+        let state = LmsState {
+            host: Some("127.0.0.1".into()),
+            port: 9000,
+            ..Default::default()
+        };
+        let rpc = LmsRpc::new(Arc::new(RwLock::new(state)), Client::new());
+        let original = rpc.base_url().await.unwrap();
+        rpc.state.write().await.port = 9001;
+        let err = rpc
+            .execute_at(
+                &original,
+                Some("kitchen"),
+                vec![
+                    json!("playlist"),
+                    json!("addtracks"),
+                    json!("listRef"),
+                    json!(["https://stream.example/private"]),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Lyrion server changed; refresh the queue");
+    }
+
     #[test]
     fn describe_command_names_the_player_and_the_command() {
         let described = describe_command(
@@ -4580,6 +4834,22 @@ mod tests {
         // Server-scoped calls pass no player id; the message must still be clear.
         let server = describe_command(None, &[json!("search"), json!(0), json!(10)]);
         assert_eq!(server, "<server> search 0 10");
+    }
+
+    #[test]
+    fn playlist_transfer_diagnostics_do_not_disclose_stream_credentials() {
+        for verb in ["addtracks", "deletetracks"] {
+            let command = [
+                json!("playlist"),
+                json!(verb),
+                json!("listRef"),
+                json!(["https://audio.example/private?token=secret"]),
+            ];
+            let description = describe_command(Some("kitchen"), &command);
+            assert!(description.contains(verb));
+            assert!(!description.contains("private"));
+            assert!(!description.contains("secret"));
+        }
     }
 
     #[test]

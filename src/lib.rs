@@ -29,6 +29,10 @@
 // Adaptive-control producer contract (shared: server, WASM consumers, MCP).
 // Deliberately not feature-gated - see src/adaptive/mod.rs for the dependency rule.
 pub mod adaptive;
+#[cfg(feature = "standalone")]
+pub mod phone;
+#[cfg(feature = "standalone")]
+pub mod standalone;
 #[cfg(feature = "server")]
 pub mod tls;
 
@@ -38,6 +42,7 @@ pub mod brand;
 pub mod app;
 
 // Dioxus components (official dx components)
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod components;
 
 // Device identity catalog is shared by the server and controller management UI.
@@ -83,6 +88,8 @@ pub mod shortcuts;
 // Optional MQTT publisher: exposes UHC zones to Home Assistant (#508).
 #[cfg(feature = "server")]
 pub mod mqtt;
+#[cfg(feature = "server")]
+pub mod music_actions;
 #[cfg(feature = "server")]
 pub mod music_context;
 // Adaptive producer publication: internal bus + aggregator-owned state (#324).

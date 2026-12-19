@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use unified_hifi_control::adapters::lms::LmsAdapter;
+use unified_hifi_control::adapters::{lms::LmsAdapter, traits::LibraryAdapter};
 use unified_hifi_control::bus::create_bus;
 
 const ZONE: &str = "lms:02:00:00:00:00:01";
@@ -199,6 +199,19 @@ async fn browse(adapter: &LmsAdapter, path: &str, zone: Option<&str>) -> anyhow:
         .await
 }
 
+async fn browse_country(adapter: &LmsAdapter) -> anyhow::Result<Value> {
+    adapter
+        .content(
+            "collections_favorite_folders",
+            &json!({
+                "path": "radio:music:b4426ee5.0.1",
+                "trail": ["Country"],
+                "zone_id": ZONE,
+            }),
+        )
+        .await
+}
+
 fn rows(page: &Value) -> Vec<Value> {
     page.get("items")
         .and_then(Value::as_array)
@@ -297,7 +310,7 @@ async fn stations_are_playable_with_a_stream_url() {
     let server = RadioReplayServer::start().await;
     let adapter = adapter_for(server.addr()).await;
 
-    let page = match browse(&adapter, "radio:music:b4426ee5.0.1", Some(ZONE)).await {
+    let page = match browse_country(&adapter).await {
         Ok(p) => p,
         Err(e) => panic!("browsing a radio station level failed: {e:#}"),
     };
@@ -326,15 +339,14 @@ async fn station_query_asks_for_the_stream_url() {
     let server = RadioReplayServer::start().await;
     let adapter = adapter_for(server.addr()).await;
 
-    let _ = browse(&adapter, "radio:music:b4426ee5.0.1", Some(ZONE)).await;
-
-    assert!(
-        server.commands().iter().any(|cmd| cmd
-            .as_array()
-            .is_some_and(|a| a.iter().any(|p| p.as_str() == Some("want_url:1")))),
-        "the station query never asked for `want_url:1`: {:?}",
-        server.commands()
-    );
+    browse_country(&adapter).await.unwrap();
+    let commands = server.commands();
+    let station = commands
+        .iter()
+        .find(|cmd| has_param(cmd, "item_id:"))
+        .unwrap();
+    assert!(has_param(station, "item_id:167b1b35.0"), "{commands:?}");
+    assert!(has_param(station, "want_url:1"), "{commands:?}");
     server.stop();
 }
 

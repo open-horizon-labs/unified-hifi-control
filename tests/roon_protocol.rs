@@ -1357,7 +1357,14 @@ fn the_forks_browse_error_names_are_pinned() {
 #[tokio::test]
 async fn the_fake_models_everything_the_adapter_sends() {
     let core = FakeRoonCore::start().await;
-    let adapter = connected(&core).await;
+    let adapter = transfer_connected(&core).await;
+    adapter
+        .content(
+            "queue_transfer",
+            &json!({"zone_id": "roon:zone_fake_1", "target_zone_id": "roon:hqp"}),
+        )
+        .await
+        .unwrap();
 
     adapter
         .search("kind of blue", None, Some(10), SearchSource::Library)
@@ -1369,6 +1376,13 @@ async fn the_fake_models_everything_the_adapter_sends() {
             "roon:zone_fake_1",
             SearchSource::Library,
             PlayAction::Play,
+        )
+        .await
+        .unwrap();
+    adapter
+        .content(
+            "zone_setting",
+            &json!({"zone_id":"roon:hqp", "action":"set_shuffle", "enabled":true}),
         )
         .await
         .unwrap();
@@ -1394,7 +1408,10 @@ async fn the_fake_models_everything_the_adapter_sends() {
             "com.roonlabs.browse:1/load",
             "com.roonlabs.registry:1/info",
             "com.roonlabs.registry:1/register",
+            "com.roonlabs.transport:2/change_settings",
+            "com.roonlabs.transport:2/get_zones",
             "com.roonlabs.transport:2/subscribe_zones",
+            "com.roonlabs.transport:2/transfer_zone",
         ],
         "the adapter's Roon protocol surface changed"
     );
@@ -3636,6 +3653,211 @@ async fn queue_connected(core: &FakeRoonCore) -> Arc<RoonAdapter> {
     adapter
 }
 
+const CHANGE_SETTINGS: &str = "com.roonlabs.transport:2/change_settings";
+const GET_ZONES: &str = "com.roonlabs.transport:2/get_zones";
+
+#[tokio::test]
+async fn zone_setting_changes_only_the_requested_field_and_reads_it_back() {
+    let core = FakeRoonCore::start().await;
+    let adapter = queue_connected(&core).await;
+    let cases = [
+        (
+            json!({"action":"set_repeat","mode":"one"}),
+            "loop",
+            json!("loop_one"),
+        ),
+        (
+            json!({"action":"set_shuffle","enabled":true}),
+            "shuffle",
+            json!(true),
+        ),
+        (
+            json!({"action":"set_auto_radio","enabled":true}),
+            "auto_radio",
+            json!(true),
+        ),
+        (
+            json!({"action":"set_repeat","mode":"all"}),
+            "loop",
+            json!("loop"),
+        ),
+        (
+            json!({"action":"set_repeat","mode":"off"}),
+            "loop",
+            json!("disabled"),
+        ),
+        (
+            json!({"action":"set_shuffle","enabled":false}),
+            "shuffle",
+            json!(false),
+        ),
+        (
+            json!({"action":"set_auto_radio","enabled":false}),
+            "auto_radio",
+            json!(false),
+        ),
+    ];
+    for (index, (mut params, key, expected)) in cases.into_iter().enumerate() {
+        params["zone_id"] = json!("roon:zone_fake_1");
+        assert_eq!(
+            adapter.content("zone_setting", &params).await.unwrap(),
+            json!({"status":"confirmed"})
+        );
+        let writes = core.requests_named(CHANGE_SETTINGS).await;
+        assert_eq!(writes.len(), index + 1);
+        assert_eq!(
+            writes[index].body,
+            json!({"zone_or_output_id":"zone_fake_1", (key):expected})
+        );
+        let reads = core.requests_named(GET_ZONES).await;
+        assert!(reads.last().unwrap().req_id > writes[index].req_id);
+    }
+    core.assert_no_unhandled_requests().await;
+}
+
+#[tokio::test]
+async fn zone_setting_rejects_invalid_or_ambiguous_writes_before_dispatch() {
+    let core = FakeRoonCore::start().await;
+    let adapter = queue_connected(&core).await;
+    for params in [
+        json!({"zone_id":"zone_fake_1","action":"set_repeat","mode":"one"}),
+        json!({"zone_id":"roon:missing","action":"set_repeat","mode":"off"}),
+        json!({"zone_id":"roon:zone_fake_1","action":"set_repeat","mode":"loop"}),
+        json!({"zone_id":"roon:zone_fake_1","action":"set_shuffle","enabled":"false"}),
+        json!({"zone_id":"roon:zone_fake_1","action":"set_auto_radio"}),
+        json!({"zone_id":"roon:zone_fake_1","action":"set_repeat","mode":"one","enabled":true}),
+        json!({"zone_id":"roon:zone_fake_1","action":"change_settings","shuffle":true}),
+    ] {
+        assert!(
+            adapter.content("zone_setting", &params).await.is_err(),
+            "{params}"
+        );
+    }
+    adapter.browse(browse_root("invalid-mode")).await.unwrap();
+    assert!(core.requests_named(CHANGE_SETTINGS).await.is_empty());
+    core.assert_no_unhandled_requests().await;
+}
+
+async fn held_mode_read(
+    core: &FakeRoonCore,
+    adapter: Arc<RoonAdapter>,
+) -> (
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<anyhow::Result<serde_json::Value>>,
+) {
+    let gate = core.hold_zone_read().await;
+    let task = tokio::spawn(async move {
+        let params = json!({"zone_id":"roon:zone_fake_1","action":"set_shuffle","enabled":false});
+        adapter.content("zone_setting", &params).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !core.zone_read_held().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mode readback requested");
+    (gate, task)
+}
+
+#[tokio::test]
+async fn zone_setting_needs_fresh_readback_even_if_cached_value_matches() {
+    let core = FakeRoonCore::start().await;
+    let adapter = queue_connected(&core).await;
+    let (old, first) = held_mode_read(&core, adapter.clone()).await;
+    let concurrent = json!({"zone_id":"roon:zone_fake_1","action":"set_repeat","mode":"all"});
+    assert!(adapter.content("zone_setting", &concurrent).await.is_err());
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let (current, second) = held_mode_read(&core, adapter.clone()).await;
+    old.notify_one();
+    adapter.browse(browse_root("mode-fence")).await.unwrap();
+    assert!(
+        !second.is_finished(),
+        "cached or cancelled readback confirmed a new write"
+    );
+    current.notify_one();
+    assert_eq!(
+        second.await.unwrap().unwrap(),
+        json!({"status":"confirmed"})
+    );
+    assert_eq!(core.requests_named(CHANGE_SETTINGS).await.len(), 2);
+    core.assert_no_unhandled_requests().await;
+}
+
+#[tokio::test]
+async fn zone_setting_waits_for_the_right_room_and_setting_after_a_mismatched_read() {
+    use mock_servers::roon_core::default_zone;
+
+    let core = FakeRoonCore::start().await;
+    core.defer_settings().await;
+    let mut target = default_zone("zone_fake_1", "Living Room");
+    let mut other = default_zone("other", "Kitchen");
+    other["settings"]["shuffle"] = json!(true);
+    core.set_zones(vec![target.clone(), other.clone()]).await;
+    let adapter = queue_connected(&core).await;
+    let writer = adapter.clone();
+    let task = tokio::spawn(async move {
+        let params = json!({"zone_id":"roon:zone_fake_1","action":"set_shuffle","enabled":true});
+        writer.content("zone_setting", &params).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(read) = core.requests_named(GET_ZONES).await.first() {
+                if core
+                    .responses()
+                    .await
+                    .iter()
+                    .any(|(id, _)| *id == read.req_id)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    target["settings"]["auto_radio"] = json!(true);
+    core.push_zone_change(json!({"zones_changed":[other, target]}))
+        .await;
+    adapter.browse(browse_root("wrong-mode")).await.unwrap();
+    assert!(!task.is_finished());
+    target["settings"]["shuffle"] = json!(true);
+    core.push_zone_change(json!({"zones_changed":[target]}))
+        .await;
+    assert_eq!(task.await.unwrap().unwrap(), json!({"status":"confirmed"}));
+    assert_eq!(core.requests_named(CHANGE_SETTINGS).await.len(), 1);
+    core.assert_no_unhandled_requests().await;
+}
+
+#[tokio::test]
+async fn zone_setting_disconnect_or_zone_removal_ends_wait_without_replay() {
+    for disconnect in [false, true] {
+        let core = FakeRoonCore::start().await;
+        let adapter = queue_connected(&core).await;
+        let (gate, task) = held_mode_read(&core, adapter.clone()).await;
+        if disconnect {
+            core.disconnect().await;
+        } else {
+            core.push_zone_change(json!({"zones_removed":["zone_fake_1"]}))
+                .await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("pending mode change released")
+            .unwrap();
+        assert!(result.is_err());
+        gate.notify_one();
+        if !disconnect {
+            adapter.browse(browse_root("removed-mode")).await.unwrap();
+            assert!(adapter.get_zones().await.is_empty());
+        }
+        assert_eq!(core.requests_named(CHANGE_SETTINGS).await.len(), 1);
+        core.assert_no_unhandled_requests().await;
+    }
+}
+
 async fn wait_for_queue_unsubscribes(core: &FakeRoonCore, count: usize) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -3661,6 +3883,85 @@ fn queue_track(title: &str, id: u32) -> serde_json::Value {
         "one_line": {"line1": title},
         "two_line": {"line1": title, "line2": "Artist"},
         "three_line": {"line1": title, "line2": "Artist", "line3": "Album"}})
+}
+
+async fn transfer_connected(core: &FakeRoonCore) -> Arc<RoonAdapter> {
+    use mock_servers::roon_core::default_zone;
+
+    let mut playing = default_zone("zone_fake_1", "Front Family Room");
+    playing["state"] = json!("playing");
+    playing["now_playing"] = queue_track("First", 99);
+    let mut paused = default_zone("paused", "Office");
+    paused["state"] = json!("paused");
+    core.set_queue("paused", vec![queue_track("Second", 100)])
+        .await;
+    core.set_zones(vec![playing, paused, default_zone("hqp", "HQP")])
+        .await;
+    queue_connected(core).await
+}
+
+#[tokio::test]
+async fn queue_transfer_submits_once_in_source_target_order_without_claiming_playback() {
+    let core = FakeRoonCore::start().await;
+    let adapter = transfer_connected(&core).await;
+    for source in ["zone_fake_1", "paused"] {
+        let params = json!({"zone_id": format!("roon:{source}"), "target_zone_id": "roon:hqp"});
+        assert_eq!(
+            adapter.content("queue_transfer", &params).await.unwrap(),
+            params
+        );
+    }
+
+    // A subsequent round trip on the same connection lets the fake record both sends.
+    adapter.browse(browse_root("transfer")).await.unwrap();
+    let mut transfers = core
+        .requests_named("com.roonlabs.transport:2/transfer_zone")
+        .await;
+    transfers.sort_by_key(|request| request.req_id);
+    assert_eq!(transfers.len(), 2);
+    for (request, source) in transfers.iter().zip(["zone_fake_1", "paused"]) {
+        assert_eq!(
+            request.body,
+            json!({"from_zone_or_output_id": source, "to_zone_or_output_id": "hqp"})
+        );
+    }
+    core.assert_no_unhandled_requests().await;
+}
+
+#[tokio::test]
+async fn queue_transfer_refuses_invalid_zones_empty_source_and_busy_target_before_sending() {
+    let disconnected = RoonAdapter::new_disconnected(create_bus());
+    let params = json!({"zone_id": "roon:zone_fake_1", "target_zone_id": "roon:hqp"});
+    assert!(disconnected
+        .content("queue_transfer", &params)
+        .await
+        .is_err());
+
+    let core = FakeRoonCore::start().await;
+    let adapter = transfer_connected(&core).await;
+    for (source, target) in [
+        ("zone_fake_1", "roon:hqp"),
+        ("roon:zone_fake_1", "hqp"),
+        ("lms:zone_fake_1", "roon:hqp"),
+        ("roon:zone_fake_1", "lms:hqp"),
+        ("roon:unknown", "roon:hqp"),
+        ("roon:zone_fake_1", "roon:hqp_output"),
+        ("roon:paused", "roon:paused"),
+        ("roon:hqp", "roon:paused"),
+        ("roon:paused", "roon:zone_fake_1"),
+    ] {
+        let params = json!({"zone_id": source, "target_zone_id": target});
+        assert!(
+            adapter.content("queue_transfer", &params).await.is_err(),
+            "{params}"
+        );
+    }
+    adapter.browse(browse_root("refused")).await.unwrap();
+    assert!(core
+        .requests_named("com.roonlabs.transport:2/transfer_zone")
+        .await
+        .is_empty());
+    core.assert_no_unhandled_requests().await;
 }
 
 #[tokio::test]

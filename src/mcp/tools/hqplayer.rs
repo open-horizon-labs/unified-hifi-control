@@ -33,7 +33,7 @@ use std::sync::Arc;
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiHqplayerStatusTool {
-    /// hqplayer:<instance>; omit for default instance.
+    /// hqplayer:<instance> or omit for default.
     pub zone_id: Option<String>,
 }
 
@@ -45,7 +45,7 @@ pub struct HifiHqplayerStatusTool {
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiHqplayerProfilesTool {
-    /// hqplayer:<instance>; omit for default instance.
+    /// hqplayer:<instance> or omit for default.
     pub zone_id: Option<String>,
 }
 
@@ -59,7 +59,7 @@ pub struct HifiHqplayerProfilesTool {
 pub struct HifiHqplayerLoadProfileTool {
     /// Name from hifi_hqplayer_profiles.
     pub profile: String,
-    /// hqplayer:<instance>; omit for default instance.
+    /// hqplayer:<instance> or omit for default.
     pub zone_id: Option<String>,
 }
 
@@ -72,9 +72,9 @@ pub struct HifiHqplayerLoadProfileTool {
 pub struct HifiHqplayerSetPipelineTool {
     /// mode, samplerate, filter1x, filterNx, shaper, dither, junk_filter, matrix_profile, convolution, adaptive_volume, repeat, random.
     pub setting: String,
-    /// Value from hifi_hqplayer_status choices.
+    /// Choice from hifi_hqplayer_status.
     pub value: String,
-    /// hqplayer:<instance>; omit for default instance.
+    /// hqplayer:<instance> or omit for default.
     pub zone_id: Option<String>,
 }
 

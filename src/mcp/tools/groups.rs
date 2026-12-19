@@ -100,16 +100,16 @@ fn multiroom_target(zone_id: &str) -> Option<ZoneTarget> {
 pub struct HifiZoneGroupTool {
     /// status, join, leave.
     pub action: String,
-    /// Status provider filter; omit for all providers.
+    /// Status provider filter; omit for all.
     #[serde(default)]
     pub zone_id: Option<String>,
-    /// Required for join; same provider as members.
+    /// Required for join.
     #[serde(default)]
     pub leader_zone_id: Option<String>,
-    /// Required for join/leave; one provider, matching leader for join.
+    /// Required for join/leave; match leader on join.
     #[serde(default)]
     pub member_zone_ids: Option<Vec<String>>,
-    /// Explicit user confirmation; true required for join/leave.
+    /// Explicit user confirmation.
     #[serde(default)]
     pub confirm: Option<bool>,
 }

@@ -9,6 +9,8 @@ document.addEventListener("click", async (event) => {
   try {
     const settings = await fetch("/api/settings", { credentials: "same-origin" }).then((r) => r.json());
     const path = control.dataset.settingsToggle.split(".");
+    // Never replay a stale profile selection or grant on an unrelated edit.
+    settings.capabilities = {};
     let target = settings;
     for (const key of path.slice(0, -1)) target = target[key];
     target[path.at(-1)] = control.getAttribute("aria-checked") !== "true";

@@ -7,15 +7,23 @@ description = "Source-agnostic hi-fi control bridge for hardware surfaces and Ho
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/open-horizon-labs/unified-hifi-control"
 
+[workspace]
+members = ["crates/phone"]
+default-members = ["."]
+resolver = "2"
+
 [features]
 # Default to a complete server for standalone cargo build/test (dx build uses explicit features)
 default = ["server", "naa-proxy"]
+# In-process adapters and tools, without starting the HTTP/MCP listener or NAA relay.
+standalone = ["server", "dep:socket2"]
 server = [
     "dioxus/fullstack",
     "dioxus/server",
     "dep:axum",
     "dep:tokio",
     "dep:chacha20poly1305",
+    "dep:chrono-tz",
     "dep:tower",
     "dep:tower-http",
     "dep:roon-api",
@@ -94,6 +102,7 @@ anyhow = "1.0.104"
 
 # Date/time (shared)
 chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = { version = "0.10", optional = true }
 
 # Async utilities (shared)
 futures = "0.3.34"
@@ -119,7 +128,7 @@ tower = { version = "0.5.3", optional = true }
 tower-http = { version = "0.7.1", features = ["cors", "compression-gzip", "trace"], optional = true }
 
 # Roon API (server only)
-roon-api = { git = "https://github.com/open-horizon-labs/rust-roon-api.git", rev = "8305ac74938c80701ae2cf48f4e20ded29266fe4", features = ["transport", "image", "status", "browse"], optional = true }
+roon-api = { git = "https://github.com/open-horizon-labs/rust-roon-api.git", rev = "e77a1da720f23e41bdf4ced6f7f4edd803e2911f", features = ["transport", "image", "status", "browse"], optional = true }
 # TODO: Switch back to upstream after TheAppgineer/rust-roon-api#1 and #2 are merged
 
 # HTTP client (server only)

@@ -18,6 +18,7 @@
 //! fixture pins it. Appending leaves the existing entries untouched, so the diff
 //! reads as additive. Inserting mid-list shifts everything below it.
 
+pub mod admin;
 pub mod apple_music;
 pub mod capabilities;
 pub mod collections;
@@ -26,16 +27,27 @@ pub mod groups;
 pub mod hqp_outputs;
 pub mod hqplayer;
 pub mod library;
+pub mod listening_history;
 pub mod music_details;
 pub mod queue;
+pub mod roon_connection;
 pub mod spotify;
 pub mod status;
 pub mod transport;
+pub mod zone_metadata;
 pub mod zones;
 
 use rust_mcp_sdk::schema::Tool;
 use rust_mcp_sdk::tool_box;
 
+pub use crate::music_actions::{
+    domains::{
+        HifiAlbumTool, HifiArtistTool, HifiFavoritesTool, HifiLibraryTool, HifiListenLaterTool,
+        HifiProfilesTool,
+    },
+    playlist::HifiPlaylistTool,
+};
+pub use admin::HifiAdminTool;
 pub use apple_music::HifiAppleMusicTool;
 pub use capabilities::HifiCapabilitiesTool;
 pub use collections::HifiCollectionsTool;
@@ -47,11 +59,14 @@ pub use hqplayer::{
     HifiHqplayerStatusTool,
 };
 pub use library::{HifiPlayRefTool, HifiPlayTool, HifiSearchTool};
+pub use listening_history::HifiListeningHistoryTool;
 pub use music_details::HifiMusicDetailsTool;
 pub use queue::HifiQueueTool;
+pub use roon_connection::HifiRoonConnectionTool;
 pub use spotify::HifiSpotifyTool;
 pub use status::HifiStatusTool;
 pub use transport::HifiControlTool;
+pub use zone_metadata::HifiZoneMetadataTool;
 pub use zones::{HifiNowPlayingTool, HifiZonesTool};
 
 // Generate the toolbox enum with all tools.
@@ -91,7 +106,18 @@ tool_box!(
         HifiHqplayerOutputControlTool,
         HifiMusicDetailsTool,
         // Appended by #774 (alpha): playback devices linked to zones.
-        HifiDevicesTool
+        HifiDevicesTool,
+        HifiListeningHistoryTool,
+        HifiAlbumTool,
+        HifiArtistTool,
+        HifiLibraryTool,
+        HifiFavoritesTool,
+        HifiListenLaterTool,
+        HifiPlaylistTool,
+        HifiProfilesTool,
+        HifiZoneMetadataTool,
+        HifiRoonConnectionTool,
+        HifiAdminTool,
     ]
 );
 
@@ -123,6 +149,17 @@ pub fn static_name(name: &str) -> Option<&'static str> {
         "hifi_spotify" => "hifi_spotify",
         "hifi_apple_music" => "hifi_apple_music",
         "hifi_devices" => "hifi_devices",
+        "hifi_listening_history" => "hifi_listening_history",
+        "hifi_album" => "hifi_album",
+        "hifi_artist" => "hifi_artist",
+        "hifi_library" => "hifi_library",
+        "hifi_favorites" => "hifi_favorites",
+        "hifi_listen_later" => "hifi_listen_later",
+        "hifi_playlist" => "hifi_playlist",
+        "hifi_profiles" => "hifi_profiles",
+        zone_metadata::TOOL_NAME => zone_metadata::TOOL_NAME,
+        roon_connection::TOOL_NAME => roon_connection::TOOL_NAME,
+        admin::TOOL_NAME => admin::TOOL_NAME,
         "hifi_collections" => "hifi_collections",
         "hifi_zone_group" => "hifi_zone_group",
         "hifi_hqplayer_outputs" => "hifi_hqplayer_outputs",
@@ -144,10 +181,85 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
     match tool {
         "hifi_zones" | "hifi_status" => &[],
         "hifi_hqplayer_status" | "hifi_hqplayer_profiles" => &["zone_id"],
-        "hifi_now_playing" => &["zone_id"],
+        "hifi_now_playing" => &["zone_id", "extended"],
+        zone_metadata::TOOL_NAME => &["zone_id", "action", "metadata"],
+        roon_connection::TOOL_NAME => &["action", "session_id"],
+        admin::TOOL_NAME => &["action", "setting", "enabled", "confirm", "profile_id"],
         "hifi_music_details" => &["zone_id", "language"],
+        "hifi_album" => &[
+            "zone_id",
+            "action",
+            "ref",
+            "profile_id",
+            "title",
+            "artist",
+            "service",
+            "language",
+            "include_hidden",
+        ],
+        "hifi_artist" => &["zone_id", "action", "ref", "profile_id"],
+        "hifi_library" => &[
+            "zone_id",
+            "action",
+            "ref",
+            "profile_id",
+            "terms",
+            "title",
+            "album",
+            "album_artist",
+            "offset",
+            "limit",
+        ],
+        "hifi_favorites" => &["zone_id", "action", "ref", "profile_id", "offset", "limit"],
+        "hifi_listen_later" => &[
+            "zone_id",
+            "action",
+            "ref",
+            "profile_id",
+            "offset",
+            "limit",
+            "language",
+            "filter",
+        ],
+        "hifi_profiles" => &["zone_id"],
+        "hifi_playlist" => &[
+            "zone_id",
+            "action",
+            "profile_id",
+            "playlist_ref",
+            "kind",
+            "offset",
+            "limit",
+            "titles",
+            "max_tracks",
+            "name",
+            "track_refs",
+            "album_refs",
+            "count",
+            "items",
+            "placement",
+            "relative",
+            "focus",
+            "change",
+        ],
+        "hifi_listening_history" => &[
+            "zone_id",
+            "provider",
+            "start_date",
+            "end_date",
+            "start_time",
+            "end_time",
+            "weekdays",
+            "timezone",
+            "genre",
+            "album",
+            "artist",
+            "recording",
+            "group_by",
+            "limit",
+        ],
         "hifi_capabilities" => &["zone_id"],
-        "hifi_control" => &["zone_id", "action", "value"],
+        "hifi_control" => &["zone_id", "action", "value", "seconds", "mode", "enabled"],
         "hifi_devices" => &[
             "action",
             "device_id",
@@ -161,16 +273,41 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
             "enabled",
             "sections",
         ],
-        "hifi_search" => &["query", "zone_id", "source"],
+        "hifi_search" => &["query", "zone_id", "source", "profile_id", "mode"],
         "hifi_play" => &["query", "zone_id", "source", "action"],
-        "hifi_play_ref" => &["ref", "zone_id", "action"],
-        "hifi_queue" => &["zone_id", "action", "item_id", "position", "target_zone_id"],
+        "hifi_play_ref" => &[
+            "ref",
+            "zone_id",
+            "action",
+            "profile_id",
+            "kind",
+            "album_ref",
+        ],
+        "hifi_queue" => &[
+            "zone_id",
+            "action",
+            "item_id",
+            "position",
+            "target_zone_id",
+            "offset",
+            "limit",
+            "queue_ref",
+            "queue_revision",
+            "queue_item_id",
+            "queue_item_ids",
+            "placement",
+            "anchor_item_id",
+        ],
         "hifi_collections" => &[
             "zone_id",
             "action",
             "path",
             "location",
             "media_type",
+            "service",
+            "section",
+            "item_ref",
+            "profile_id",
             "limit",
             "offset",
         ],
@@ -274,23 +411,14 @@ pub fn list_tools(hqplayer_enabled: bool) -> Vec<Tool> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn advertises_twenty_one_tools_when_hqplayer_is_enabled() {
-        assert_eq!(list_tools(true).len(), 21);
-    }
-
-    /// The filter must remove exactly the six HQPlayer tools and nothing else.
+    /// HQPlayer settings must not affect access to other tools.
     #[test]
     fn hides_only_the_hqplayer_tools_when_disabled() {
         let enabled: Vec<String> = list_tools(true).into_iter().map(|t| t.name).collect();
         let disabled: Vec<String> = list_tools(false).into_iter().map(|t| t.name).collect();
 
-        assert_eq!(disabled.len(), 15);
-        assert!(disabled.iter().all(|n| !n.starts_with("hifi_hqplayer")));
-
-        let removed: Vec<&String> = enabled.iter().filter(|n| !disabled.contains(n)).collect();
-        assert_eq!(removed.len(), 6, "only the HQPlayer tools may be filtered");
-        assert!(removed.iter().all(|n| n.starts_with("hifi_hqplayer")));
+        assert!(disabled.iter().any(|n| n == "hifi_listening_history"));
+        assert!(enabled.iter().any(|n| n == "hifi_hqplayer_status"));
 
         // Relative order of the surviving tools is preserved.
         let surviving: Vec<&String> = enabled

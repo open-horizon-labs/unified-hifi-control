@@ -14,8 +14,8 @@ use tract_nnef::prelude::*;
 fn load_model(compressed: &[u8]) -> anyhow::Result<std::sync::Arc<TypedRunnableModel>> {
     let mut model = Vec::new();
     flate2::read::GzDecoder::new(compressed).read_to_end(&mut model)?;
-    Ok(tract_nnef::nnef()
+    tract_nnef::nnef()
         .model_for_read(&mut std::io::Cursor::new(model))?
         .into_optimized()?
-        .into_runnable()?)
+        .into_runnable()
 }

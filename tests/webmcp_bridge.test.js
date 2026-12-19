@@ -38,11 +38,8 @@ test("parseSseJson returns null for unparseable bodies", () => {
 // anything unrecognized, deny patterns as defense in depth.
 // ---------------------------------------------------------------------------
 
-test("isToolAllowed permits every tool in tests/fixtures/mcp_tools.json", () => {
-  // Mirrors the canonical tool set pinned by tests/mcp_contract.rs. Kept as
-  // a literal list (not a fixture read) so this test does not silently pass
-  // if the fixture and the allowlist drift apart -- a new fixture tool name
-  // has to be added to both this test and the bridge's allowlist by hand.
+test("isToolAllowed permits the selected playback and content tools", () => {
+  // The browser's allowlist is deliberately narrower than server MCP.
   const currentTools = [
     "hifi_apple_music",
     "hifi_capabilities",
@@ -72,8 +69,7 @@ test("isToolAllowed denies an unlisted tool name by default", () => {
 });
 
 test("isToolAllowed denies admin/owner/credential-shaped names even if allowlisted by mistake", () => {
-  // Simulates #543's hifi_admin landing on the server: even a name that were
-  // (incorrectly) added to TOOL_ALLOWLIST must still be refused.
+  // Admin names must still be refused if mistakenly added to TOOL_ALLOWLIST.
   const allowlist = bridge.TOOL_ALLOWLIST;
   assert.ok(!allowlist.includes("hifi_admin"), "hifi_admin must not be in the allowlist");
   assert.equal(bridge.isToolAllowed("hifi_admin"), false);

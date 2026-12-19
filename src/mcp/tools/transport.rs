@@ -72,21 +72,32 @@ use rust_mcp_sdk::{
     schema::{schema_utils::CallToolError, CallToolResult},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 /// Control playback across the shared adapters, including direct HQPlayer zones.
 #[mcp_tool(
     name = "hifi_control",
-    description = "Control zone transport or volume. Check hifi_capabilities for provider support. Linked-zone volume controls the linked device."
+    description = "Read native zone state and playback settings (status), or control transport and volume. Linked zones adjust device volume."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiControlTool {
     /// Zone ID from hifi_zones.
     pub zone_id: String,
-    /// play, pause, playpause, next, previous, repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. HQPlayer also: stop, mute. Seek: Roon/HQPlayer only.
+    /// play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon and LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. HQPlayer also: stop, mute.
     pub action: String,
-    /// Seek: required finite, non-negative seconds. Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.
+    /// Seek: finite, non-negative seconds (legacy form; omit when using seconds). Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    /// Seek: absolute whole seconds from the track start. Supply either seconds or value.
+    #[json_schema(minimum = 0, maximum = 4294967295)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
+    /// Required for set_repeat: off, all (repeat queue), or one (repeat current track).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Required for set_shuffle and set_auto_radio: true to turn on, false to turn off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 /// Default step for `volume_up` / `volume_down` when no value is supplied.
@@ -107,14 +118,48 @@ pub async fn handle_control(
     if let Some(result) = crate::mcp::tools::devices::linked_zone_volume(state, &args).await {
         return result;
     }
-    if ZoneTarget::classify(&args.zone_id) == ZoneTarget::HqPlayer {
+    let target = ZoneTarget::classify(&args.zone_id);
+    if args.action == "seek" && args.seconds.is_some() && args.value.is_some() {
+        return Envelope::write("hifi_control", "seek")
+            .param("zone_id", args.zone_id.as_str())
+            .param("action", "seek")
+            .scope(Scope::for_zone(state, &args.zone_id, target.provider()).await)
+            .refused(
+                "Supply either seconds or value, not both.",
+                Refusal::invalid_parameter(
+                    "seconds",
+                    &["one position"],
+                    "Omit value when using seconds.",
+                ),
+            );
+    }
+
+    if (matches!(target, ZoneTarget::Roon | ZoneTarget::Lms)
+        && matches!(
+            args.action.as_str(),
+            "status"
+                | "set_repeat"
+                | "repeat_off"
+                | "repeat_track"
+                | "repeat_context"
+                | "set_shuffle"
+                | "shuffle_on"
+                | "shuffle_off"
+        ))
+        || (target == ZoneTarget::Lms && args.action == "seek")
+        || (target == ZoneTarget::Roon && args.action == "set_auto_radio")
+    {
+        return handle_modes(state, target, &args).await;
+    }
+
+    if target == ZoneTarget::HqPlayer {
         return handle_hqplayer_control(state, args).await;
     }
 
-    // The action is checked first, and before the zone is classified. It is a
-    // closed set with no I/O behind it, so this is the cheapest fault to name —
-    // and naming it does not depend on the zone id being right.
-    if !CONTROL_ACTIONS.contains(&args.action.as_str()) {
+    if !CONTROL_ACTIONS.contains(&args.action.as_str())
+        && args.action != "play_pause"
+        && !(matches!(target, ZoneTarget::Lms | ZoneTarget::Roon) && args.action == "stop")
+    {
         return unknown_action(state, &args.zone_id, &args.action, CONTROL_ACTIONS).await;
     }
 
@@ -123,7 +168,8 @@ pub async fn handle_control(
     let backend_action = match args.action.as_str() {
         "play" => "play",
         "pause" => "pause",
-        "playpause" => "play_pause",
+        "stop" => "stop",
+        "playpause" | "play_pause" => "play_pause",
         "next" => "next",
         "previous" | "prev" => "previous",
         "volume_set" => {
@@ -170,14 +216,16 @@ pub async fn handle_control(
         // Validated after the capability gate below, so a provider that cannot
         // seek is refused by name whatever `value` says.
         "seek" => "seek",
-        // Unreachable: CONTROL_ACTIONS gates this whole match, and
-        // `routing::tests::control_actions_cover_the_documented_set` proves the
-        // two lists agree. Refused rather than forwarded, because forwarding is
-        // exactly what #398 removed.
+        // Refuse rather than forward if the standard action list gains an entry
+        // without a matching dispatch arm.
         _ => return unknown_action(state, &args.zone_id, &args.action, CONTROL_ACTIONS).await,
     };
 
-    let target = ZoneTarget::classify(&args.zone_id);
+    let seek_value = if backend_action == "seek" {
+        args.seconds.map(f64::from).or(args.value)
+    } else {
+        None
+    };
     // `operation` is the normalized backend action, so `prev` reports as
     // `previous` and `playpause` as `play_pause`.
     let env = Envelope::write("hifi_control", backend_action)
@@ -195,7 +243,7 @@ pub async fn handle_control(
 
     let mut seek_position = None;
     if backend_action == "seek" {
-        match parse_seek_position(args.value) {
+        match parse_seek_position(seek_value) {
             Ok(position) => seek_position = Some(position),
             Err(detail) => {
                 return env
@@ -207,9 +255,10 @@ pub async fn handle_control(
             }
         }
     }
-    let env = match seek_position {
-        Some(position) => env.param("value", position),
-        None => env,
+    let env = match (args.seconds, seek_position) {
+        (Some(seconds), Some(_)) => env.param("seconds", seconds),
+        (None, Some(position)) => env.param("value", position),
+        (_, None) => env,
     };
 
     let route = target.for_transport();
@@ -306,6 +355,145 @@ pub async fn handle_control(
     }
 }
 
+/// Roon's extension and LMS both support one-setting writes with readback.
+/// Only a temporary Roon session has no registered extension to do this.
+async fn handle_modes(
+    state: &AppState,
+    target: ZoneTarget,
+    args: &HifiControlTool,
+) -> Result<CallToolResult, CallToolError> {
+    let action = args.action.as_str();
+    let zone = args.zone_id.as_str();
+    let scope = Scope::for_zone(state, zone, target.provider()).await;
+    let known_zone = scope.zone_name.is_some();
+    let mut env = if action == "status" {
+        Envelope::read("hifi_control", "zone_status")
+    } else {
+        Envelope::write("hifi_control", action)
+    }
+    .scope(scope)
+    .param("zone_id", zone)
+    .param("action", action);
+    if !known_zone && target == ZoneTarget::Lms {
+        let detail = "Unknown LMS zone; call hifi_zones.";
+        return env.refused(
+            detail,
+            Refusal::UnknownTarget {
+                parameter: "zone_id",
+                discover_with: "hifi_zones",
+                detail: detail.into(),
+            },
+        );
+    }
+
+    let mut params = json!({});
+    let operation = match action {
+        "status" => "zone_status",
+        "seek" => {
+            let position = match parse_seek_position(args.seconds.map(f64::from).or(args.value)) {
+                Ok(position) => position,
+                Err(detail) => {
+                    return env.refused(
+                        "seek requires a finite, non-negative position in seconds",
+                        Refusal::invalid_parameter("value", &["seconds >= 0"], detail),
+                    );
+                }
+            };
+            env = match args.seconds {
+                Some(seconds) => env.param("seconds", seconds),
+                None => env.param("value", position),
+            };
+            params["seconds"] = json!(position);
+            "seek"
+        }
+        "set_repeat" | "repeat_off" | "repeat_context" | "repeat_track" => {
+            let mode = match action {
+                "repeat_off" => "off",
+                "repeat_context" => "all",
+                "repeat_track" => "one",
+                _ => match args.mode.as_deref() {
+                    Some(mode @ ("off" | "all" | "one")) => mode,
+                    _ => {
+                        return env.refused(
+                            "Repeat mode must be off, all (queue), or one (track).",
+                            Refusal::invalid_parameter(
+                                "mode",
+                                &["off", "all", "one"],
+                                "Pass a repeat mode.",
+                            ),
+                        );
+                    }
+                },
+            };
+            env = env.param("mode", mode);
+            params["mode"] = json!(mode);
+            "set_repeat"
+        }
+        "set_shuffle" | "shuffle_on" | "shuffle_off" | "set_auto_radio" => {
+            let enabled = match action {
+                "shuffle_on" => true,
+                "shuffle_off" => false,
+                _ => match args.enabled {
+                    Some(enabled) => enabled,
+                    None => {
+                        return env.refused(
+                            format!("{action} requires enabled (true or false)."),
+                            Refusal::invalid_parameter(
+                                "enabled",
+                                &["true", "false"],
+                                "Pass a boolean.",
+                            ),
+                        );
+                    }
+                },
+            };
+            env = env.param("enabled", enabled);
+            params["enabled"] = json!(enabled);
+            if action == "set_auto_radio" {
+                action
+            } else {
+                "set_shuffle"
+            }
+        }
+        _ => return unknown_action(state, zone, action, CONTROL_ACTIONS).await,
+    };
+    let (provider, operation) = if target == ZoneTarget::Roon {
+        if let Some(epoch) = state.aggregator.temporary_roon_epoch().await {
+            return crate::music_actions::native_at_epoch(
+                state,
+                "hifi_control",
+                if action == "status" {
+                    operation
+                } else {
+                    action
+                },
+                zone,
+                operation,
+                params,
+                Some(epoch),
+            )
+            .await;
+        }
+        if operation == "zone_status" {
+            ("roon", operation)
+        } else {
+            params["action"] = json!(operation);
+            ("roon", "zone_setting")
+        }
+    } else {
+        ("lms", operation)
+    };
+    params["zone_id"] = json!(zone);
+    match state
+        .adapter_registry
+        .library_content(provider, operation, &params)
+        .await
+    {
+        Ok(data) => Ok(env.json_result(&data)),
+        Err(error) => env.failed(format!("Control error: {error}")),
+    }
+}
+
 /// The action vocabulary a direct HQPlayer zone accepts through `hifi_control`.
 ///
 /// A superset of [`CONTROL_ACTIONS`]. `stop` and `mute` are additions #328
@@ -317,6 +505,7 @@ const HQPLAYER_CONTROL_ACTIONS: &[&str] = &[
     "play",
     "pause",
     "playpause",
+    "play_pause",
     "next",
     "previous",
     "prev",
@@ -366,11 +555,13 @@ pub(crate) async fn handle_hqplayer_control(
     };
     let resolved_value = match args.action.as_str() {
         "volume_up" | "volume_down" => Some(args.value.unwrap_or(DEFAULT_VOLUME_DELTA)),
+        "seek" => args.seconds.map(f64::from).or(args.value),
         _ => args.value,
     };
-    let env = match resolved_value {
-        Some(value) => env.param("value", value),
-        None => env,
+    let env = match (args.action.as_str(), args.seconds, resolved_value) {
+        ("seek", Some(seconds), _) => env.param("seconds", seconds),
+        (_, _, Some(value)) => env.param("value", value),
+        _ => env,
     };
 
     match dispatch_hqplayer_action(
@@ -415,7 +606,7 @@ fn hqplayer_operation(action: &str) -> &'static str {
         "stop" => "stop",
         "next" => "next",
         "previous" | "prev" => "previous",
-        "playpause" => "play_pause",
+        "playpause" | "play_pause" => "play_pause",
         "seek" => "seek",
         "mute" => "mute",
         "volume_set" => "volume_absolute",

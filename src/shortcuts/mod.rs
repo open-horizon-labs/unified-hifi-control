@@ -95,6 +95,9 @@ impl ShortcutTarget {
                 LmsPlayTarget::SavedPlaylist { id } => Ok(Self::Lms {
                     target: LmsShortcutTarget::SavedPlaylist { id: *id },
                 }),
+                LmsPlayTarget::Favorite { url } => Ok(Self::Lms {
+                    target: LmsShortcutTarget::Favorite { url: url.clone() },
+                }),
                 LmsPlayTarget::Url { url } => Ok(Self::Lms {
                     target: LmsShortcutTarget::Url { url: url.clone() },
                 }),

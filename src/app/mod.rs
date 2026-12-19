@@ -3,27 +3,40 @@
 //! This module provides the main App component that serves as the root
 //! of the Dioxus application with client-side hydration.
 
-use dioxus::prelude::*;
-
+// The standalone phone shares request and settings types, not the browser UI or its assets.
 pub mod api;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod base_path;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod cloud_connection;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod components;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod controller_auth;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod embedded_assets;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod pages;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod settings_context;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod sse;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod theme;
 
-use components::BootstrapPrompt;
-use pages::{
-    Devices, HqPlayer, Knobs, LibraryHome, LibraryLocation, LibrarySource, LibraryView, Lms,
-    Settings, Spotify, Zones,
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use self::{
+    components::BootstrapPrompt,
+    pages::{
+        Devices, HqPlayer, Knobs, LibraryHome, LibraryLocation, LibrarySource, LibraryView, Lms,
+        Settings, Spotify, Zones,
+    },
+    settings_context::use_settings_provider,
+    sse::use_sse_provider,
+    theme::use_theme_provider,
 };
-use settings_context::use_settings_provider;
-use sse::use_sse_provider;
-use theme::use_theme_provider;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use dioxus::prelude::*;
 
 /// Secure origin required by the browser's Web Serial firmware flasher.
 pub const KNOB_FLASHER_URL: &str = "https://firmware.hiphi.audio/";
@@ -77,6 +90,7 @@ impl Default for McpEndpoint {
 }
 
 /// Root app component with routing
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[component]
 pub fn App() -> Element {
     // SSR injects a reachable LAN endpoint. During hydration, read the same
@@ -170,6 +184,7 @@ impl std::fmt::Display for LibrarySegment {
 /// location use one readable path grammar for every provider. The armed
 /// playback zone is client preference, not content identity, so it never
 /// appears in these URLs.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Routable, Debug, PartialEq)]
 pub enum Route {
     #[route("/")]

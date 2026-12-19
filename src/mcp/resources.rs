@@ -174,7 +174,7 @@ fn zone_resource(zone_id: &str, zone_name: &str) -> Resource {
 /// [`crate::mcp::tools::list_tools`] gates the four HQPlayer tools; the caller
 /// can override this flag for compatibility with existing callers.
 pub async fn list_resources(state: &AppState, hqplayer_enabled: bool) -> Vec<Resource> {
-    let mut settings = crate::api::load_app_settings();
+    let mut settings = state.app_settings().into_owned();
     settings.adapters.hqplayer = hqplayer_enabled;
     list_resources_for_aggregator(&state.aggregator, &settings).await
 }
@@ -331,7 +331,7 @@ pub async fn listen_for_list_changes(
 ) {
     let mut rx = state.bus.subscribe();
     let mut reconcile = tokio::time::interval(std::time::Duration::from_secs(1));
-    let settings = crate::api::load_app_settings();
+    let settings = state.app_settings();
     let resources = list_resources_for_aggregator(&state.aggregator, &settings).await;
     let mut baseline = list_fingerprint(&resources);
     loop {
@@ -348,7 +348,7 @@ pub async fn listen_for_list_changes(
         if !runtime.is_stream_active() {
             break;
         }
-        let settings = crate::api::load_app_settings();
+        let settings = state.app_settings();
         let resources = list_resources_for_aggregator(&state.aggregator, &settings).await;
         let current = list_fingerprint(&resources);
         if current.is_some() && current != baseline {

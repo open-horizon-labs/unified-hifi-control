@@ -712,6 +712,8 @@ struct CoreState {
     reject_next_pop_levels: bool,
     /// Applied before every response.
     delay: Duration,
+    registration_gate: Option<Arc<tokio::sync::Notify>>,
+    connection: Option<Writer>,
     /// Per-item_key delay override, so a test can force responses to arrive out
     /// of order and prove correlation is by request, not by arrival.
     key_delays: HashMap<String, Duration>,
@@ -719,6 +721,8 @@ struct CoreState {
     /// (issue #416). Same purpose as `key_delays`, for the load side.
     level_delays: HashMap<u64, Duration>,
     zones: Vec<Value>,
+    zone_read_gate: Option<Arc<tokio::sync::Notify>>,
+    defer_settings: bool,
     queues: HashMap<String, Vec<Value>>,
     queue_delay: Duration,
     log: Vec<RecordedRequest>,
@@ -784,9 +788,13 @@ impl FakeRoonCore {
             reject_identity_once: None,
             reject_next_pop_levels: false,
             delay: Duration::ZERO,
+            registration_gate: None,
+            connection: None,
             key_delays: HashMap::new(),
             level_delays: HashMap::new(),
             zones: vec![default_zone("zone_fake_1", "Fake Living Room")],
+            zone_read_gate: None,
+            defer_settings: false,
             queues: HashMap::new(),
             queue_delay: Duration::ZERO,
             log: Vec::new(),
@@ -832,10 +840,10 @@ impl FakeRoonCore {
         self.addr.port().to_string()
     }
 
-    /// Close the registered Core connection while leaving its listener alive.
+    /// Drop the transport even if registration has not reached subscribe_zones.
     pub async fn disconnect(&self) {
-        let push = self.state.read().await.zone_push.clone();
-        if let Some((_, writer)) = push {
+        let connection = self.state.write().await.connection.take();
+        if let Some(writer) = connection {
             let _ = writer.lock().await.close().await;
         }
     }
@@ -947,6 +955,12 @@ impl FakeRoonCore {
         self.state.write().await.item_key_scope = scope;
     }
 
+    /// Keep the sessions but forget which keys they issued. In silent-reset
+    /// mode the next selection returns a successful root list, not an error.
+    pub async fn forget_minted_keys(&self) {
+        self.state.write().await.minted.clear();
+    }
+
     /// Forget every browse session the Core is currently holding (#616).
     ///
     /// Models the discrete event behind the operator's report: the extension
@@ -1003,8 +1017,42 @@ impl FakeRoonCore {
         state.arena.nodes[parent].children = indices;
     }
 
+    /// Hold registration until the test simulates Enable in Roon. The connection
+    /// continues receiving keepalives, just as it would while waiting for the user.
+    pub async fn hold_registration(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.state.write().await.registration_gate = Some(gate.clone());
+        gate
+    }
+
+    /// The register handler has claimed the gate, so a retry can arm its own.
+    pub async fn registration_held(&self) -> bool {
+        self.state.read().await.registration_gate.is_none()
+    }
+
     pub async fn set_zones(&self, zones: Vec<Value>) {
         self.state.write().await.zones = zones;
+    }
+
+    /// Simulate a Core that applies changes only later via subscription callbacks.
+    pub async fn defer_settings(&self) {
+        self.state.write().await.defer_settings = true;
+    }
+
+    /// Hold the next snapshot after capturing its contents, not the subscription.
+    pub async fn hold_zone_read(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.state.write().await.zone_read_gate = Some(gate.clone());
+        gate
+    }
+
+    pub async fn zone_read_held(&self) -> bool {
+        self.state.read().await.zone_read_gate.is_none()
+    }
+
+    pub async fn push_zone_change(&self, change: Value) {
+        let (id, subscriber) = self.state.read().await.zone_push.clone().unwrap();
+        send(&subscriber, "CONTINUE", "Changed", id, Some(&change)).await;
     }
 
     pub async fn core_name(&self) -> String {
@@ -1014,6 +1062,11 @@ impl FakeRoonCore {
     /// The `core_id` this Core reports, unique per instance.
     pub async fn core_id(&self) -> String {
         self.state.read().await.core_id.clone()
+    }
+
+    #[cfg(feature = "standalone")]
+    pub async fn set_core_id(&self, id: &str) {
+        self.state.write().await.core_id = id.to_owned();
     }
 
     /// The token this Core hands out on `register`.
@@ -1412,6 +1465,7 @@ async fn serve_connection(stream: TcpStream, state: Arc<RwLock<CoreState>>, root
     };
     let (write, mut read) = ws.split();
     let writer: Writer = Arc::new(Mutex::new(write));
+    state.write().await.connection = Some(writer.clone());
 
     // Keepalive: the fork's reader times out after 10s of silence and the client
     // then reports a lost Core (moo.rs:245-249). The client answers ping with its
@@ -1443,6 +1497,13 @@ async fn serve_connection(stream: TcpStream, state: Arc<RwLock<CoreState>>, root
         let Some(request) = parse_moo(&data) else {
             continue;
         };
+
+        // Apply a single-field write before processing the next get_zones.
+        // INFERRED: model ordered writes, not the time a real Core takes to apply one.
+        if RequestKind::of(&request.name) == RequestKind::ChangeSettings {
+            handle_request(request, state.clone(), writer.clone(), root_title.clone()).await;
+            continue;
+        }
 
         // One task per request: a real Core pipelines, and serialising here would
         // make it impossible to have several adapter requests in flight, which is
@@ -1510,6 +1571,10 @@ async fn handle_request(
             respond(&core, &writer, "COMPLETE", "Success", req_id, Some(&body)).await;
         }
         RequestKind::RegistryRegister => {
+            let gate = core.write().await.registration_gate.take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             // FROM FORK: lib.rs:479 requires the message name "Registered" and a
             // string `token`. A real Core returns more; the fork reads nothing
             // else, so nothing else is invented here.
@@ -1549,6 +1614,38 @@ async fn handle_request(
             )
             .await;
         }
+        RequestKind::ChangeSettings => {
+            let mut state = core.write().await;
+            let deferred = state.defer_settings;
+            let zone = state
+                .zones
+                .iter_mut()
+                .find(|zone| zone["zone_id"] == body["zone_or_output_id"]);
+            let Some(zone) = zone else {
+                drop(state);
+                respond(&core, &writer, "COMPLETE", "InvalidZone", req_id, None).await;
+                return;
+            };
+            if !deferred {
+                for key in ["loop", "shuffle", "auto_radio"] {
+                    if let Some(value) = body.get(key) {
+                        zone["settings"][key] = value.clone();
+                    }
+                }
+            }
+            drop(state);
+            respond(&core, &writer, "COMPLETE", "Success", req_id, None).await;
+        }
+        RequestKind::GetZones => {
+            let (body, gate) = {
+                let mut state = core.write().await;
+                (json!({ "zones": state.zones }), state.zone_read_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            respond(&core, &writer, "COMPLETE", "Success", req_id, Some(&body)).await;
+        }
         RequestKind::SubscribeZones => {
             let body = json!({ "zones": core.read().await.zones.clone() });
             // Remember this request id and connection so group_outputs /
@@ -1571,8 +1668,48 @@ async fn handle_request(
             )
             .await;
         }
-        RequestKind::UnsubscribeQueue | RequestKind::UnsubscribeZones | RequestKind::Ping => {
+        // Transfer is submission-only in the fork. Record the request without
+        // fabricating playback changes on either zone's subscription.
+        RequestKind::TransferZone
+        | RequestKind::UnsubscribeQueue
+        | RequestKind::UnsubscribeZones
+        | RequestKind::Ping => {
             respond(&core, &writer, "COMPLETE", "Success", req_id, None).await;
+        }
+        RequestKind::Control => {
+            // A write acknowledgement alone does not confirm playback. Model
+            // the independent subscription callback for the addressed room.
+            let playing = match body["control"].as_str() {
+                Some("play") => true,
+                Some("pause") => false,
+                _ => {
+                    respond(&core, &writer, "COMPLETE", "InvalidRequest", req_id, None).await;
+                    return;
+                }
+            };
+            let (zone, push) = {
+                let mut state = core.write().await;
+                let zone = state
+                    .zones
+                    .iter_mut()
+                    .find(|z| z["zone_id"] == body["zone_or_output_id"])
+                    .map(|z| {
+                        z["state"] = json!(if playing { "playing" } else { "paused" });
+                        z["is_play_allowed"] = json!(!playing);
+                        z["is_pause_allowed"] = json!(playing);
+                        z.clone()
+                    });
+                (zone, state.zone_push.clone())
+            };
+            let Some(zone) = zone else {
+                respond(&core, &writer, "COMPLETE", "InvalidZone", req_id, None).await;
+                return;
+            };
+            respond(&core, &writer, "COMPLETE", "Success", req_id, None).await;
+            if let Some((id, subscriber)) = push {
+                let change = json!({"zones_changed": [zone]});
+                send(&subscriber, "CONTINUE", "Changed", id, Some(&change)).await;
+            }
         }
         RequestKind::Browse => handle_browse(req_id, &body, &core, &writer, &root_title).await,
         RequestKind::Load => handle_load(req_id, &body, &core, &writer).await,
@@ -1633,8 +1770,12 @@ enum RequestKind {
     RegistryRegister,
     SubscribeQueue,
     UnsubscribeQueue,
+    GetZones,
     SubscribeZones,
     UnsubscribeZones,
+    TransferZone,
+    ChangeSettings,
+    Control,
     Browse,
     Load,
     Ping,
@@ -1651,8 +1792,13 @@ impl RequestKind {
             "com.roonlabs.registry:1/register" => Self::RegistryRegister,
             "com.roonlabs.transport:2/subscribe_queue" => Self::SubscribeQueue,
             "com.roonlabs.transport:2/unsubscribe_queue" => Self::UnsubscribeQueue,
+            "com.roonlabs.transport:2/get_zones" => Self::GetZones,
             "com.roonlabs.transport:2/subscribe_zones" => Self::SubscribeZones,
             "com.roonlabs.transport:2/unsubscribe_zones" => Self::UnsubscribeZones,
+            // FROM FORK: transport.rs:324, from_zone_or_output_id then to_zone_or_output_id.
+            "com.roonlabs.transport:2/transfer_zone" => Self::TransferZone,
+            "com.roonlabs.transport:2/change_settings" => Self::ChangeSettings,
+            "com.roonlabs.transport:2/control" => Self::Control,
             "com.roonlabs.browse:1/browse" => Self::Browse,
             "com.roonlabs.browse:1/load" => Self::Load,
             "com.roonlabs.ping:1/ping" => Self::Ping,

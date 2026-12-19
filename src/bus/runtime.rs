@@ -15,8 +15,12 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::adapters::hqplayer::outputs::{HqpOutputCommandRequest, HqpOutputProjection};
 use crate::adapters::hqplayer::{HqpAdvancedOptionsSnapshot, HqpNativeObservation, HqpProfile};
+use crate::adapters::roon::supplemental::RoonSupplementalObservation;
 
 use super::{Command, PrefixedZoneId, Zone};
+
+mod roon;
+pub use roon::NativeRoonProjection;
 
 /// Stable internal identity for one admitted command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -514,6 +518,8 @@ struct CommandRecord {
 pub struct CommandGateway {
     inner: Arc<RuntimeState>,
     registry: EndpointRegistry,
+    roon_native: Arc<Mutex<Option<roon::Route>>>,
+    pub(crate) roon_connection: Arc<crate::adapters::roon::supplemental::Pairing>,
 }
 
 impl CommandGateway {
@@ -625,6 +631,13 @@ impl ProjectionSource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectionPayload {
     Zone(Box<Zone>),
+    /// Private, profile-scoped snapshot. None revokes a previous read; an empty
+    /// snapshot means the authorised Core returned no resolvable plays.
+    RoonHistory(Option<Arc<Vec<crate::adapters::roon::history::RoonHistoryPlay>>>),
+    /// Supplemental Core-scoped data, or retirement of only the supplemental projection.
+    RoonSupplemental(Option<RoonSupplementalObservation>),
+    /// Private response, released by the aggregator rather than retained or broadcast.
+    RoonNativeReply(Arc<NativeRoonProjection>),
     /// A provider has authoritatively retired one zone.  Like [`Self::Zone`], this stays on the
     /// private reliable ingress so observers never mutate the aggregator through lossy broadcast
     /// events.  The aggregator emits the compatibility notification only after the removal commits.
@@ -835,6 +848,8 @@ pub fn build_runtime(
     let commands = CommandGateway {
         inner: inner.clone(),
         registry,
+        roon_native: Arc::default(),
+        roon_connection: Arc::default(),
     };
     RuntimeParts {
         commands,

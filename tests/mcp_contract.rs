@@ -30,6 +30,8 @@
 //! A fixture diff on an "additive only" PR is a bug report, not a chore.
 
 mod mock_servers;
+#[path = "mock_servers/roon_native.rs"]
+mod roon_native;
 
 use axum::{
     body::Body,
@@ -222,9 +224,18 @@ async fn build_state_with_bus(
     lms: Option<Arc<LmsAdapter>>,
     roon: Option<Arc<RoonAdapter>>,
 ) -> AppState {
-    let coordinator = Arc::new(AdapterCoordinator::new(bus.clone()));
     let roon = roon.unwrap_or_else(|| Arc::new(RoonAdapter::new_disconnected(bus.clone())));
     let aggregator = Arc::new(ZoneAggregator::new(bus.clone()));
+    state_with_aggregator(bus, lms, roon, aggregator).await
+}
+
+async fn state_with_aggregator(
+    bus: unified_hifi_control::bus::SharedBus,
+    lms: Option<Arc<LmsAdapter>>,
+    roon: Arc<RoonAdapter>,
+    aggregator: Arc<ZoneAggregator>,
+) -> AppState {
+    let coordinator = Arc::new(AdapterCoordinator::new(bus.clone()));
     let hqp_instances = Arc::new(HqpInstanceManager::new_with_native_sink(
         bus.clone(),
         aggregator.clone(),
@@ -271,8 +282,49 @@ impl TestApp {
     }
 
     fn with_state(state: AppState) -> Self {
-        // Exactly the three MCP routes from main.rs, nothing else.
+        // The MCP routes and the HTTP mirror for music-action parity.
         let router = Router::new()
+            .route(
+                "/roon/status",
+                get(unified_hifi_control::api::roon_status_handler),
+            )
+            .route(
+                "/api/settings",
+                get(unified_hifi_control::api::api_settings_get_handler)
+                    .post(unified_hifi_control::api::api_settings_post_handler),
+            )
+            .route(
+                "/api/queue",
+                post(unified_hifi_control::api::browse::queue_handler),
+            )
+            .route(
+                "/api/album",
+                post(unified_hifi_control::api::browse::album_handler),
+            )
+            .route(
+                "/api/artist",
+                post(unified_hifi_control::api::browse::artist_handler),
+            )
+            .route(
+                "/api/favorites",
+                post(unified_hifi_control::api::browse::favorites_handler),
+            )
+            .route(
+                "/api/library",
+                post(unified_hifi_control::api::browse::library_handler),
+            )
+            .route(
+                "/api/listen_later",
+                post(unified_hifi_control::api::browse::listen_later_handler),
+            )
+            .route(
+                "/api/playlist",
+                post(unified_hifi_control::api::browse::playlist_handler),
+            )
+            .route(
+                "/api/profiles",
+                post(unified_hifi_control::api::browse::profiles_handler),
+            )
             .route("/mcp", get(mcp::handle_mcp_get))
             .route("/mcp", post(mcp::handle_mcp_post))
             .route("/mcp", delete(mcp::handle_mcp_delete))
@@ -489,6 +541,35 @@ fn result_text(result: &Value) -> String {
 /// [`tools_list_order_is_pinned`], so order and content fail independently.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
+async fn music_actions_require_a_visible_target() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    let result = app
+        .call_tool(
+            "hifi_album",
+            serde_json::json!({"zone_id":"roon:missing","action":"versions","ref":"opaque"}),
+        )
+        .await;
+    assert_eq!(
+        result["structuredContent"]["outcome"], "invalid",
+        "{result}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn native_permission_survives_settings_roundtrip() {
+    use unified_hifi_control::api::AppSettings;
+    let settings: AppSettings =
+        serde_json::from_value(json!({"capabilities":{"roon_native_writes":true}})).unwrap();
+    assert_eq!(
+        serde_json::to_value(settings).unwrap()["capabilities"]["roon_native_writes"],
+        true
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
 async fn tools_list_matches_fixture() {
     let _settings = SettingsFixture::with_hqplayer(true);
     let app = TestApp::new().await;
@@ -501,8 +582,8 @@ async fn tools_list_matches_fixture() {
 
     assert_eq!(
         tools.len(),
-        21,
-        "expected 21 tools with HQPlayer enabled, got {}: {:?}",
+        32,
+        "expected 32 tools with HQPlayer enabled, got {}: {:?}",
         tools.len(),
         tool_names(tools)
     );
@@ -524,6 +605,29 @@ async fn tools_list_matches_fixture() {
         assert!(
             by_name.insert(name.clone(), body).is_none(),
             "duplicate tool name in tools/list: {name}"
+        );
+    }
+
+    let spotify = &by_name["hifi_spotify"];
+    let description = spotify["description"].as_str().unwrap();
+    assert!(description.contains("Extended Quota"));
+    assert!(description.contains("UHC_SPOTIFY_QUOTA_MODE=extended"));
+    let extended = spotify["inputSchema"]["properties"]["action"]["description"]
+        .as_str()
+        .unwrap()
+        .split_once("extended mode:")
+        .expect("Spotify must distinguish extended-only actions")
+        .1;
+    let contract: Value =
+        serde_json::from_str(include_str!("fixtures/spotify/web_api_2026_contract.json")).unwrap();
+    for action in contract["removed_development_mode_browse_actions"]
+        .as_array()
+        .unwrap()
+    {
+        let action = action.as_str().unwrap();
+        assert!(
+            extended.split([',', '.']).any(|s| s.trim() == action),
+            "{action}"
         );
     }
 
@@ -574,6 +678,17 @@ async fn tools_list_order_is_pinned() {
             "hifi_hqplayer_output_control",
             "hifi_music_details",
             "hifi_devices",
+            "hifi_listening_history",
+            "hifi_album",
+            "hifi_artist",
+            "hifi_library",
+            "hifi_favorites",
+            "hifi_listen_later",
+            "hifi_playlist",
+            "hifi_profiles",
+            "hifi_zone_metadata",
+            "hifi_roon_connection",
+            "hifi_admin",
         ],
         "tools/list order follows the tool_box! list in src/mcp/tools/mod.rs. \
          APPEND new tools rather than inserting, so this assertion grows by one \
@@ -623,6 +738,17 @@ async fn hqplayer_tools_filtered_when_adapter_disabled() {
             "hifi_zone_group",
             "hifi_music_details",
             "hifi_devices",
+            "hifi_listening_history",
+            "hifi_album",
+            "hifi_artist",
+            "hifi_library",
+            "hifi_favorites",
+            "hifi_listen_later",
+            "hifi_playlist",
+            "hifi_profiles",
+            "hifi_zone_metadata",
+            "hifi_roon_connection",
+            "hifi_admin",
         ],
         "HQPlayer disabled must yield exactly the non-HQPlayer tools, in order"
     );
@@ -789,7 +915,119 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("sections", false),
         ],
     ),
-    ("hifi_now_playing", &[("zone_id", true)]),
+    (
+        "hifi_now_playing",
+        &[("zone_id", true), ("extended", false)],
+    ),
+    (
+        "hifi_album",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("ref", false),
+            ("profile_id", false),
+            ("title", false),
+            ("artist", false),
+            ("service", false),
+            ("language", false),
+            ("include_hidden", false),
+        ],
+    ),
+    (
+        "hifi_artist",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("ref", true),
+            ("profile_id", false),
+        ],
+    ),
+    (
+        "hifi_library",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", false),
+            ("ref", false),
+            ("terms", false),
+            ("title", false),
+            ("album", false),
+            ("album_artist", false),
+            ("offset", false),
+            ("limit", false),
+        ],
+    ),
+    (
+        "hifi_favorites",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", true),
+            ("ref", false),
+            ("offset", false),
+            ("limit", false),
+        ],
+    ),
+    (
+        "hifi_listen_later",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", true),
+            ("ref", false),
+            ("offset", false),
+            ("limit", false),
+            ("filter", false),
+            ("language", false),
+        ],
+    ),
+    ("hifi_profiles", &[("zone_id", true)]),
+    (
+        "hifi_playlist",
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("profile_id", false),
+            ("playlist_ref", false),
+            ("kind", false),
+            ("offset", false),
+            ("limit", false),
+            ("titles", false),
+            ("max_tracks", false),
+            ("name", false),
+            ("track_refs", false),
+            ("album_refs", false),
+            ("count", false),
+            ("items", false),
+            ("placement", false),
+            ("relative", false),
+            ("focus", false),
+            ("change", false),
+        ],
+    ),
+    (
+        "hifi_zone_metadata",
+        &[("zone_id", true), ("action", true), ("metadata", false)],
+    ),
+    (
+        "hifi_listening_history",
+        &[
+            ("zone_id", false),
+            ("provider", false),
+            ("start_date", false),
+            ("end_date", false),
+            ("start_time", false),
+            ("end_time", false),
+            ("weekdays", false),
+            ("timezone", false),
+            ("genre", false),
+            ("album", false),
+            ("artist", false),
+            ("recording", false),
+            ("group_by", false),
+            ("limit", false),
+        ],
+    ),
     (
         "hifi_music_details",
         &[("zone_id", true), ("language", true)],
@@ -798,11 +1036,24 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
     ("hifi_capabilities", &[("zone_id", false)]),
     (
         "hifi_control",
-        &[("zone_id", true), ("action", true), ("value", false)],
+        &[
+            ("zone_id", true),
+            ("action", true),
+            ("value", false),
+            ("seconds", false),
+            ("mode", false),
+            ("enabled", false),
+        ],
     ),
     (
         "hifi_search",
-        &[("query", true), ("zone_id", false), ("source", false)],
+        &[
+            ("query", true),
+            ("zone_id", false),
+            ("source", false),
+            ("profile_id", false),
+            ("mode", false),
+        ],
     ),
     (
         "hifi_play",
@@ -814,6 +1065,20 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     ("hifi_status", &[]),
+    (
+        "hifi_admin",
+        &[
+            ("action", true),
+            ("setting", false),
+            ("enabled", false),
+            ("confirm", false),
+            ("profile_id", false),
+        ],
+    ),
+    (
+        "hifi_roon_connection",
+        &[("action", true), ("session_id", false)],
+    ),
     ("hifi_hqplayer_status", &[("zone_id", false)]),
     ("hifi_hqplayer_profiles", &[("zone_id", false)]),
     (
@@ -828,7 +1093,14 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
     // provider); `action` is optional and defaults to "play".
     (
         "hifi_play_ref",
-        &[("ref", true), ("zone_id", true), ("action", false)],
+        &[
+            ("ref", true),
+            ("zone_id", true),
+            ("action", false),
+            ("profile_id", false),
+            ("kind", false),
+            ("album_ref", false),
+        ],
     ),
     (
         "hifi_queue",
@@ -838,6 +1110,14 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("item_id", false),
             ("position", false),
             ("target_zone_id", false),
+            ("offset", false),
+            ("limit", false),
+            ("queue_ref", false),
+            ("queue_revision", false),
+            ("queue_item_id", false),
+            ("queue_item_ids", false),
+            ("placement", false),
+            ("anchor_item_id", false),
         ],
     ),
     (
@@ -884,6 +1164,10 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("path", false),
             ("location", false),
             ("media_type", false),
+            ("service", false),
+            ("section", false),
+            ("item_ref", false),
+            ("profile_id", false),
             ("limit", false),
             ("offset", false),
         ],
@@ -928,15 +1212,160 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
 ];
 
 /// Keep discovery affordable for clients that send the whole catalog to a model.
-/// The pre-compression catalog was about 24.5 KB; preserve a reduction of 30%+.
+/// Budget the typed domains separately so nested smart-playlist filters
+/// cannot hide regressions in the original catalog or vice versa.
 #[test]
 fn tool_catalog_stays_within_the_discovery_budget() {
-    let catalog = serde_json::to_vec(&mcp::tools::list_tools(true)).unwrap();
+    let tools = mcp::tools::list_tools(true);
+    // Keep the existing playback catalog's ceiling independent of server administration.
+    let (admin, playback): (Vec<_>, Vec<_>) = tools.iter().partition(|t| t.name == "hifi_admin");
+    let (domains, base): (Vec<_>, Vec<_>) = playback.into_iter().partition(|t| {
+        matches!(
+            t.name.as_str(),
+            "hifi_album"
+                | "hifi_artist"
+                | "hifi_favorites"
+                | "hifi_library"
+                | "hifi_listen_later"
+                | "hifi_profiles"
+                | "hifi_playlist"
+        )
+    });
+    for (group, tools, budget) in [
+        ("base with room notes and Roon connection", base, 23_350),
+        ("new music domains", domains, 17_000),
+        ("server administration", admin, 815),
+    ] {
+        let bytes = serde_json::to_vec(&tools).unwrap().len();
+        assert!(bytes <= budget, "{group}: {bytes} bytes exceeds {budget}");
+    }
+}
+
+#[test]
+fn zone_metadata_advertises_a_string_valued_object() {
+    let tool = mcp::tools::list_tools(false)
+        .into_iter()
+        .find(|tool| tool.name == "hifi_zone_metadata")
+        .expect("room metadata is available without HQPlayer");
+    let wire = serde_json::to_value(tool).unwrap();
+    let metadata = &wire["inputSchema"]["properties"]["metadata"];
     assert!(
-        catalog.len() <= 17_000,
-        "tool catalog is {} bytes; keep it within 17,000 bytes by removing duplicated guidance",
-        catalog.len()
+        metadata["type"] == "object"
+            || metadata["type"]
+                .as_array()
+                .is_some_and(|types| types.contains(&json!("object"))),
+        "metadata must take a JSON object: {metadata}"
     );
+    assert_eq!(metadata["additionalProperties"]["type"], "string");
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn zone_metadata_reads_replaces_and_clears_exact_offline_zones() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+
+    // Neither zone is in the live aggregator; matching raw IDs do not make them
+    // the same room. Each successful call returns only its own stored object.
+    for (zone_id, action, metadata, outcome) in [
+        ("roon:room", "read", json!({}), "ok"),
+        (
+            "roon:room",
+            "replace",
+            json!({"equipment": "speakers", "custom note": "draft"}),
+            "accepted",
+        ),
+        ("lms:room", "read", json!({}), "ok"),
+        (
+            "lms:room",
+            "replace",
+            json!({"listening": "near-field"}),
+            "accepted",
+        ),
+        (
+            "roon:room",
+            "replace",
+            json!({"treatment": "curtains"}),
+            "accepted",
+        ),
+        ("roon:room", "read", json!({"treatment": "curtains"}), "ok"),
+        ("roon:room", "replace", json!({}), "accepted"),
+        ("roon:room", "read", json!({}), "ok"),
+        ("lms:room", "read", json!({"listening": "near-field"}), "ok"),
+    ] {
+        let mut args = json!({"zone_id": zone_id, "action": action});
+        if action == "replace" {
+            args["metadata"] = metadata.clone();
+        }
+        let result = app.call_tool("hifi_zone_metadata", args).await;
+        let env = &result["structuredContent"];
+        let payload = json!({"zone_id": zone_id, "metadata": metadata});
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(env["outcome"], outcome, "{result}");
+        assert_eq!(env["operation"], action);
+        assert_eq!(env["scope"]["zone_id"], zone_id);
+        assert!(env["params"].get("metadata").is_none());
+        assert_eq!(env["data"], payload);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result_text(&result)).unwrap(),
+            payload
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn zone_metadata_rejects_invalid_requests_without_erasing_notes() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    let zone_id = "roon:room";
+    const NOTE: &str = "private room note";
+    let at_limit = json!({"x": "é".repeat(2044)});
+    assert_eq!(serde_json::to_vec(&at_limit).unwrap().len(), 4096);
+    let result = app
+        .call_tool(
+            "hifi_zone_metadata",
+            json!({"zone_id": zone_id, "action": "replace", "metadata": at_limit}),
+        )
+        .await;
+    assert_eq!(
+        result["structuredContent"]["outcome"], "accepted",
+        "{result}"
+    );
+
+    for args in [
+        json!({"action": "read"}),
+        json!({"zone_id": zone_id}),
+        json!({"zone_id": "room", "action": "read"}),
+        json!({"zone_id": "roon:", "action": "read"}),
+        json!({"zone_id": "other:room", "action": "replace", "metadata": {}}),
+        json!({"zone_id": zone_id, "action": "merge", "metadata": {}}),
+        json!({"zone_id": zone_id, "action": "replace"}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": null}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": [NOTE]}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": NOTE}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"x": 42}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"x": {"note": NOTE}}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"": NOTE}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {" padded ": NOTE}}),
+        json!({"zone_id": zone_id, "action": "replace", "metadata": {"x": "é".repeat(2045)}}),
+    ] {
+        let result = app.call_tool("hifi_zone_metadata", args).await;
+        let env = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(env["outcome"], "invalid", "{result}");
+        assert_eq!(env["refusal"]["reason"], "invalid_parameter", "{result}");
+        assert!(env.get("data").is_none());
+        assert!(!result.to_string().contains(NOTE), "{result}");
+    }
+
+    let result = app
+        .call_tool(
+            "hifi_zone_metadata",
+            json!({"zone_id": zone_id, "action": "read"}),
+        )
+        .await;
+    assert_eq!(result["structuredContent"]["data"]["metadata"], at_limit);
 }
 
 #[test]
@@ -1363,6 +1792,241 @@ async fn hifi_status_shape_is_pinned() {
     );
 }
 
+async fn save_admin_permission(app: &TestApp, enabled: bool) {
+    let mut settings = unified_hifi_control::api::load_app_settings();
+    settings.capabilities = serde_json::from_value(json!({"mcp_admin":enabled})).unwrap();
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&settings).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["ok"], true);
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn admin_requires_current_opt_in_and_never_returns_arbitrary_input() {
+    let _settings = SettingsFixture::with_hidden_zones(&["roon:private-room"]);
+    let app = TestApp::new().await;
+    let change =
+        json!({"action":"set","setting":"roon_native_writes","enabled":true,"confirm":true});
+    let assert_denied = async || {
+        for args in [json!({"action":"settings_read"}), change.clone()] {
+            let denied = app.call_tool("hifi_admin", args).await;
+            assert_eq!(denied["isError"], true, "{denied}");
+            assert!(result_text(&denied).contains("Settings"), "{denied}");
+            assert!(denied["structuredContent"].get("data").is_none());
+        }
+    };
+    assert_denied().await;
+    save_admin_permission(&app, true).await;
+    for args in [
+        json!({"action":"set","setting":"mcp_admin","enabled":true,"confirm":true}),
+        json!({"action":"set","setting":"roon_native_writes","enabled":true}),
+        json!({"action":"set","setting":"roon_native_writes","enabled":true,"confirm":false}),
+        json!({"action":"set","setting":"roon_native_writes","confirm":true}),
+        json!({"action":"set","setting":"roon_native_writes","enabled":"private-key","confirm":true}),
+        json!({"action":"set","setting":"private-key","enabled":true,"confirm":true}),
+        json!({"action":"settings_read","private-key":"secret"}),
+        json!({"action":"settings_read","setting":"roon","enabled":false,"confirm":true}),
+        json!({"action":"private-key"}),
+    ] {
+        let reply = app.call_tool("hifi_admin", args).await;
+        assert_eq!(reply["structuredContent"]["outcome"], "invalid", "{reply}");
+        assert!(!reply.to_string().contains("private-key"));
+    }
+    let reply = app
+        .call_tool(
+            "hifi_admin",
+            json!({"action":"set","setting":"spotify","enabled":true,"confirm":true}),
+        )
+        .await;
+    assert_eq!(reply["structuredContent"]["outcome"], "accepted", "{reply}");
+    assert!(!reply.to_string().contains("private-room"));
+    save_admin_permission(&app, false).await;
+    assert_denied().await;
+    let stored = unified_hifi_control::api::load_app_settings();
+    assert!(stored.adapters.spotify);
+    assert!(!stored.capabilities.roon_native_writes_enabled());
+    assert_eq!(stored.hidden_zone_ids(), ["roon:private-room"]);
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn admin_history_import_needs_consent_and_never_guesses_a_profile() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    let select = json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":"3344","confirm":true});
+    let denied = app.call_tool("hifi_admin", select.clone()).await;
+    assert!(result_text(&denied).contains("Settings"), "{denied}");
+    save_admin_permission(&app, true).await;
+    for args in [
+        json!({"action":"set","setting":"roon_history","enabled":true,"confirm":true}),
+        json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":"3344"}),
+        json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":"not-a-profile","confirm":true}),
+        json!({"action":"set","setting":"roon_history","enabled":false,"profile_id":"3344","confirm":true}),
+        json!({"action":"set","setting":"roon_native_writes","enabled":true,"profile_id":"3344","confirm":true}),
+        json!({"action":"settings_read","profile_id":"3344"}),
+    ] {
+        let refused = app.call_tool("hifi_admin", args).await;
+        assert_eq!(
+            refused["structuredContent"]["outcome"], "invalid",
+            "{refused}"
+        );
+    }
+    let refused = app.call_tool("hifi_admin", select).await;
+    assert_eq!(refused["isError"], true, "no paired session: {refused}");
+    let settings = app
+        .call_tool("hifi_admin", json!({"action":"settings_read"}))
+        .await;
+    assert!(settings["structuredContent"]["data"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"setting":"roon_history","enabled":false})));
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn admin_changes_one_switch_at_a_time_and_refreshes_live_permissions_and_tools() {
+    let _settings = SettingsFixture::with_hidden_zones(&["roon:private-room"]);
+    let app = TestApp::new().await;
+    save_admin_permission(&app, true).await;
+    let read = async || {
+        let reply = app
+            .call_tool("hifi_admin", json!({"action":"settings_read"}))
+            .await;
+        assert_eq!(reply["structuredContent"]["outcome"], "ok", "{reply}");
+        assert!(!reply.to_string().contains("private-room"));
+        reply["structuredContent"]["data"].clone()
+    };
+    let mut expected = read().await;
+    let adapters =
+        serde_json::to_value(unified_hifi_control::api::load_app_settings().adapters).unwrap();
+    for (key, enabled) in adapters.as_object().unwrap() {
+        assert!(expected
+            .as_array()
+            .unwrap()
+            .contains(&json!({"setting":key,"enabled":enabled})));
+    }
+    assert_eq!(
+        expected.as_array().unwrap().len(),
+        adapters.as_object().unwrap().len() + 3
+    );
+    for (setting, enabled) in [
+        ("roon_direct", true),
+        ("roon_native_writes", true),
+        ("hqplayer", false),
+        ("hqplayer", true),
+        ("roon_native_writes", false),
+        ("roon_direct", false),
+    ] {
+        let reply = app
+            .call_tool(
+                "hifi_admin",
+                json!({
+                    "action":"set","setting":setting,"enabled":enabled,"confirm":true
+                }),
+            )
+            .await;
+        assert_eq!(reply["structuredContent"]["outcome"], "accepted", "{reply}");
+        let row = expected
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["setting"] == setting)
+            .unwrap();
+        row["enabled"] = json!(enabled);
+        assert_eq!(reply["structuredContent"]["data"], expected);
+        assert_eq!(read().await, expected);
+        match setting {
+            "hqplayer" => {
+                assert_eq!(
+                    unified_hifi_control::api::load_app_settings().hide_hqp_page,
+                    !enabled
+                );
+                let tools = app.list_tools().await;
+                assert_eq!(
+                    tools["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["name"] == "hifi_hqplayer_status"),
+                    enabled
+                );
+            }
+            "roon_native_writes" => assert_eq!(
+                unified_hifi_control::api::load_app_settings()
+                    .capabilities
+                    .roon_native_writes_enabled(),
+                enabled
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_connection_rejects_unscoped_changes_and_permission_overrides() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    for args in [
+        json!({}),
+        json!({"action": "enable", "session_id": "s"}),
+        json!({"action": "start"}),
+        json!({"action": "stop"}),
+        json!({"action": "use_while_waiting"}),
+        json!({"action": "start", "session_id": "  "}),
+        json!({"action": "stop", "session_id": 42}),
+        json!({"action": "status", "session_id": "s"}),
+        json!({"action": "status", "session_id": null}),
+        json!({"action": "start", "session_id": "s", "server": "untrusted"}),
+        json!({"action": "start", "session_id": "s", "enabled": true}),
+        json!({"action": "use_while_waiting", "session_id": "s", "roon_native_writes": true}),
+    ] {
+        let result = app.call_tool("hifi_roon_connection", args.clone()).await;
+        let env = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{args}: {result}");
+        assert_eq!(
+            env["refusal"]["reason"], "invalid_parameter",
+            "{args}: {result}"
+        );
+        assert!(env.get("data").is_none(), "{args}: {result}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_connection_never_claims_a_session_without_direct_support() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    for args in [
+        json!({"action": "status"}),
+        json!({"action": "start", "session_id": "stale"}),
+        json!({"action": "use_while_waiting", "session_id": "stale"}),
+        json!({"action": "stop", "session_id": "stale"}),
+    ] {
+        let result = app.call_tool("hifi_roon_connection", args.clone()).await;
+        let env = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{args}: {result}");
+        assert_eq!(env["scope"]["provider"], "roon", "{args}: {result}");
+        assert_eq!(
+            env["refusal"]["reason"], "backend_error",
+            "{args}: {result}"
+        );
+        assert!(env.get("data").is_none(), "{args}: {result}");
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
 async fn hifi_hqplayer_status_shape_is_pinned() {
@@ -1577,7 +2241,6 @@ async fn hifi_control_seek_routes_roon_and_refuses_the_rest_by_capability() {
 
     // Providers without a wired seek name the capability.
     for zone_id in [
-        "lms:aa:bb:cc:dd:ee:ff",
         "openhome:abc",
         "upnp:abc",
         "spotify:abc",
@@ -2306,12 +2969,356 @@ async fn zone_group_refuses_every_cross_provider_pairing() {
     }
 }
 
-/// A `TestApp` wired to a real `RoonAdapter` driven against
-/// `tests/mock_servers/roon_core.rs`'s `FakeRoonCore` -- the same harness
-/// `tests/roon_protocol.rs` uses for Roon's own multiroom tests
-/// (`roon_set_group_members_merges_outputs_into_one_zone` and friends), but
-/// wrapped in the real `/mcp` route so `hifi_zone_group`'s routing (#517) is
-/// proved end to end rather than only at the adapter layer.
+/// Use different zone IDs on the two wire protocols so stale ownership is visible.
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_library_access() {
+    use unified_hifi_control::adapters::roon::{supplemental::NativeConfig, RoonRuntimeBridge};
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let core = mock_servers::FakeRoonCore::start().await;
+    let approval = core.hold_registration().await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bus = create_bus();
+    let aggregate = Arc::new(ZoneAggregator::new(bus.clone()));
+    let runtime = build_runtime(aggregate.clone(), 8, 8);
+    let actor = tokio::spawn(runtime.projection_actor.run());
+    let bridge = Arc::new(RoonRuntimeBridge::new(
+        runtime.projection_ingress,
+        runtime.commands.clone(),
+    ));
+    let roon = Arc::new(RoonAdapter::new_configured_with_runtime(
+        bus.clone(),
+        "http://test.invalid".into(),
+        KnobStore::new(),
+        Some(bridge),
+    ));
+    let pin =
+        NativeConfig::new(core.core_id().await, socket.local_addr().unwrap(), [17; 16]).unwrap();
+    let worker = roon.server_supplemental_worker(Some(pin), false).unwrap();
+    let state = state_with_aggregator(bus, None, roon.clone(), aggregate.clone())
+        .await
+        .with_reliable_commands(runtime.commands);
+    let app = TestApp::with_state(state);
+    worker.start().await.unwrap();
+    let runner = roon.clone();
+    let (ip, port) = (core.ip(), core.port());
+    let extension = tokio::spawn(async move {
+        runner
+            .run_event_loop_against_core_for_tests(ip, &port)
+            .await
+    });
+    let http = async |path: &str, body: Option<Value>| {
+        let request = Request::builder()
+            .uri(path)
+            .method(if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            })
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let change = async |action: &str, session: &Value| {
+        app.call_tool(
+            "hifi_roon_connection",
+            json!({"action":action,"session_id":session}),
+        )
+        .await
+    };
+    let wait = async |expected: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = http("/roon/status", None).await;
+                if status["direct"]["state"] == expected {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never saw {expected}"))
+    };
+    let peer = async || {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), socket.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::spawn(roon_native::serve(stream))
+    };
+    let disabled = wait("disabled").await;
+    assert!(disabled["direct"].get("session_id").is_none());
+    assert_eq!(change("start", &json!("old")).await["isError"], true);
+    let enabled = http(
+        "/api/settings",
+        Some(json!({
+            "adapters":{"roon":true,"lms":true,"upnp":true,"openhome":true,"hqplayer":false},
+            "capabilities":{"roon_direct":true,"roon_native_writes":true}
+        })),
+    )
+    .await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    let waiting = wait("available").await;
+    let id = &waiting["direct"]["session_id"];
+    assert_eq!(change("start", id).await["isError"], true);
+    assert_eq!(
+        change("use_while_waiting", id).await["structuredContent"]["outcome"],
+        "accepted"
+    );
+    let pending = peer().await;
+    let direct = wait("ready").await;
+    assert_eq!(direct["connected"], false);
+    assert_eq!(direct["direct"]["temporary"], true);
+    assert_eq!(direct["direct"]["writes_enabled"], false);
+    assert_eq!(change("stop", id).await["isError"], true);
+    let caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":"roon:af"}))
+            .await,
+    );
+    let actions = &caps["zones"][0]["music_actions"];
+    assert!(actions["hifi_control"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pause")));
+    assert!(!actions["hifi_favorites"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("add")));
+    let pause = app
+        .call_tool(
+            "hifi_control",
+            json!({"action":"pause","zone_id":"roon:af"}),
+        )
+        .await;
+    assert_eq!(pause["structuredContent"]["outcome"], "accepted", "{pause}");
+    assert!(core
+        .requests_named("com.roonlabs.transport:2/control")
+        .await
+        .is_empty());
+    let now = chrono::Utc::now().timestamp() as u64;
+    let history_peer = async || {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), socket.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::spawn(roon_native::serve_history(stream, now))
+    };
+    approval.notify_one();
+    let paired = history_peer().await;
+    assert_eq!(pending.await.unwrap(), 1);
+    let official = wait("ready").await;
+    assert_eq!(official["connected"], true);
+    assert_eq!(official["direct"]["temporary"], false);
+    assert_eq!(official["direct"]["writes_enabled"], true);
+    assert!(aggregate.get_zone("roon:af").await.is_none());
+    assert_eq!(
+        change("stop", &direct["direct"]["session_id"]).await["isError"],
+        true
+    );
+    let zone = "roon:zone_fake_1";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while aggregate.get_zone(zone).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let profile = http("/api/profiles", Some(json!({"zone_id":zone}))).await;
+    let profiles = profile["data"]["profiles"].as_array().unwrap();
+    assert!(profiles.contains(&json!({"id":"1122","name":"Sam"})));
+    assert!(profiles.contains(&json!({"id":"3344","name":"Alex"})));
+    for mut args in [
+        json!({"action":"play"}),
+        json!({"action":"repeat_track"}),
+        json!({"action":"set_shuffle","enabled":true}),
+        json!({"action":"set_auto_radio","enabled":true}),
+    ] {
+        args["zone_id"] = json!(zone);
+        let result = app.call_tool("hifi_control", args).await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], "accepted",
+            "{result}"
+        );
+    }
+    let status = app
+        .call_tool("hifi_control", json!({"zone_id":zone,"action":"status"}))
+        .await;
+    assert_eq!(
+        status["structuredContent"]["data"]["settings"]["loop"], "loop_one",
+        "{status}"
+    );
+    let queue = http("/api/queue", Some(json!({"zone_id":zone}))).await;
+    assert_eq!(queue["outcome"], "ok", "{queue}");
+    assert_eq!(
+        core.requests_named("com.roonlabs.transport:2/subscribe_queue")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        core.requests_named("com.roonlabs.transport:2/control")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        core.requests_named("com.roonlabs.transport:2/change_settings")
+            .await
+            .len(),
+        3
+    );
+    // Profile reads are a paired, read-only operation. No history query may
+    // ride the command socket, and selecting Alex must never import Sam.
+    save_admin_permission(&app, true).await;
+    let set = async |args: Value| app.call_tool("hifi_admin", args).await;
+    let writes_off =
+        set(json!({"action":"set","setting":"roon_native_writes","enabled":false,"confirm":true}))
+            .await;
+    assert_eq!(writes_off["structuredContent"]["outcome"], "accepted");
+    let select = async |id: &str| {
+        set(json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":id,"confirm":true})).await
+    };
+    assert_eq!(select("abcd").await["isError"], true);
+    let selected = select("3344").await;
+    assert_eq!(
+        selected["structuredContent"]["outcome"], "accepted",
+        "{selected}"
+    );
+    assert!(selected["structuredContent"]["data"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"setting":"roon_history","enabled":true,"profile_id":"3344"})));
+    let history = async || {
+        let result = app
+            .call_tool("hifi_listening_history", json!({"provider":"roon"}))
+            .await;
+        result["structuredContent"]["data"].clone()
+    };
+    let imported = async |id: &str| {
+        let reader = history_peer().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(reader.await.unwrap().as_deref(), Some(id));
+            loop {
+                let data = history().await;
+                if data["coverage"]["roon_backfill"] == "partial" {
+                    break data;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let data = imported("3344").await;
+    let rows: Vec<_> = data["plays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|play| play["source"] == "roon_history")
+        .collect();
+    assert_eq!(rows.len(), 2, "{data}");
+    assert_eq!(rows[0]["title"], "Blue Train");
+    assert_eq!(rows[0]["artist"], "John Coltrane");
+    assert_eq!(rows[0]["started_at"], now - 60);
+    assert_eq!(rows[1]["started_at"], now - 3600);
+    assert_eq!(rows[0]["completion_pct"], 100.0);
+    assert_eq!(rows[1]["completion_pct"], 50.0);
+    assert!(rows[0]["recording_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("roon:"));
+    assert_eq!(rows[0]["recording_id"], rows[1]["recording_id"]);
+    assert!(rows[0]["zone_id"].is_null());
+    let mut settings = http("/api/settings", None).await;
+    assert_eq!(settings["capabilities"]["roon_history_profile_id"], "3344");
+    settings["capabilities"] = json!({});
+    assert_eq!(
+        http("/api/settings", Some(settings.clone())).await["ok"],
+        true
+    );
+    assert_eq!(history().await["coverage"]["roon_backfill"], "partial");
+    settings["capabilities"] = json!({"roon_history_profile_id":"1122"});
+    assert_eq!(http("/api/settings", Some(settings)).await["ok"], true);
+    assert_eq!(history().await["coverage"]["roon_backfill"], "unavailable");
+    assert_eq!(imported("1122").await["coverage"]["unknown_zone_plays"], 0);
+
+    // Stop during a hung history handshake. Revocation must cancel the read
+    // without waiting for the two-minute refresh deadline.
+    assert_eq!(
+        select("3344").await["structuredContent"]["outcome"],
+        "accepted"
+    );
+    let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(5), socket.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut hello = [0; 38];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_exact(&mut stalled, &mut hello),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&hello[..6], b"ROON\x01\x04");
+    let stopped = http(
+        "/api/settings",
+        Some(json!({"capabilities":{"roon_connection":{
+            "action":"stop","session_id":official["direct"]["session_id"]
+        }}})),
+    )
+    .await;
+    assert_eq!(stopped["ok"], true);
+    assert_eq!(paired.await.unwrap(), None);
+    let eof = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut stalled, &mut hello),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(eof, 0);
+    let stopped = wait("stopped").await;
+    assert_eq!(history().await["coverage"]["roon_backfill"], "unavailable");
+    let cleared =
+        set(json!({"action":"set","setting":"roon_history","enabled":false,"confirm":true})).await;
+    assert_eq!(cleared["structuredContent"]["outcome"], "accepted");
+    assert_eq!(
+        http("/api/settings", None).await["capabilities"]["roon_history_profile_id"],
+        ""
+    );
+    assert_eq!(stopped["connected"], true);
+    let resumed = change("start", &stopped["direct"]["session_id"]).await;
+    assert_eq!(
+        resumed["structuredContent"]["outcome"], "accepted",
+        "{resumed}"
+    );
+    let resumed_peer = peer().await;
+    let live = wait("ready").await;
+    let stop = change("stop", &live["direct"]["session_id"]).await;
+    assert_eq!(
+        stop["structuredContent"]["data"]["state"], "stopped",
+        "{stop}"
+    );
+    assert_eq!(resumed_peer.await.unwrap(), 0);
+    assert!(aggregate.get_zone(zone).await.is_some());
+    roon.stop().await;
+    worker.stop().await;
+    tokio::time::timeout(Duration::from_secs(3), extension)
+        .await
+        .expect("stopping the adapter must close the extension socket")
+        .unwrap()
+        .unwrap();
+    core.assert_no_unhandled_requests().await;
+    core.stop().await;
+    actor.abort();
+}
+
 async fn roon_mcp_app(core: &mock_servers::roon_core::FakeRoonCore) -> TestApp {
     let bus = create_bus();
     let roon = std::sync::Arc::new(RoonAdapter::new_configured(
@@ -3146,6 +4153,7 @@ async fn lms_round_trip_pins_the_action_map_and_the_volume_sign() {
     let expected: &[(&str, Value, &[&str])] = &[
         ("play", Value::Null, &["play"]),
         ("pause", Value::Null, &["pause"]),
+        ("stop", Value::Null, &["stop"]),
         // playpause maps to backend "play_pause", which LMS expresses as a bare
         // "pause" toggle. Mapping it to "play" instead would break the toggle.
         ("playpause", Value::Null, &["pause"]),
@@ -3529,6 +4537,7 @@ use FieldRole::{Consumed, DisplayOnly};
 /// Today's truth, including its defects. `#394` freezes this; it fixes nothing.
 const FIELD_ROLES: &[(&str, FieldRole)] = &[
     ("language", Consumed("hifi_music_details.language")),
+    ("metadata", Consumed("hifi_zone_metadata.metadata")),
     ("code", DisplayOnly("machine-readable refusal classification; select recovery rather than submitting it as a tool argument")),
     // Zone identity closes the loop: every zone-scoped tool takes it.
     (
@@ -3541,7 +4550,7 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
     ),
     (
         "state",
-        DisplayOnly("playback state readout; hifi_control.action is the write path"),
+        DisplayOnly("playback or direct connection state; tools take actions, not state values"),
     ),
     (
         "volume",
@@ -3559,24 +4568,35 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "shuffle",
         DisplayOnly("current shuffle readout; hifi_control shuffle_* actions are the write path"),
     ),
-    (
-        "title",
-        DisplayOnly(
-            "human-readable label for a hifi_search result. #396 added `ref` as the \
-         addressable handle a client actually acts on; title/subtitle remain \
-         display-only — hifi_play's query path still re-searches and takes the first \
-         match, unchanged by this issue. This entry is now historical: it used to be \
-         the only route from 'found it' to 'playing it' before #396 added `ref`.",
-        ),
-    ),
-    (
-        "artist",
-        DisplayOnly("now-playing readout; hifi_play takes a free-text query, not a field"),
-    ),
-    (
-        "album",
-        DisplayOnly("now-playing readout; hifi_play takes a free-text query, not a field"),
-    ),
+    ("title", Consumed("hifi_listening_history.recording")),
+    ("artist", Consumed("hifi_listening_history.artist")),
+    ("album", Consumed("hifi_listening_history.album")),
+    ("recording_id", Consumed("hifi_listening_history.recording")),
+    ("genres", Consumed("each genre in hifi_listening_history.genre")),
+    ("group_by", Consumed("hifi_listening_history.group_by")),
+    ("explicit_feedback", DisplayOnly("separate owner signals, not attributable to individual plays")),
+    ("signal", Consumed("hifi_apple_music.signal")),
+    ("rating", Consumed("hifi_apple_music.rating")),
+    ("recorded_at", DisplayOnly("time of the explicit owner signal")),
+    ("coverage", DisplayOnly("bounds and gaps for the scoped history")),
+    ("retention_days", DisplayOnly("history retention policy")),
+    ("observed_since", DisplayOnly("start of local observation")),
+    ("oldest_play_at", DisplayOnly("earliest available play")),
+    ("newest_play_at", DisplayOnly("latest available play")),
+    ("limited", DisplayOnly("whether coverage has gaps")),
+    ("roon_backfill", DisplayOnly("availability of imported Roon history")),
+    ("unknown_zone_plays", DisplayOnly("plays without zone attribution")),
+    ("matched_plays", DisplayOnly("match count before result limit")),
+    ("truncated", DisplayOnly("whether the result limit omitted rows")),
+    ("plays", DisplayOnly("newest matching observations")),
+    ("started_at", DisplayOnly("play start in Unix seconds")),
+    ("genre_source", DisplayOnly("provenance for genre labels")),
+    ("observed_seconds", DisplayOnly("known listening time, not track duration")),
+    ("completion_pct", DisplayOnly("observed fraction of playback")),
+    ("groups", DisplayOnly("ranked listening summaries")),
+    ("label", DisplayOnly("group identity depends on grouping dimension")),
+    ("play_count", DisplayOnly("matching plays in this group")),
+    ("last_played_at", DisplayOnly("latest play in this group")),
     (
         "subtitle",
         DisplayOnly("search-result label, same display-only role as `title`; see #396"),
@@ -3633,6 +4653,23 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         ),
     ),
     // hifi_status / hifi_hqplayer_status readouts.
+    ("session_id", Consumed("hifi_roon_connection.session_id")),
+    (
+        "direct",
+        DisplayOnly("optional Roon connection grouping, not a connection identifier"),
+    ),
+    (
+        "server",
+        DisplayOnly("Roon server label; only the current session_id can target a change"),
+    ),
+    (
+        "temporary",
+        DisplayOnly("whether the direct connection lasts only for this pending registration"),
+    ),
+    (
+        "writes_enabled",
+        DisplayOnly("effective native write access for this session, distinct from the saved permission"),
+    ),
     (
         "connected",
         DisplayOnly("boolean health readout; nothing takes a connection state as input"),
@@ -3748,14 +4785,7 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "scope",
         DisplayOnly("wrapper for what the call acted on: provider, zone_id, zone_name"),
     ),
-    (
-        "provider",
-        DisplayOnly(
-            "which adapter the call was routed to. A client cannot set it — routing is \
-         derived from the zone id prefix — but it is what makes a capability refusal \
-         checkable rather than a shrug. #398 consumes this concept as data.",
-        ),
-    ),
+    ("provider", Consumed("hifi_listening_history.provider")),
     (
         "observed",
         DisplayOnly("wrapper for state read back after a write"),
@@ -3856,7 +4886,8 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
     ("query", Consumed("hifi_search.query / hifi_play.query")),
     ("source", Consumed("hifi_search.source / hifi_play.source")),
     ("profile", Consumed("hifi_hqplayer_load_profile.profile")),
-    ("setting", Consumed("hifi_hqplayer_set_pipeline.setting")),
+    ("setting", Consumed("hifi_hqplayer_set_pipeline.setting / hifi_admin.setting")),
+    ("enabled", Consumed("hifi_admin.enabled")),
     // -------------------------------------------------------------------------
     // hifi_capabilities (#398). The payload is two sections because capability
     // state is a function of provider, not of zone.
@@ -3881,6 +4912,21 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "capabilities",
         DisplayOnly("wrapper for one provider's capability entries, in vocabulary order"),
     ),
+    (
+        "music_actions",
+        DisplayOnly("per-zone map of registered tool names to their available actions"),
+    ),
+    ("hifi_album", Consumed("hifi_album.action")),
+    ("hifi_artist", Consumed("hifi_artist.action")),
+    ("hifi_control", Consumed("hifi_control.action")),
+    ("hifi_favorites", Consumed("hifi_favorites.action")),
+    ("hifi_library", Consumed("hifi_library.action")),
+    ("hifi_now_playing", Consumed("hifi_now_playing.extended")),
+    ("hifi_play", Consumed("hifi_play.action")),
+    ("hifi_play_ref", Consumed("hifi_play_ref.action")),
+    ("hifi_playlist", Consumed("hifi_playlist.action")),
+    ("hifi_profiles", DisplayOnly("indicates that profile discovery is available for this zone")),
+    ("hifi_queue", Consumed("hifi_queue.action")),
     (
         "capability",
         DisplayOnly(
@@ -3940,14 +4986,20 @@ async fn no_tool_returns_an_unclassified_field() {
         ("hifi_zones", json!({})),
         ("hifi_now_playing", json!({ "zone_id": zone_id.clone() })),
         ("hifi_status", json!({})),
+        ("hifi_admin", json!({"action":"settings_read"})),
         ("hifi_hqplayer_status", json!({})),
         // #398. Driven both ways: the all-zones form is the only call that emits
         // every provider's table, and the single-zone form is the only one that
         // emits `has_volume_control` for a zone the aggregator actually holds.
         ("hifi_capabilities", json!({})),
         ("hifi_capabilities", json!({ "zone_id": zone_id })),
+        (
+            "hifi_zone_metadata",
+            json!({ "zone_id": zone_id, "action": "read" }),
+        ),
     ];
 
+    save_admin_permission(&h.app, true).await;
     let mut returned = std::collections::BTreeSet::new();
     for (tool, args) in structured_calls {
         let result = h.app.call_tool(tool, args).await;
@@ -3963,6 +5015,15 @@ async fn no_tool_returns_an_unclassified_field() {
         if let Some(envelope) = result.get("structuredContent") {
             collect_keys(envelope, &mut returned);
         }
+    }
+
+    let history = history_with_apple_play().await;
+    for args in [
+        json!({"zone_id":"applemusic:owner"}),
+        json!({"zone_id":"applemusic:owner", "group_by":"recording"}),
+    ] {
+        let result = history.call_tool("hifi_listening_history", args).await;
+        collect_keys(&result["structuredContent"], &mut returned);
     }
 
     // Envelope shapes the reads above cannot reach: every refusal variant's
@@ -4073,6 +5134,18 @@ async fn no_tool_returns_an_unclassified_field() {
             random: false,
         })
         .expect("McpHqpOptions must serialize"),
+        &mut returned,
+    );
+    // The disconnected test adapter has no direct session. Include both optional
+    // fields from the shared status type to exercise their roles in discovery.
+    collect_keys(
+        &json!({"direct": unified_hifi_control::app::api::RoonDirectStatus {
+            state: "connected".into(),
+            session_id: Some("session".into()),
+            server: Some("Core".into()),
+            temporary: false,
+            writes_enabled: false,
+        }}),
         &mut returned,
     );
     // #395: hifi_play's success payload. Same reasoning — its success path needs a
@@ -5695,6 +6768,91 @@ async fn populated_payloads_survive_sse_framing() {
 /// change these bytes.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
+async fn music_actions_match_across_http_and_mcp_on_lyrion() {
+    let h = LmsHarness::start().await;
+    let report = capability_payload(
+        &h.app
+            .call_tool("hifi_capabilities", json!({"zone_id":h.zone_id()}))
+            .await,
+    );
+    let actions = &report["zones"][0]["music_actions"];
+    for (tool, action) in [
+        ("hifi_control", "stop"),
+        ("hifi_queue", "jump"),
+        ("hifi_play_ref", "next"),
+        ("hifi_album", "find"),
+        ("hifi_library", "genres"),
+        ("hifi_now_playing", "extended"),
+        ("hifi_playlist", "items"),
+    ] {
+        assert!(
+            actions[tool].as_array().unwrap().contains(&json!(action)),
+            "{actions}"
+        );
+    }
+    assert!(actions.get("hifi_listen_later").is_none());
+    for (domain, mut args) in [
+        ("album", json!({"action":"versions","ref":"album"})),
+        (
+            "artist",
+            json!({"action":"appearances","ref":"artist","profile_id":"listener"}),
+        ),
+        ("library", json!({"action":"tags"})),
+        (
+            "favorites",
+            json!({"action":"add","ref":"track","profile_id":"listener"}),
+        ),
+        (
+            "listen_later",
+            json!({"action":"played","ref":"album","profile_id":"listener"}),
+        ),
+        (
+            "playlist",
+            json!({"action":"preview_smart","name":"Local","profile_id":"listener","focus":{"sources":{"require":["Local"]}}}),
+        ),
+        ("profiles", json!({})),
+    ] {
+        args["zone_id"] = json!(h.zone_id());
+        let result = h
+            .app
+            .call_tool(&format!("hifi_{domain}"), args.clone())
+            .await;
+        let body = h
+            .app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/{domain}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(args.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let http: Value = serde_json::from_slice(
+            &axum::body::to_bytes(body.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(http, result["structuredContent"]);
+        match domain {
+            "profiles" => {
+                assert_eq!(http["outcome"], "ok", "{http}");
+                assert_eq!(http["data"]["profiles"][0]["id"], "server");
+            }
+            "artist" | "favorites" => assert_eq!(http["outcome"], "invalid", "{http}"),
+            _ => assert_eq!(http["outcome"], "unsupported", "{http}"),
+        }
+        assert_eq!(http["tool"], format!("hifi_{domain}"));
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
 async fn populated_zone_payload_keeps_declaration_order_in_the_text() {
     let h = LmsHarness::start().await;
 
@@ -5849,6 +7007,15 @@ async fn hifi_capabilities_reports_three_states_for_every_provider() {
 
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
 
+    // mcp_refs exercises the round trip. Agents must also discover it.
+    for provider in ["roon", "lms"] {
+        assert_eq!(
+            support_of(&capabilities_of(&payload, provider)["play_by_ref"]),
+            "supported",
+            "{provider} search returns playable refs"
+        );
+    }
+
     let providers: Vec<&str> = payload
         .get("providers")
         .and_then(Value::as_array)
@@ -5951,22 +7118,16 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
         "queue_reorder",
         "queue_remove",
         "queue_clear",
+        "queue_transfer",
         "play_next",
         "repeat_mode",
         "shuffle_mode",
-        // multiroom_sync, browse, saved_playlists and favorites are
-        // deliberately absent here: #517 wired LMS sync groups (#513) to
-        // `hifi_zone_group`, and #531 wired browse/saved_playlists/favorites
-        // to `hifi_collections`, so all four are `supported` and are
-        // asserted as such below rather than as not-yet-implemented.
+        "seek",
     ] {
-        let entry = caps
-            .get(capability)
-            .unwrap_or_else(|| panic!("lms/{capability} missing"));
         assert_eq!(
-            support_of(entry),
-            NOT_IMPLEMENTED,
-            "lms/{capability} must read as not-yet-implemented until its issue lands"
+            support_of(&caps[capability]),
+            SUPPORTED,
+            "a DJ must discover lms/{capability} before trying it"
         );
     }
 
@@ -5988,6 +7149,72 @@ async fn lms_never_reports_a_uhc_gap_as_a_provider_limitation() {
             "lms/{capability} is wired to hifi_collections since #531"
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn lms_room_actions_require_distinct_known_rooms_and_destination_guards() {
+    let _settings = SettingsFixture::with_hqplayer(true);
+    let bus = create_bus();
+    let state = build_state_with_bus(bus.clone(), None, None).await;
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    seed_zone(&bus, &state, "lms:abc", "Desk").await;
+    seed_zone(&bus, &state, "lms:xyz", "Study").await;
+    let app = TestApp::with_state(state);
+    let caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":"lms:abc"}))
+            .await,
+    );
+    let actions = caps["zones"][0]["music_actions"]["hifi_queue"]
+        .as_array()
+        .unwrap();
+    for action in ["transfer", "copy", "swap"] {
+        assert!(actions.contains(&json!(action)), "{caps}");
+        let args = json!({
+            "zone_id":"lms:abc", "target_zone_id":"lms:xyz", "action":action,
+            "queue_ref":"target-ref", "queue_revision":"target-revision"
+        });
+        for (field, value) in [
+            ("target_zone_id", json!("lms:abc")),
+            ("target_zone_id", json!("roon:xyz")),
+            ("target_zone_id", Value::Null),
+            ("queue_ref", Value::Null),
+            ("queue_revision", Value::Null),
+            ("offset", json!(0)),
+            ("queue_item_id", json!(1)),
+            ("position", json!(0)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            let result = app.call_tool("hifi_queue", invalid).await;
+            assert_eq!(
+                result["structuredContent"]["outcome"], "invalid",
+                "{result}"
+            );
+        }
+        let mut missing = args.clone();
+        missing["target_zone_id"] = json!("lms:missing");
+        let result = app.call_tool("hifi_queue", missing).await;
+        assert_eq!(
+            result["structuredContent"]["refusal"]["reason"], "unknown_target",
+            "{result}"
+        );
+        let result = app.call_tool("hifi_queue", args).await;
+        assert!(
+            result_text(&result).contains("LMS host not configured"),
+            "{result}"
+        );
+        if action != "transfer" {
+            let other = json!({"zone_id":"musicassistant:a","target_zone_id":"musicassistant:b","action":action});
+            let result = app.call_tool("hifi_queue", other).await;
+            assert_eq!(
+                result["structuredContent"]["outcome"], "invalid",
+                "{result}"
+            );
+        }
+    }
+    task.abort();
 }
 
 /// OpenHome and UPnP volume was ❌ in AGENTS.md and `not_implemented` in #395.
@@ -6100,7 +7327,13 @@ async fn openhome_and_upnp_volume_reports_the_integer_it_actually_sends() {
 #[serial_test::serial(uhc_config_dir)]
 async fn every_supported_capability_reaches_that_providers_own_adapter() {
     let _settings = SettingsFixture::with_hqplayer(true);
-    let app = TestApp::new().await;
+    let bus = create_bus();
+    let state = build_state_with_bus(bus.clone(), None, None).await;
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    seed_zone(&bus, &state, "lms:abc", "Library player").await;
+    seed_zone(&bus, &state, "lms:xyz", "Other player").await;
+    let app = TestApp::with_state(state);
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
 
     // Each adapter's own refusal for an id it does not know. Distinct per
@@ -6187,6 +7420,25 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
                 Some(("hifi_spotify", json!({ "action": "playlists" })))
             }
             "queue_read" => Some(("hifi_queue", json!({ "zone_id": zone_id }))),
+            "queue_jump" | "queue_remove" | "queue_reorder" | "queue_clear"
+                if provider == "lms" =>
+            {
+                let mut args = json!({
+                    "zone_id": zone_id, "action": capability.trim_start_matches("queue_"),
+                    "queue_ref": "unconfigured", "queue_revision": "unconfigured",
+                });
+                match capability {
+                    "queue_jump" => args["queue_item_id"] = json!(1),
+                    "queue_reorder" | "queue_remove" => {
+                        args["queue_item_ids"] = json!([1]);
+                        if capability == "queue_reorder" {
+                            args["placement"] = json!("next");
+                        }
+                    }
+                    _ => {}
+                }
+                Some(("hifi_queue", args))
+            }
             "queue_jump" => Some((
                 "hifi_queue",
                 json!({ "zone_id": zone_id, "action": "jump", "item_id": "item" }),
@@ -6272,10 +7524,12 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
             let text = result_text(&app.call_tool(tool, args).await);
             let expected = if *provider == "musicassistant" && capability == "play_next" {
                 "supports action='play' or action='queue'"
-            } else if matches!(*provider, "spotify" | "musicassistant")
-                && capability == "play_by_ref"
-            {
+            } else if capability == "play_by_ref" {
                 "unknown or expired"
+            } else if *provider == "lms" && capability == "favorites" {
+                "Could not read LMS favorite or radio folder"
+            } else if *provider == "lms" && capability == "radio" {
+                "Could not list LMS radio menus"
             } else if *provider == "roon" && capability == "multiroom_sync" {
                 // The disconnected fake never populates a zone, so
                 // `resolve_roon_output` fails before `set_group_members` ever
@@ -6295,21 +7549,16 @@ async fn every_supported_capability_reaches_that_providers_own_adapter() {
             proved += 1;
         }
     }
-    // The routed Spotify content and mode cells plus Music Assistant's queue
-    // mutations, mode, collections, and zone-group cells add twenty-three probes to the
-    // original provider transport set, plus one more for Music Assistant's
-    // queue_transfer (#507), plus two more for Roon and LMS multiroom_sync,
-    // generalized from the Music Assistant-only original (#517), plus five
-    // for #531's LMS (browse, saved_playlists, favorites) and Roon (browse,
-    // saved_playlists) hifi_collections cells, plus one for Roon's seek (#740) and one for Roon queue reads (#877).
-    // Apple Music's transport/skip/volume
+    // Includes Roon and LMS exact refs, whose successful adapter round trips
+    // are tested in mcp_refs. Apple Music's transport/skip/volume
     // cells remain gated until signed physical companion validation (#465).
     // Asserted exactly, not as a floor: a floor would pass while a cell silently
     // stopped being reported as supported, which is the direction that hides a
     // capability rather than inventing one.
+    task.abort();
     assert_eq!(
-        proved, 57,
-        "{proved} supported cells were proved end to end, expected 57. If a capability was deliberately wired or unwired, change this number in the same commit."
+        proved, 72,
+        "{proved} supported cells exercised, expected 72. Update the count when support changes."
     );
 }
 
@@ -7297,6 +8546,279 @@ async fn hifi_zones_is_ordered_and_stable_across_calls() {
 
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
+async fn listening_history_reads_committed_roon_plays_without_leaking_profile_or_replaying_hints() {
+    use unified_hifi_control::adapters::roon::history::{RoonHistoryPlay, HISTORY_KEY};
+    use unified_hifi_control::bus::runtime::{
+        build_runtime, ProjectionCommit, ProjectionEntry, ProjectionKind, ProjectionPayload,
+        ProjectionSource, ProjectionUpdate,
+    };
+    use unified_hifi_control::bus::{NowPlaying, PlaybackState, Zone};
+    let _settings = SettingsFixture::with_hidden_zones(&["roon:hidden"]);
+    let state = build_state(None).await;
+    // No broadcast subscriber: the authoritative commit alone must be sufficient.
+    let runtime = build_runtime(state.aggregator.clone(), 1, 1);
+    let actor = tokio::spawn(runtime.projection_actor.run());
+    let ingress = runtime.projection_ingress;
+    let app = TestApp::with_state(state);
+    let name = "hifi_listening_history";
+    let projection =
+        |epoch, sequence, instance: Option<&str>, key: &str, payload| ProjectionUpdate {
+            source: ProjectionSource {
+                adapter: "roon".into(),
+                instance: instance.map(str::to_owned),
+                epoch,
+            },
+            sequence,
+            kind: ProjectionKind::Snapshot,
+            caused_by: None,
+            entries: vec![ProjectionEntry {
+                key: key.into(),
+                payload,
+            }],
+        };
+    for (sequence, id, title) in [
+        (1, "roon:room", "Live"),
+        (2, "roon:room", "Live"),
+        (3, "roon:hidden", "Private"),
+    ] {
+        let zone = Zone {
+            zone_id: id.into(),
+            zone_name: id.into(),
+            source: "roon".into(),
+            state: PlaybackState::Playing,
+            now_playing: Some(NowPlaying {
+                title: title.into(),
+                artist: "Artist".into(),
+                album: "Record".into(),
+                image_key: None,
+                metadata: None,
+                seek_position: Some(sequence as f64),
+                duration: None,
+                repeat_mode: None,
+                shuffle: None,
+            }),
+            volume_control: None,
+            is_controllable: true,
+            is_seekable: false,
+            last_updated: 0,
+            is_play_allowed: true,
+            is_pause_allowed: true,
+            is_next_allowed: true,
+            is_previous_allowed: true,
+        };
+        ingress
+            .submit(projection(
+                1,
+                sequence,
+                None,
+                &format!("zone:{id}"),
+                ProjectionPayload::Zone(Box::new(zone)),
+            ))
+            .await
+            .unwrap();
+    }
+    let now = chrono::Utc::now().timestamp() as u64;
+    let export = |title: &str, age| RoonHistoryPlay {
+        started_at: now - age,
+        title: title.into(),
+        artist: "Artist".into(),
+        album: Some("Record".into()),
+        track_id: Some("private-track-ID".into()),
+        completion_pct: Some(85.0),
+        genres: vec!["Jazz".into()],
+    };
+    let history = |epoch, seq, rows: Option<Vec<_>>| {
+        projection(
+            epoch,
+            seq,
+            Some("history"),
+            HISTORY_KEY,
+            ProjectionPayload::RoonHistory(rows.map(Arc::new)),
+        )
+    };
+    let rows = vec![export("Live", 0), export("Past", 3600)];
+    for seq in 1..=2 {
+        ingress
+            .submit(history(1, seq, Some(rows.clone())))
+            .await
+            .unwrap();
+    }
+    let read = app.call_tool(name, json!({"provider":"roon"})).await;
+    let data = &read["structuredContent"]["data"];
+    assert_eq!(data["matched_plays"], 2, "{read}");
+    assert_eq!(data["coverage"]["unknown_zone_plays"], 1);
+    assert_eq!(data["plays"][0]["source"], "aggregator+roon_history");
+    assert_eq!(data["plays"][0]["completion_pct"], 85.0);
+    assert_eq!(data["plays"][1]["started_at"], now - 3600);
+    assert!(data["plays"][1]["zone_id"].is_null());
+    assert!(data["plays"][1]["observed_seconds"].is_null());
+    assert!(!read.to_string().contains("private-track-ID"));
+    for args in [json!({}), json!({"zone_id":"roon:room"})] {
+        let result = app.call_tool(name, args).await;
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["matched_plays"], 1);
+        assert_eq!(data["plays"][0]["source"], "aggregator");
+        assert!(data["plays"][0]["completion_pct"].is_null());
+        assert_eq!(data["coverage"]["unknown_zone_plays"], 0);
+    }
+    let summary = app
+        .call_tool(
+            name,
+            json!({"provider":"roon","genre":"jazz","group_by":"album"}),
+        )
+        .await;
+    assert_eq!(
+        summary["structuredContent"]["data"]["groups"][0]["play_count"],
+        2
+    );
+    ingress.submit(history(2, 1, None)).await.unwrap();
+    assert!(matches!(
+        ingress.submit(history(1, 3, Some(rows))).await.unwrap(),
+        ProjectionCommit::StaleIgnored { .. }
+    ));
+    let revoked = app.call_tool(name, json!({"provider":"roon"})).await;
+    let data = &revoked["structuredContent"]["data"];
+    assert_eq!(data["coverage"]["roon_backfill"], "unavailable");
+    assert_eq!(data["matched_plays"], 1);
+    assert_eq!(data["plays"][0]["title"], "Live");
+    assert!(data["plays"][0]["recording_id"].is_null());
+    drop(ingress);
+    actor.await.unwrap();
+}
+
+async fn history_with_apple_play() -> TestApp {
+    use unified_hifi_control::bus::{BusEvent, NowPlaying, PlaybackState};
+    use unified_hifi_control::mcp::feedback::{
+        FeedbackConfidence, FeedbackRecord, FeedbackSignal, FeedbackSource,
+    };
+
+    let bus = create_bus();
+    let mut state = build_state_with_bus(bus.clone(), None, None).await;
+    state.apple_feedback = Default::default();
+    let aggregator = state.aggregator.clone();
+    let task = tokio::spawn(async move { aggregator.run().await });
+    let owner = "applemusic:owner";
+    seed_zone(&bus, &state, owner, "Owner").await;
+    seed_zone(&bus, &state, "applemusic:other", "Other").await;
+    state
+        .apple_feedback
+        .record(FeedbackRecord {
+            event_id: "internal-event".into(),
+            zone_id: owner.into(),
+            reference: "unverified-ref".into(),
+            signal: FeedbackSignal::Rating,
+            source: FeedbackSource::User,
+            rating: Some(4),
+            reason: Some("private note".into()),
+            explicit: true,
+            confidence: FeedbackConfidence::Explicit,
+            recorded_at: 123,
+        })
+        .await
+        .unwrap();
+    let mut zone = state.aggregator.get_zone(owner).await.unwrap();
+    zone.state = PlaybackState::Playing;
+    zone.now_playing = Some(NowPlaying {
+        title: "Private track".into(),
+        artist: "Private artist".into(),
+        album: "Private album".into(),
+        image_key: None,
+        seek_position: Some(0.0),
+        duration: Some(180.0),
+        metadata: None,
+        repeat_mode: None,
+        shuffle: None,
+    });
+    bus.publish(BusEvent::ZoneDiscovered { zone });
+    for _ in 0..100 {
+        if state.aggregator.get_now_playing(owner).await.is_some() {
+            task.abort();
+            return TestApp::with_state(state);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    task.abort();
+    panic!("Apple Music playback never reached the aggregator")
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn listening_history_is_a_scoped_read_not_a_cross_owner_feed() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = history_with_apple_play().await;
+    let name = "hifi_listening_history";
+    let listed = app.list_tools().await;
+    let tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    let result = app
+        .call_tool(
+            name,
+            json!({"zone_id":"applemusic:owner", "provider":"applemusic"}),
+        )
+        .await;
+    let env = &result["structuredContent"];
+    assert_eq!(env["tool"], name);
+    assert_eq!(env["outcome"], "ok", "{result}");
+    assert_eq!(env["scope"]["zone_id"], "applemusic:owner");
+    assert_eq!(env["data"]["plays"][0]["title"], "Private track");
+    assert_eq!(env["data"]["matched_plays"], 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&result_text(&result)).unwrap(),
+        env["data"]
+    );
+    assert_eq!(
+        env["data"]["explicit_feedback"],
+        json!([{"signal":"rating","rating":4,"recorded_at":123}])
+    );
+    for args in [
+        json!({"zone_id":"applemusic:owner","group_by":"artist"}),
+        json!({"zone_id":"applemusic:owner","recording":"Private track"}),
+    ] {
+        let result = app.call_tool(name, args).await;
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["matched_plays"], 1);
+        assert!(data.get("explicit_feedback").is_none());
+    }
+    for args in [json!({}), json!({"zone_id":"applemusic:other"})] {
+        let result = app.call_tool(name, args).await;
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["plays"], json!([]), "{result}");
+        assert_eq!(data["matched_plays"], 0);
+        assert!(data["coverage"]["newest_play_at"].is_null());
+        assert!(data.get("explicit_feedback").is_none());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn listening_history_invalid_filters_never_expand_the_scope() {
+    let app = TestApp::new().await;
+    for (args, parameter) in [
+        (json!({"provider":"applemusic"}), "zone_id"),
+        (json!({"zone_id":"applemusic:owner:child"}), "zone_id"),
+        (json!({"zone_id":"roon:absent"}), "zone_id"),
+        (json!({"provider":"made-up"}), "provider"),
+        (json!({"zone_id":"roon:x","provider":"lms"}), "provider"),
+        (json!({"timezone":"Not/AZone"}), "timezone"),
+        (json!({"limit":101}), "limit"),
+    ] {
+        let result = app.call_tool("hifi_listening_history", args).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let env = &result["structuredContent"];
+        assert_eq!(env["outcome"], "invalid");
+        assert_eq!(env["refusal"]["parameter"], parameter);
+        assert!(env.get("data").is_none());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
 async fn music_details_is_explicit_read_only_open_world_and_returns_machine_refusals() {
     let app = TestApp::new().await;
     let listed = app.list_tools().await;
@@ -8222,8 +9744,95 @@ async fn shared_collection_contract_unwired_providers_are_explicit() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn roon_queue_transfer_submits_only_valid_pairs_without_claiming_playback() {
+    use mock_servers::roon_core::{default_zone, FakeRoonCore};
+
+    let _settings = SettingsFixture::with_hqplayer(true);
+    let core = FakeRoonCore::start().await;
+    let mut source = default_zone("zone_a", "Front Family Room");
+    source["state"] = json!("playing");
+    source["now_playing"] = json!({
+        "length": 180,
+        "one_line": {"line1": "Queue track"},
+        "two_line": {"line1": "Queue track", "line2": "Artist"},
+        "three_line": {"line1": "Queue track", "line2": "Artist", "line3": "Album"}
+    });
+    core.set_zones(vec![source, default_zone("zone_b", "hqp")])
+        .await;
+    let app = roon_mcp_app(&core).await;
+    let transfer = json!({
+        "action": "transfer", "zone_id": "roon:zone_a", "target_zone_id": "roon:zone_b"
+    });
+    for (field, value) in [
+        ("zone_id", json!("roon:")),
+        ("zone_id", json!("zone_a")),
+        ("zone_id", json!("musicassistant:a")),
+        ("action", json!("copy")),
+        ("action", json!("swap")),
+        ("target_zone_id", Value::Null),
+        ("target_zone_id", json!("roon: ")),
+        ("target_zone_id", json!("roon:zone_a")),
+        ("target_zone_id", json!("zone_b")),
+        ("target_zone_id", json!("hqplayer:hqp")),
+        ("target_zone_id", json!("musicassistant:b")),
+        ("offset", json!(0)),
+        ("limit", json!(1)),
+        ("item_id", json!("42")),
+        ("position", json!(0)),
+        ("queue_ref", json!("ref")),
+        ("queue_revision", json!("revision")),
+        ("queue_item_id", json!(42)),
+        ("queue_item_ids", json!([42])),
+        ("placement", json!("end")),
+        ("anchor_item_id", json!(42)),
+    ] {
+        let mut args = transfer.clone();
+        args[field] = value;
+        let result = app.call_tool("hifi_queue", args).await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], "invalid",
+            "{result}"
+        );
+        assert_eq!(result["isError"], true, "{result}");
+    }
+
+    let mut missing = transfer.clone();
+    missing["target_zone_id"] = json!("roon:missing");
+    let failed = app.call_tool("hifi_queue", missing).await;
+    assert_eq!(failed["structuredContent"]["outcome"], "error", "{failed}");
+    assert_eq!(failed["isError"], true);
+
+    let result = app.call_tool("hifi_queue", transfer).await;
+    let envelope = &result["structuredContent"];
+    assert_eq!(envelope["outcome"], "accepted", "{result}");
+    assert_eq!(envelope["operation"], "queue_transfer");
+    assert_eq!(envelope["params"]["target_zone_id"], "roon:zone_b");
+    assert_eq!(
+        envelope["data"],
+        json!({"zone_id": "roon:zone_a", "target_zone_id": "roon:zone_b"})
+    );
+
+    // A subsequent round trip lets the Core record the asynchronous send.
+    let read = app
+        .call_tool("hifi_queue", json!({"zone_id": "roon:zone_b"}))
+        .await;
+    assert_eq!(read["structuredContent"]["outcome"], "ok", "{read}");
+    let requests = core
+        .requests_named("com.roonlabs.transport:2/transfer_zone")
+        .await;
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0].body,
+        json!({"from_zone_or_output_id": "zone_a", "to_zone_or_output_id": "zone_b"})
+    );
+    core.assert_no_unhandled_requests().await;
+    core.stop().await;
+}
+
 /// #877: a real Roon queue subscription reaches the existing MCP envelope
-/// through the library registry, and discovery advertises read-only support.
+/// through the library registry. Transfer does not enable standard item edits.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
 async fn roon_queue_read_routes_through_mcp_and_reports_truthful_capabilities() {
@@ -8256,18 +9865,16 @@ async fn roon_queue_read_routes_through_mcp_and_reports_truthful_capabilities() 
     let payload = capability_payload(&app.call_tool("hifi_capabilities", json!({})).await);
     let caps = capabilities_of(&payload, "roon");
     assert_eq!(support_of(&caps["queue_read"]), SUPPORTED);
+    assert_eq!(support_of(&caps["queue_transfer"]), SUPPORTED);
     assert_eq!(support_of(&caps["queue_jump"]), NOT_IMPLEMENTED);
-    for action in ["jump", "reorder", "remove", "clear", "transfer"] {
+    for action in ["jump", "reorder", "remove", "clear"] {
         let result = app
             .call_tool(
                 "hifi_queue",
                 json!({"zone_id": "roon:zone_fake_1", "action": action, "item_id": "42"}),
             )
             .await;
-        assert_ne!(
-            result["structuredContent"]["outcome"], "ok",
-            "{action}: {result}"
-        );
+        assert_eq!(result["isError"], true, "{action}: {result}");
     }
     core.assert_no_unhandled_requests().await;
 }

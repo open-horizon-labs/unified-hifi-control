@@ -1113,7 +1113,8 @@ mod tests {
     }
 
     #[test]
-    fn attention_selects_off_center_subject_without_stretching() {
+    #[ignore = "requires the vips executable; run by attention-crop.yml"]
+    fn vips_attention_selects_off_center_subject_without_stretching() {
         let source = off_center_subject();
         let attention = attention_cover(&source, 100, 100)
             .expect("install vips to exercise actual attention")
@@ -1178,7 +1179,8 @@ mod tests {
     }
 
     #[test]
-    fn attention_supports_tall_viewports_and_portrait_sources_without_stretching() {
+    #[ignore = "requires the vips executable; run by attention-crop.yml"]
+    fn vips_attention_supports_tall_viewports_and_portrait_sources_without_stretching() {
         for source in [off_center_subject(), off_center_subject().rotate90()] {
             let composed = attention_cover(&source, 90, 160)
                 .expect("actual portrait attention crop")

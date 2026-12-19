@@ -275,6 +275,8 @@ mod server {
         // Construct the one state owner before any adapter can publish. Its bus subscription still
         // starts below, before adapters start, so broadcast zone events cannot race startup.
         let zone_aggregator = Arc::new(aggregator::ZoneAggregator::new(bus.clone()));
+        zone_aggregator
+            .set_roon_native_writes(app_settings.capabilities.roon_native_writes_enabled());
 
         // The reliable lanes deliberately commit *into* the aggregator; they retain no competing
         // projection store.  Start the actor after the aggregator's bus subscription is ready and
@@ -299,6 +301,21 @@ mod server {
             knob_store.clone(),
             Some(roon_runtime_bridge),
         ));
+
+        // An invalid or unavailable optional native connection must not prevent
+        // the regular extension from starting.
+        match adapters::roon::supplemental::NativeConfig::from_owner() {
+            Ok(pin) => {
+                let enabled = app_settings
+                    .capabilities
+                    .roon_direct
+                    .unwrap_or(pin.is_some());
+                if let Some(worker) = roon.server_supplemental_worker(pin, enabled) {
+                    coord.register_companion("roon", worker).await;
+                }
+            }
+            Err(error) => tracing::warn!(%error, "Native Roon adapter disabled"),
+        }
 
         // HQPlayer instance manager (multi-instance support, no settings toggle)
         let hqp_instances = Arc::new(adapters::hqplayer::HqpInstanceManager::new_with_runtime(
@@ -457,6 +474,9 @@ mod server {
         tracing::info!("ZoneAggregator started");
         tokio::spawn(projection_actor.run());
         tracing::info!("Reliable projection runtime started");
+        reliable_commands
+            .set_roon_history_profile(app_settings.capabilities.roon_history_profile())
+            .await;
 
         // Build the complete lifecycle list. Provider adapters are registered
         // with the API registry below, but the coordinator owns their start
@@ -1134,6 +1154,13 @@ mod server {
             // /roon/image and /now_playing/image but resolves an opaque ref
             // minted by hifi_collections instead of a live zone's own state.
             .route("/api/collections/image", get(api::collections_image_handler))
+            .route("/api/album", post(api::browse::album_handler))
+            .route("/api/artist", post(api::browse::artist_handler))
+            .route("/api/library", post(api::browse::library_handler))
+            .route("/api/favorites", post(api::browse::favorites_handler))
+            .route("/api/listen_later", post(api::browse::listen_later_handler))
+            .route("/api/playlist", post(api::browse::playlist_handler))
+            .route("/api/profiles", post(api::browse::profiles_handler))
             .route("/api/queue", post(api::browse::queue_handler))
             .route("/api/play_ref", post(api::browse::play_ref_handler))
             .route("/api/search", post(api::browse::search_handler))
@@ -1143,6 +1170,8 @@ mod server {
             .route("/api/zones/visibility", post(api::zone_visibility_post))
             .route("/api/zones/order", post(api::zone_order_post))
             .route("/api/zones/name", post(api::zone_name_post))
+            .route("/api/zones/{zone_id}/metadata", get(api::zone_metadata::get_handler))
+            .route("/api/zones/{zone_id}/metadata", put(api::zone_metadata::put_handler))
             // Controller shortcuts: pins from the Library, per-controller maps, and button input.
             .route("/api/shortcuts", get(api::shortcuts::list_handler))
             .route("/api/shortcuts", post(api::shortcuts::pin_handler))

@@ -248,7 +248,21 @@ pub(crate) async fn dispatch_hqplayer_action_via(
         return Err(HqpDispatchError::NotFound(message));
     };
 
-    let command = hqp_command_from_published_zone(&zone, action, value)?;
+    dispatch_hqplayer_zone_action(aggregator, gateway, &zone, instance, action, value).await
+}
+
+/// Check the same published gain stage that the caller presented to the user.
+/// Ordinary controls use the effective room; the phone's explicit HQPlayer
+/// controls use its native observation, not a linked amplifier's dB range.
+pub(crate) async fn dispatch_hqplayer_zone_action(
+    aggregator: &ZoneAggregator,
+    gateway: Option<&CommandGateway>,
+    zone: &crate::bus::Zone,
+    instance: &str,
+    action: &str,
+    value: Option<f64>,
+) -> Result<(), HqpDispatchError> {
+    let command = hqp_command_from_published_zone(zone, action, value)?;
     dispatch_hqplayer_runtime_command_via(
         aggregator,
         gateway,

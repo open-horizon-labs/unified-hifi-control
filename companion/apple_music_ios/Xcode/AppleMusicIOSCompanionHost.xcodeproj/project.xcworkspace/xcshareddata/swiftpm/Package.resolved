@@ -1,0 +1,15 @@
+{
+  "originHash" : "4164edadcf8727cacf6fcb70e1b214f3c09111e760c41d004e3a3c1d9bb3d715",
+  "pins" : [
+    {
+      "identity" : "litert-lm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/google-ai-edge/LiteRT-LM.git",
+      "state" : {
+        "revision" : "a38b9962f8f24a65b23d2d870770e43d7da2c8f6",
+        "version" : "0.21.0"
+      }
+    }
+  ],
+  "version" : 3
+}

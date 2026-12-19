@@ -21,9 +21,23 @@ pub struct AppStatus {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RoonStatus {
+    /// The official extension, independent of a temporary direct session.
     pub connected: bool,
     pub core_name: Option<String>,
     pub core_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<RoonDirectStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoonDirectStatus {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    pub temporary: bool,
+    pub writes_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -216,9 +230,49 @@ pub struct AdapterSettings {
     pub mqtt: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoonConnectionCommand {
+    pub action: String,
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilitySettings {
+    /// Server MCP may manage switches only after a separate Settings opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_admin: Option<bool>,
+    /// Only an explicit choice overrides legacy server configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_direct: Option<bool>,
+    /// Absent in a settings update means leave the owner's choice unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_native_writes: Option<bool>,
+    /// Omit to preserve consent; an empty string explicitly stops importing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_history_profile_id: Option<String>,
+    /// One request for the displayed registration, never a saved preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roon_connection: Option<RoonConnectionCommand>,
+}
+
+impl CapabilitySettings {
+    pub fn roon_history_profile(&self) -> Option<&str> {
+        self.roon_history_profile_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn roon_native_writes_enabled(&self) -> bool {
+        self.roon_native_writes.unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub adapters: AdapterSettings,
+    #[serde(default)]
+    pub capabilities: CapabilitySettings,
     #[serde(default)]
     pub hide_knobs_page: bool,
     #[serde(default)]
@@ -946,7 +1000,7 @@ pub struct CollectionsRequest {
     pub offset: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct QueueRequest {
     pub zone_id: String,
     pub action: String,
@@ -956,6 +1010,13 @@ pub struct QueueRequest {
     pub position: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_zone_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Both fields come from the destination read, only after confirmation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -973,8 +1034,7 @@ pub async fn fetch_collections(
     post_json("/api/collections", req).await
 }
 
-/// `POST /api/queue`, for actions this UI drives without reading the queue
-/// contents back (transfer). The response body is ignored beyond outcome.
+/// `POST /api/queue` for destination reads and queue handoffs.
 pub async fn post_queue_action(req: &QueueRequest) -> Result<Envelope<serde_json::Value>, String> {
     post_json("/api/queue", req).await
 }
@@ -2469,6 +2529,34 @@ async fn response_error(resp: web_sys::Response) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn post_json_no_response<T: Serialize>(_url: &str, _body: &T) -> Result<(), String> {
     Err("post_json_no_response is only available in browser".to_string())
+}
+
+#[cfg(test)]
+mod roon_connection_tests {
+    use super::{CapabilitySettings, RoonStatus};
+    use serde_json::json;
+
+    #[test]
+    fn an_explicit_session_command_cannot_include_a_server_override() {
+        assert!(serde_json::from_value::<CapabilitySettings>(json!({
+            "roon_connection": {
+                "action": "use_while_waiting", "session_id": "pending", "server": "other"
+            }
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn older_roon_responses_do_not_imply_permission_or_a_session() {
+        let status: RoonStatus = serde_json::from_value(json!({"connected": true})).unwrap();
+        assert!(status.direct.is_none());
+        let settings: CapabilitySettings =
+            serde_json::from_value(json!({"roon_native_writes": true})).unwrap();
+        assert_eq!(
+            serde_json::to_value(settings).unwrap(),
+            json!({"roon_native_writes": true})
+        );
+    }
 }
 
 #[cfg(test)]

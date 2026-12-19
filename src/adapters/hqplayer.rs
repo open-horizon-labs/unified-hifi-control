@@ -2706,7 +2706,13 @@ impl HqpAdapter {
     const MIN_PUBLISHED_VOLUME_STEP_DB: f64 = 0.5;
 
     pub fn new(bus: SharedBus) -> Self {
-        Self::new_with_managed_lifecycle_sink(bus, None)
+        // Only the legacy standalone adapter owns the single-object file. The manager
+        // loads its own named configurations (including migration of the legacy format).
+        // Preloading it in every new managed adapter would forward the old credentials
+        // to an unrelated host when that instance supplies no credentials of its own.
+        let adapter = Self::new_with_managed_lifecycle_sink(bus, None);
+        adapter.load_config_sync();
+        adapter
     }
 
     fn new_with_managed_lifecycle_sink(
@@ -2733,7 +2739,7 @@ impl HqpAdapter {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to create HQPlayer profile HTTP client");
-        let adapter = Self {
+        Self {
             state: Arc::new(RwLock::new(HqpAdapterState::default())),
             connection: Arc::new(Mutex::new(None)),
             operation_lock: Arc::new(Mutex::new(())),
@@ -2752,10 +2758,7 @@ impl HqpAdapter {
             )),
             config_persister: Arc::new(RwLock::new(None)),
             pre_write_gate: std::sync::Mutex::new(None),
-        };
-        // Load saved config synchronously at startup
-        adapter.load_config_sync();
-        adapter
+        }
     }
 
     fn disable_legacy_zone_events(&self) {
@@ -8917,7 +8920,9 @@ impl HqpAdapter {
         if self.is_desktop().await {
             return Err(anyhow!("Configuration profiles require HQPlayer Embedded."));
         }
-        if profile_value.is_empty() || profile_value.to_lowercase() == "default" {
+        // The unnamed base is [default]. A saved configuration named Default
+        // is a real entry; the fresh form inventory below must authorize it.
+        if profile_value.is_empty() || profile_value.eq_ignore_ascii_case("[default]") {
             return Err(anyhow!("Profile value is required"));
         }
 

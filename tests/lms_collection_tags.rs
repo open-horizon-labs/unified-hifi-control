@@ -17,8 +17,8 @@
 //!
 //! `favorites items` is the same rule wearing different clothes: it omits `url`
 //! unless the request asks `want_url:1`, and a favorite has no other playback
-//! handle, so the `url` guard in `list_favorites` discarded every row and the
-//! Favorites and Radio tabs came back empty too.
+//! handle, so playable rows disappear without that flag. Folder rows remain
+//! navigable without exposing a playback handle.
 //!
 //! # Why the replay server is tag-aware
 //!
@@ -342,7 +342,7 @@ async fn playlist_tracks_keep_their_artist_subtitle() {
 }
 
 // =============================================================================
-// Favorites (and the Radio tab, which is the same query)
+// Favorites
 // =============================================================================
 
 async fn favorites(adapter: &LmsAdapter) -> Value {
@@ -368,14 +368,19 @@ async fn favorites_arrive_with_a_playback_url() {
     assert!(
         !items.is_empty(),
         "the Favorites level came back empty; LMS omits `url` unless the request \
-         asks `want_url:1`, and `list_favorites` drops any row without one"
+         asks `want_url:1`"
     );
-    for item in &items {
+    let playable = items
+        .iter()
+        .filter(|item| item["kind"] == "favorite")
+        .collect::<Vec<_>>();
+    assert_eq!(playable.len(), 3, "{items:?}");
+    for item in playable {
         assert!(
             item.get("url")
                 .and_then(Value::as_str)
                 .is_some_and(|u| !u.is_empty()),
-            "favorite row has no playback url, so nothing can play it: {item}"
+            "favorite row has no internal playback identity: {item}"
         );
     }
     server.stop();
@@ -402,22 +407,19 @@ async fn favorites_query_asks_for_the_url() {
     server.stop();
 }
 
-/// A folder-shaped favorite (`hasitems: 1`) has no url of its own. It is
-/// deliberately not browsable in this slice, so it must be dropped rather than
-/// listed as a dead end -- the recorded fixture contains one.
+/// A folder-shaped favorite has a continuation without a playback handle.
 #[tokio::test]
-async fn folder_shaped_favorites_are_not_listed_as_dead_ends() {
+async fn folder_shaped_favorites_are_browsable_not_playable() {
     let server = TagReplayServer::start().await;
     let adapter = adapter_for(server.addr()).await;
 
     let items = rows(&favorites(&adapter).await);
 
-    assert!(
-        !items.iter().any(|i| i
-            .get("title")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t == "Test Folder")),
-        "a folder favorite was listed with no url and no way in: {items:?}"
-    );
+    let folder = items
+        .iter()
+        .find(|item| item["title"] == "Test Folder")
+        .expect("recorded folder should be listed");
+    assert_eq!(folder["path"], "favorites:folder");
+    assert!(folder.get("url").is_none(), "{folder}");
     server.stop();
 }
