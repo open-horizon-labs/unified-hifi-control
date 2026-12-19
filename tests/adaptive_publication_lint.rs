@@ -1441,8 +1441,7 @@ fn lint_the_sse_projection_does_not_mention_the_publication_layer() {
     assert!(
         references.is_empty(),
         "src/api/mod.rs references {references:?}. Any HTTP or SSE exposure of the producer \
-         document needs explicit API approval and an `api-change-approved` label that must \
-         never be self-applied."
+         document needs explicit user approval before applying `api-change-approved` to the PR."
     );
 }
 
@@ -1494,8 +1493,7 @@ fn lint_publication_layer_adds_no_routes() {
         assert!(
             !routes.contains(forbidden),
             "tests/fixtures/api_routes.txt contains `{forbidden}`: #324 adds no routes. \
-             Any HTTP/SSE exposure needs explicit approval, and `api-change-approved` must \
-             never be self-applied."
+             Get explicit user approval for HTTP/SSE exposure before applying `api-change-approved`."
         );
     }
 }

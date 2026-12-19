@@ -4,9 +4,9 @@
 //! The golden file at tests/fixtures/api_routes.txt is the source of truth.
 //!
 //! If this test fails:
-//! 1. Review the route changes carefully
-//! 2. Update api_routes.txt if the change is intentional
-//! 3. Add 'api-change-approved' label to PR
+//! 1. Review the route changes and get explicit user approval.
+//! 2. Update api_routes.txt for the approved changes.
+//! 3. Apply 'api-change-approved' to the matching PR on the user's behalf.
 //!
 //! Run with: cargo test --test api_contract
 
@@ -169,9 +169,11 @@ fn api_routes_match_contract() {
         }
 
         msg.push_str("To fix:\n");
-        msg.push_str("1. If intentional: update tests/fixtures/api_routes.txt\n");
-        msg.push_str("2. Add 'api-change-approved' label to PR\n");
-        msg.push_str("3. Get explicit approval for API changes\n");
+        msg.push_str(
+            "1. Revert unintended changes or get explicit user approval for the API changes.\n",
+        );
+        msg.push_str("2. Update tests/fixtures/api_routes.txt for the approved changes.\n");
+        msg.push_str("3. Apply 'api-change-approved' to the matching PR on the user's behalf.\n");
 
         panic!("{}", msg);
     }

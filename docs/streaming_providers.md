@@ -71,9 +71,9 @@ the streaming source merely because that source is playing there.
   playback through UHC's MCP/AI path without that approval.
 - Keep authentication, availability, device restrictions, and provider-specific
   actions explicit in the adapter's state and capability report.
-- A new OAuth callback or bridge HTTP endpoint is an API contract change.  It
-  needs a specified contract and the user-applied `api-change-approved` label
-  before implementation.
+- A new OAuth callback or bridge HTTP endpoint is an API contract change.
+  Specify the contract and get explicit user approval before implementation.
+  The agent can then apply `api-change-approved` to the matching PR.
 
 ## Primary references
 
