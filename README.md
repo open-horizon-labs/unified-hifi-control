@@ -308,7 +308,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 
 In **Settings → Capabilities**, turn on **Allow agents to manage settings via MCP**.
 It defaults to off. This lets **every client with access to this server's MCP endpoint**
-change adapters and both Roon permissions, including native library writes. Use it only
+change adapters and both Roon permissions, including permission to edit your library. Use it only
 on a trusted network. Turning it off blocks further admin calls without undoing prior changes.
 
 1. Call `hifi_admin` with `{"action":"settings_read"}` to list the switches and their saved values.
@@ -330,11 +330,22 @@ For example, use `hifi_profiles` to select a listener. Pass `{"zone_id":"roon:of
 
 In Roon, enable **Unified Hi-Fi Control** under **Settings → Extensions**. UHC uses the official extension for playback, volume, seek, repeat, shuffle, auto radio, ordinary queue reads and transfers, and standard search and browse. A failed command is never replayed on the other connection.
 
-For profiles, Favorites, Listen Later, catalog details and guarded queue edits, turn on **Allow direct Roon connection** in UHC Settings. This optional, unofficial connection uses the paired server without an IP address. **Allow native Roon writes** separately permits direct changes such as editing Favorites. Both permissions default off. Existing installations can still pin `UHC_ROON_NATIVE_CORE_ID` and `UHC_ROON_NATIVE_HOST` (LAN IP, TCP 9332); supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits) for non-UUID IDs. A pin enables direct access unless Settings explicitly disables it.
+#### Which Roon permissions do I need?
+
+For normal playback, volume and queue transfers, the official extension is enough. Both Roon switches in **Settings → Capabilities** default to off.
+
+- **Allow direct Roon connection** lets you browse profiles, Favorites, Listen Later and catalog details on your paired Roon Server. This unofficial connection is read-only unless you also allow edits. You don't need to enter an IP address.
+- **Allow edits through the direct Roon connection** (`roon_native_writes`) lets apps and agents with access to UHC change Roon itself. For example, they can mark a track as a Favorite, add an album to your library, mark a Listen Later album as played, edit a playlist or remove tracks from a room's queue. This is a standing permission, not approval for a single change. Turning it off blocks future direct edits without undoing earlier ones.
+
+If you only want to see what's in Roon, leave edits off. If you also enable [MCP administration](#manage-adapters-through-mcp-alpha), any MCP client can turn edits back on. Neither Roon switch imports [past plays](#optional-roon-profile-backfill).
+
+Existing installations can still pin `UHC_ROON_NATIVE_CORE_ID` and `UHC_ROON_NATIVE_HOST` (LAN IP, TCP 9332); supply `UHC_ROON_NATIVE_BROKER_ID` (32 hex digits) for non-UUID IDs. A pin enables direct access unless Settings explicitly disables it.
 
 Before approval, **Use direct while waiting** permits playback for this registration only, not library edits. Approval hands the rooms to the extension. **Stop direct connection** leaves the extension running.
 
 For automation, read `GET /roon/status` (`direct`) or `hifi_status` (`roon.direct`). Use `hifi_roon_connection` with `{"action":"status"}` first. Pass the returned `session_id` with `use_while_waiting` (only at the listener's request), `stop`, or `start` (resume a stopped paired connection). The same command goes in `POST /api/settings` as `{"capabilities":{"roon_connection":{"action":"stop","session_id":"…"}}}`. Commands never save preferences. To change permission, use `hifi_admin` after opt-in or update `capabilities.roon_direct` or `capabilities.roon_native_writes` in the full settings document.
+
+#### Queue transfers and edits
 
 The standard Roon extension can read up to 50 queue items and move playback, including the queue, between rooms. Pause the destination first. In the Library room picker, choose **Transfer**, or use `hifi_queue` with `{"action":"transfer","zone_id":"roon:office","target_zone_id":"roon:kitchen"}`. Replace both IDs with distinct zones from `hifi_zones`. An accepted transfer is not confirmation: check both rooms with `hifi_now_playing`. Do not retry a timed-out transfer blindly.
 
@@ -362,7 +373,15 @@ Whole-home queries omit hidden zones and Apple Music. Specify the exact Apple Mu
 
 #### Optional Roon profile backfill
 
-The regular Roon extension supplies live plays. Historical plays require a separate, unofficial read-only client, disabled by default. Enabling it makes the chosen profile's history available to local MCP clients. The export doesn't identify rooms: use `{"provider":"roon"}` **without** `zone_id` to include it. Unmatched profile plays have `zone_id: null`. Provider completion, where available, is not a rating. A read may omit unresolved tracks.
+The official extension supplies live plays. To include earlier plays from one Roon profile, UHC needs a separate, read-only Node.js exporter. The QNAP package doesn't include or configure it. A **Direct connection ready** message confirms access to Roon, not a history import. Leave edit permission off for this setup.
+
+Call `hifi_listening_history` with `{"provider":"roon"}` **without** `zone_id`. Check `coverage.roon_backfill`:
+
+- `unavailable`: UHC has no usable import. The exporter may be off, still loading, disconnected or failing. This does **not** mean the profile has no plays.
+- `partial`: UHC received an export, which can be empty or omit unresolved tracks.
+- `excluded`: the query leaves out profile history, for example because it names a room.
+
+Enabling the exporter makes the selected profile's history available to local MCP clients. Roon doesn't identify rooms in this export, so unmatched plays have `zone_id: null`. Completion, where available, is not a rating.
 
 1. On the bridge host, install Node.js 18 or newer and build [this revision of `roon-internal-api`](https://github.com/arthursoares/roon-api-reverse-engineering/tree/8311e7068ed2a5e2fe0ac71b3dd0b3b32b3c6ef9/roon-internal-api) with `npm install && npm run build` in that directory. Use a trusted installation; UHC runs its code with the bridge's permissions.
 2. Set `UHC_ROON_HISTORY_CORE_ID` to the paired extension Core ID, `UHC_ROON_HISTORY_HOST` to its private or loopback IP and `UHC_ROON_HISTORY_BROKER_ID` to its 32-hex-digit server broker ID. Verify all three refer to the same Core. Set `UHC_ROON_HISTORY_PROFILE_ID` to the owner's raw profile Sooid in hex, not a display name.

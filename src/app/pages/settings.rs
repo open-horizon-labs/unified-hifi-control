@@ -452,6 +452,8 @@ fn persist_settings_then_reload(requested: impl serde::Serialize + 'static) {
     });
 }
 
+const ROON_EDITS_LABEL: &str = "Allow edits through the direct Roon connection";
+
 #[component]
 fn FeatureToggle(
     label: &'static str,
@@ -482,7 +484,7 @@ fn FeatureToggle(
                 "Enable MQTT/Home Assistant" => "adapters.mqtt",
                 "Show Controllers page" => "hide_knobs_page",
                 "Allow direct Roon connection" => "capabilities.roon_direct",
-                "Allow native Roon writes" => "capabilities.roon_native_writes",
+                ROON_EDITS_LABEL => "capabilities.roon_native_writes",
                 "Allow agents to manage settings via MCP" => "capabilities.mcp_admin",
                 _ => "",
             },
@@ -598,7 +600,7 @@ fn ServerCapabilities(
                     div { class: "min-w-0",
                         p { class: "font-medium", "Allow direct Roon connection" }
                         p { class: "text-secondary text-sm",
-                            "Let UHC connect directly to your paired Roon Server for actions the extension doesn’t support. This connection uses an unofficial interface."
+                            "Browse profiles, Favorites and Listen Later on your paired Roon Server. This unofficial connection works without edit permission. It doesn’t import past plays."
                         }
                         if enabled && direct_allowed {
                             if let Some(direct) = direct {
@@ -621,9 +623,9 @@ fn ServerCapabilities(
                                         " This session allows playback only and ends when you approve the extension."
                                     } else if direct.state == "ready" {
                                         if direct.writes_enabled {
-                                            " Library edits are enabled."
+                                            " Edits allowed."
                                         } else {
-                                            " Library edits are off."
+                                            " Read-only."
                                         }
                                     }
                                 }
@@ -650,7 +652,7 @@ fn ServerCapabilities(
 
                 div { class: "border-t border-default pt-5 flex items-start gap-4",
                     FeatureToggle {
-                        label: "Allow native Roon writes",
+                        label: ROON_EDITS_LABEL,
                         enabled: writes_allowed,
                         disabled,
                         onclick: move |_| {
@@ -659,9 +661,12 @@ fn ServerCapabilities(
                         }
                     }
                     div {
-                        p { class: "font-medium", "Allow native Roon writes" }
+                        p { class: "font-medium", "{ROON_EDITS_LABEL}" }
                         p { class: "text-secondary text-sm",
-                            "Let authorized controllers edit your library and queue over the paired direct connection. This permission never applies while waiting for approval."
+                            "Turn this on to let apps and agents change Favorites and Listen Later, add albums to your library, edit playlists and remove tracks from the queue. These changes appear in Roon."
+                        }
+                        p { class: "mt-1 text-secondary text-sm",
+                            "Leave this off for browsing and normal playback. Edits require an approved Roon extension."
                         }
                     }
                 }
@@ -679,7 +684,7 @@ fn ServerCapabilities(
                     div {
                         p { class: "font-medium", "Allow agents to manage settings via MCP (alpha)" }
                         p { class: "text-secondary text-sm",
-                            "Any client with MCP access can turn adapters on or off and change both Roon permissions, including library writes. Enable only on a trusted network."
+                            "Any MCP client can turn adapters on or off and enable direct Roon access and edits for all clients. Enable only on a trusted network."
                         }
                     }
                 }
