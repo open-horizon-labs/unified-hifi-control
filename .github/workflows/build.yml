@@ -2615,6 +2615,23 @@ jobs:
     secrets:
       AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
 
+  publish-ha-addon:
+    name: Publish Home Assistant add-on
+    needs: [plan, upload-release, docker-manifest]
+    # Same `!cancelled()` reason as publish-aur. Stable releases only: the
+    # add-on must never offer a beta or rc to Home Assistant users.
+    if: |
+      !cancelled() &&
+      needs.plan.outputs.is_release == 'true' &&
+      needs.plan.outputs.is_beta != 'true' &&
+      needs.upload-release.result == 'success' &&
+      needs.docker-manifest.result == 'success'
+    uses: ./.github/workflows/publish-ha-addon.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+    secrets:
+      HA_ADDON_DEPLOY_KEY: ${{ secrets.HA_ADDON_DEPLOY_KEY }}
+
   # =============================================================================
   # Build Summary
   # =============================================================================
