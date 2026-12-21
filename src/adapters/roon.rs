@@ -4092,6 +4092,11 @@ impl RoonAdapter {
         Ok(Some(items.items))
     }
 
+    /// Browse `item` once. Browsing a `hint: action` row invokes it, and a
+    /// real Core may then answer `action: "list"` (observed live: a track's
+    /// "Queue" row queued the track and replied with a list), so only an
+    /// `action_list` row answering with a list means a menu opened and
+    /// nothing was invoked. Never resend either way.
     async fn invoke_leaf(&self, session: &str, zone: &str, item: &BrowseItem) -> Result<()> {
         let key = item.item_key.as_deref().context("Action has no item_key")?;
         let reply = self
@@ -4103,7 +4108,8 @@ impl RoonAdapter {
             })
             .await?;
         anyhow::ensure!(
-            !matches!(reply.action, BrowseAction::List),
+            matches!(item.hint, Some(ItemHint::Action))
+                || !matches!(reply.action, BrowseAction::List),
             "Roon returned another menu after the action."
         );
         Ok(())

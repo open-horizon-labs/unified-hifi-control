@@ -1103,6 +1103,36 @@ async fn queue_and_radio_invoke_different_actions_than_play() {
 }
 
 #[tokio::test]
+async fn an_invoked_action_answered_with_a_list_still_succeeds_once() {
+    // A real Core queued the track and answered the "Queue" row with
+    // `action: "list"`; reporting that as a failure made the DJ tell the
+    // listener nothing was queued while the track sat in the queue.
+    let core = FakeRoonCore::start().await;
+    core.answer_invoked_actions_with_list().await;
+    let adapter = connected(&core).await;
+
+    let queued = adapter
+        .search_and_play(
+            "kind of blue",
+            "roon:zone_fake_1",
+            SearchSource::Library,
+            PlayAction::Queue,
+        )
+        .await
+        .expect("the Core invoked Queue; a list reply is not a refusal");
+    assert_eq!(queued, "Queue: Kind of Blue");
+
+    let invoked = core.browsed_titles().await;
+    assert_eq!(
+        invoked.iter().filter(|title| *title == "Queue").count(),
+        1,
+        "Queue must be sent exactly once: {invoked:?}"
+    );
+
+    core.stop().await;
+}
+
+#[tokio::test]
 async fn an_action_the_core_does_not_offer_is_reported_with_what_is_available() {
     // A library whose album page offers only Play Now: asking to queue must fail
     // with a message that lists the real options, because that text is what a

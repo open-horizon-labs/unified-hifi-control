@@ -710,6 +710,9 @@ struct CoreState {
     /// One-shot: the next browse carrying `pop_levels` is rejected with
     /// `InvalidLevels` (see [`FakeRoonCore::reject_next_pop_levels`]).
     reject_next_pop_levels: bool,
+    /// Invoked `hint: action` items answer `action: "list"` with the level
+    /// they were invoked from, instead of `action: "none"`.
+    invoked_actions_answer_list: bool,
     /// Applied before every response.
     delay: Duration,
     registration_gate: Option<Arc<tokio::sync::Notify>>,
@@ -787,6 +790,7 @@ impl FakeRoonCore {
             reject_next_browse: false,
             reject_identity_once: None,
             reject_next_pop_levels: false,
+            invoked_actions_answer_list: false,
             delay: Duration::ZERO,
             registration_gate: None,
             connection: None,
@@ -990,6 +994,13 @@ impl FakeRoonCore {
     /// own descending browse comes first (#593 review follow-up).
     pub async fn reject_next_pop_levels(&self) {
         self.state.write().await.reject_next_pop_levels = true;
+    }
+
+    /// Answer every invoked `hint: action` item with `action: "list"` and the
+    /// level it was invoked from. Observed live (Roon, 2026-12): invoking a
+    /// track's "Queue" row queued the track and replied with a list.
+    pub async fn answer_invoked_actions_with_list(&self) {
+        self.state.write().await.invoked_actions_answer_list = true;
     }
 
     /// Replace the children of the node titled `parent_title`, mid-run.
@@ -1994,6 +2005,13 @@ async fn handle_browse(
 
         // Invoking an action does not produce a list.
         if node_hint == Some(Hint::Action) {
+            if state.invoked_actions_answer_list {
+                let list = current_list(&state, &session_key);
+                drop(state);
+                let body = json!({ "action": "list", "list": list });
+                respond(core, writer, "COMPLETE", "Success", req_id, Some(&body)).await;
+                return;
+            }
             drop(state);
             // FROM ROONLABS' PUBLISHED API: `action: "none"` is documented as "No
             // action is required" (node-roon-api-browse JSDoc), so this is a legal
