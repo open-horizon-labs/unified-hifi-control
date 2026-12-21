@@ -23,8 +23,8 @@ playing = {'zone_id': 'roon:a', 'state': 'playing', 'title': 'Solar', 'artist': 
 queue = {'zone_id': 'roon:a', 'items': [{'title': 'Blue in Green', 'artist': 'Bill Evans'}]}
 
 
-def guard_read(rpc):
-    """The gate's own room checks: a basic now-playing read and a default queue read."""
+def room_read(rpc):
+    """A basic now-playing read or a default queue read."""
     params = rpc['params']
     return rpc['method'] == 'tools/call' and (
         params['arguments'] == {'zone_id': 'roon:a'} and params['name'] == 'hifi_now_playing'
@@ -40,14 +40,10 @@ class Bridge(BaseHTTPRequestHandler):
         seen.append((self.headers, rpc))
         if rpc['method'] == 'tools/list':
             result = {'tools': advertised}
-        elif guard_read(rpc):
+        elif room_read(rpc):
             data = playing if rpc['params']['name'] == 'hifi_now_playing' else queue
             result = {'structuredContent': {'outcome': 'ok', 'data': data}}
         else:
-            params = rpc['params']
-            name, args = params['name'], params['arguments']
-            if name in ('hifi_play', 'hifi_play_ref') and args.get('action') == 'queue':
-                queue['items'].append({'title': 'So What', 'artist': 'Miles Davis'})
             result = {'structuredContent': {'outcome': 'accepted', 'data': {'message': 'forwarded'}}}
         data = json.dumps({'jsonrpc': '2.0', 'id': rpc['id'], 'result': result}).encode()
         self.send_response(200)
@@ -60,11 +56,10 @@ class Bridge(BaseHTTPRequestHandler):
 with HTTPServer(('127.0.0.1', 0), Bridge) as server:
     Thread(target=server.serve_forever, daemon=True).start()
     origin = f'http://127.0.0.1:{server.server_port}'
-    for mode in ['interview', 'question', 'preview', 'background', 'interactive']:
+    for mode in ['interview', 'question', 'background', 'interactive']:
         with subprocess.Popen([sys.argv[1], '--mcp-proxy', origin + '/mcp', 'roon:a', mode],
                               env=dict(os.environ, HIPHIDJ_UHC_MCP_TOKEN='uhc_controller=test:csrf'),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
-            queue['items'] = [{'title': 'Blue in Green', 'artist': 'Bill Evans'}]
             try:
                 def request(method, params):
                     print(json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params)),
@@ -77,17 +72,15 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                     assert 'error' in reply, (mode, tool, arguments, reply)
                     assert len(seen) == before, (mode, tool, arguments)
 
-                def forwarded(tool, *, expected=None, write=False, **arguments):
+                def forwarded(tool, *, expected=None, **arguments):
                     before = len(seen)
                     reply = request('tools/call', {'name': tool, 'arguments': arguments,
                                                   '_meta': {'from_caller': 'must not forward'}})
                     assert 'structuredContent' in reply['result'], (mode, tool, arguments, reply)
                     calls = seen[before:]
-                    # Every playback write is checked before it is sent and read back afterward.
-                    assert len(calls) == (5 if write else 1), (mode, tool, len(calls))
-                    index = 2 if write else 0
-                    headers, upstream = calls[index]
-                    assert all(guard_read(rpc) for _, rpc in calls[:index] + calls[index + 1:])
+                    # Every call, playback writes included, goes straight to the bridge once.
+                    assert len(calls) == 1, (mode, tool, len(calls))
+                    headers, upstream = calls[0]
                     assert headers['Mcp-Name'] == upstream['params']['name'] == tool
                     assert upstream['params']['arguments'] == dict(
                         arguments if expected is None else expected, zone_id='roon:a')
@@ -111,7 +104,7 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                     denied('hifi_play_ref', action='queue', ref='opaque')
                     assert len(seen) == before
                     continue
-                if mode in ('question', 'preview', 'background'):
+                if mode == 'question':
                     assert listed == [tool for tool in room_tools
                                       if tool['name'] not in ('hifi_play', 'hifi_play_ref')]
                 else:
@@ -168,7 +161,7 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                 forwarded('hifi_zone_metadata', action='read')
                 native = {'kind': 'album_version', 'ref': 'version', 'album_ref': 'album',
                           'profile_id': 'listener'}
-                if mode in ('question', 'preview'):
+                if mode == 'question':
                     forwarded('hifi_queue', expected={'action': 'read'})
                     denied('hifi_queue', action=None)
                     for action in ['jump', 'reorder', 'remove', 'clear']:
@@ -188,27 +181,19 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                     denied('hifi_playlist', action='append_tracks',
                            playlist_ref='opaque', track_refs=['track'])
                     continue
-                if mode == 'background':
-                    # Without a lease from an app turn, an unattended session may read but never add.
-                    denied('hifi_play', action='queue', query='Miles Davis Solar')
-                    denied('hifi_play_ref', action='queue', **native)
-                    denied('hifi_play', query='Solar')
-                    denied('hifi_play_ref', ref='opaque')
-                    for action in ['play', 'next', 'shuffle', 'radio', None, ['queue']]:
-                        denied('hifi_play_ref', action=action, **native)
-                    denied('hifi_queue', action='clear')
-                    denied('hifi_control', action='pause')
-                    denied('hifi_library', action='add', ref='opaque')
-                    denied('hifi_favorites', action='remove', ref='opaque')
-                    denied('hifi_listen_later', action='played', ref='opaque')
-                    denied('hifi_playlist', action='append_tracks', playlist_ref='opaque', track_refs=['track'])
-                    denied('hifi_playlist', action='unknown')
-                else:
-                    forwarded('hifi_play', action='queue', query='Miles Davis Solar', write=True)
-                    forwarded('hifi_play_ref', action='queue', write=True, **native)
-                    forwarded('hifi_control', action='pause', write=True)
-                    forwarded('hifi_play_ref', action='next', write=True, **native)
-                    forwarded('hifi_playlist', action='append_tracks', playlist_ref='opaque', track_refs=['track'])
+                # Interactive and background turns may start, replace or extend playback alike.
+                forwarded('hifi_play', action='queue', query='Miles Davis Solar')
+                forwarded('hifi_play', action='play', query='Solar')
+                forwarded('hifi_play_ref', action='queue', **native)
+                forwarded('hifi_play_ref', action='play', **native)
+                forwarded('hifi_play_ref', action='next', **native)
+                forwarded('hifi_control', action='pause')
+                forwarded('hifi_control', action='next')
+                forwarded('hifi_queue', action='clear')
+                forwarded('hifi_playlist', action='append_tracks', playlist_ref='opaque', track_refs=['track'])
+                denied('hifi_playlist', action='unknown')
+                for action in [None, ['queue']]:
+                    denied('hifi_play_ref', action=action, **native)
             finally:
                 child.stdin.close()
                 child.wait(timeout=3)

@@ -76,7 +76,7 @@ ApplicationWindow {
     readonly property bool canBrowse: localRunning && ready && roonRoom
     readonly property bool canOpenProfile: localMode || backend.agentAvailable || backend.profile !== ""
     readonly property bool canSubmitModel: roomAvailable && chat && !interviewing
-    readonly property bool canSubmitSearch: canSearch && !dj.busy && dj.confirmation === "" && !interviewing
+    readonly property bool canSubmitSearch: canSearch && !dj.busy && !interviewing
     property bool cuePending: false
     property string djMessage: ""
 
@@ -361,8 +361,7 @@ ApplicationWindow {
     }
 
     function cue(action: string) {
-        if (!roomAvailable || !localRunning || dj.busy || interviewing
-                || (action === "accept" ? dj.confirmation === "" : !canCue || dj.confirmation !== ""))
+        if (!roomAvailable || !localRunning || dj.busy || interviewing || !canCue)
             return
         dj.cue(action, [], "")
         cuePending = dj.busy
@@ -1793,16 +1792,15 @@ ApplicationWindow {
             Rectangle {
                 id: direction
                 objectName: "djDirection"
-                readonly property bool asking: win.localRunning && win.dj.confirmation !== ""
                 readonly property bool performing: win.localRunning && win.cuePending
                 readonly property bool active: win.localRunning && win.dj.active
                 readonly property int previewCount: win.dj.preview.length
                 Layout.fillWidth: true
                 Layout.preferredHeight: directionColumn.implicitHeight + 20
-                visible: win.panel === "" && win.roomAvailable && (performing || active || asking || previewCount > 0)
-                color: asking ? Qt.rgba(win.accent.r, win.accent.g, win.accent.b, 0.1) : win.surface
+                visible: win.panel === "" && win.roomAvailable && (performing || active || previewCount > 0)
+                color: win.surface
                 radius: win.corner
-                border.color: asking ? win.accent : win.rule
+                border.color: win.rule
 
                 ColumnLayout {
                     id: directionColumn
@@ -1833,16 +1831,14 @@ ApplicationWindow {
                         Copy {
                             objectName: "djNotice"
                             Layout.fillWidth: true
-                            text: direction.asking ? win.dj.confirmation
-                                : win.dj.notice !== "" ? win.dj.notice
+                            text: win.dj.notice !== "" ? win.dj.notice
                                 : direction.performing ? qsTr("Finding music…")
                                 : direction.active ? qsTr("The DJ is choosing what plays next.")
                                 : qsTr("%n tracks ready to preview", "", direction.previewCount)
-                            font.weight: direction.asking ? Font.DemiBold : Font.Normal
                         }
                         DeckButton {
                             objectName: "djStop"
-                            visible: (direction.performing || direction.active) && !direction.asking
+                            visible: direction.performing || direction.active
                             quiet: true
                             text: direction.performing ? qsTr("Cancel") : qsTr("End set")
                             Accessible.description: qsTr("Stops the DJ without changing the queue")
@@ -1852,29 +1848,15 @@ ApplicationWindow {
                     Flow {
                         Layout.fillWidth: true
                         spacing: 6
-                        visible: direction.asking || direction.previewCount > 0 || win.dj.diagnostics.length > 0
+                        visible: direction.previewCount > 0 || win.dj.diagnostics.length > 0
 
                         DeckButton {
-                            objectName: "djAccept"
-                            visible: direction.asking
-                            primary: true
-                            text: qsTr("Add to end")
-                            enabled: !win.dj.busy
-                            onClicked: win.cue("accept")
-                        }
-                        DeckButton {
-                            objectName: "djDecline"
-                            visible: direction.asking
-                            text: qsTr("Cancel")
-                            onClicked: win.endSet()
-                        }
-                        DeckButton {
-                            visible: direction.previewCount > 0 && !direction.asking
+                            visible: direction.previewCount > 0
                             text: qsTr("Review preview")
                             onClicked: win.openPanel("search")
                         }
                         DeckButton {
-                            visible: win.dj.diagnostics.length > 0 && !direction.asking
+                            visible: win.dj.diagnostics.length > 0
                             quiet: true
                             text: qsTr("DJ diagnostics")
                             onClicked: win.openPanel("diagnostics")

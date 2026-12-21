@@ -161,11 +161,9 @@ struct Agent::Job : QProcess {
     std::unique_ptr<LocalProxy> proxy;  // destroyed before its workspace
     mcp::Mode mode = mcp::Mode::Interactive;
     QString origin;
-    QString zone;
     QString hqpRevision;
     QJsonObject hqpContext;
     Stop stop = Stop::None;
-    bool settling = false;
 };
 
 Agent::Agent(QObject *parent) : QObject(parent) {}
@@ -189,8 +187,6 @@ void Agent::setEmbedded(Embedded *engine) {
         if (m_embedded && m_embedded->running())
             return;
         revokeHqpIfStale();
-        if (m_lease && m_lease->origin == EmbeddedUrl)
-            m_lease.reset();
         if (m_job && m_job->origin == EmbeddedUrl && m_job->stop == Job::Stop::None)
             m_job->halt(Job::Stop::Revoked);
     });
@@ -266,8 +262,7 @@ void Agent::askHqp(QString prompt, bool allowProposal) {
         job->origin = EmbeddedUrl;
         job->hqpRevision = revision;
         job->hqpContext = data.toObject();
-        mcp::Gate::Turn turn{zone, mcp::Mode::Question, {}, {},
-                             mcp::Gate::Hqp{target, job->hqpContext, allowProposal}};
+        mcp::Gate::Turn turn{zone, mcp::Mode::Question, mcp::Gate::Hqp{target, job->hqpContext, allowProposal}};
         auto servers = self->mountTools(job.get(), std::move(turn), {});
         if (servers.isEmpty()) {
             emit self->hqpFailed(tr("Could not open a private channel for the DJ turn."));
@@ -299,10 +294,7 @@ void Agent::cancel() {
     }
     if (!m_job)
         return;
-    // A cancelled turn may have sent a change that has not landed yet. Nothing it left is leased.
     auto *job = std::exchange(m_job, nullptr);
-    if (job->operation == Operation::Run)
-        m_lease.reset();
     if (job->stop == Job::Stop::None)
         job->halt(Job::Stop::Cancelled);
     else
@@ -311,18 +303,10 @@ void Agent::cancel() {
     // counts in draining() from this moment.
     if (job->proxy)
         detain(job->proxy.release());
-    if (job->settling)
-        job->deleteLater();  // Codex already exited; no finished signal will retire it.
     if (job->operation == Operation::Hqp)
         emit hqpFailed(tr("HQPlayer request cancelled."));
     else
         emit notice(tr("Codex operation cancelled. Playback changes already sent may still take effect."));
-}
-
-void Agent::releaseLease() {
-    if (m_lease)
-        emit traced(u"DJ lease"_s, u"Released; background turns can't add music until the DJ plays again"_s);
-    m_lease.reset();
 }
 
 void Agent::run(QString mcpUrl, QString token, QString zoneId, QString profile,
@@ -367,7 +351,7 @@ void Agent::run(QString mcpUrl, QString token, QString zoneId, QString profile,
     const auto contextFields = contextObject.object();
     const auto contextMode = contextFields.value(u"mode"_s).toString();
     const bool emptyPrompt = prompt.trimmed().isEmpty();
-    // Only app-authored context chooses the mode. Listener text can narrow authority, never grant it.
+    // Only app-authored context chooses the mode.
     const bool interview = contextFields.value(u"interview"_s).toBool();
     const bool question = !interview && contextMode == u"question";
     const bool background = !interview && emptyPrompt && contextMode == u"background";
@@ -375,27 +359,8 @@ void Agent::run(QString mcpUrl, QString token, QString zoneId, QString profile,
         emit failed(tr("Enter a DJ request or provide a background playback event."));
         return;
     }
-    const bool preview = !interview && !question && !background
-        && (contextMode == u"preview" || mcp::readOnlyRequest(prompt));
     const auto mode = interview ? mcp::Mode::Interview : question ? mcp::Mode::Question
-                    : background ? mcp::Mode::Background : preview ? mcp::Mode::Preview
-                    : mcp::Mode::Interactive;
-
-    const auto origin = embedded ? EmbeddedUrl : url.toString(QUrl::FullyEncoded);
-    if (m_lease && (m_lease->origin != origin || m_lease->zone != zoneId))
-        m_lease.reset();
-    QString trigger;
-    if (background) {
-        const auto current = contextFields.value(u"current"_s).toObject();
-        const auto title = current.value(u"title"_s).toString();
-        if (!m_lease || contextFields.value(u"trigger"_s).toString() != u"queue_low" || title.trimmed().isEmpty()) {
-            // Only a real queue-low event for an existing verified set can schedule Sol.
-            emit traced(u"DJ lease"_s, u"No verified queue event for this set; background turn skipped"_s);
-            emit response({}, std::move(profile), false, {});
-            return;
-        }
-        trigger = mcp::recordingKey(title, current.value(u"artist"_s).toString());
-    }
+                    : background ? mcp::Mode::Background : mcp::Mode::Interactive;
 
     QFile skill(u":/DJ.md"_s);
     if (!skill.open(QIODevice::ReadOnly)) {
@@ -412,16 +377,14 @@ void Agent::run(QString mcpUrl, QString token, QString zoneId, QString profile,
     if (!job)
         return;
     job->mode = mode;
-    job->origin = origin;
-    job->zone = zoneId;
+    job->origin = embedded ? EmbeddedUrl : url.toString(QUrl::FullyEncoded);
 
     // The in-app gate owns tool discovery and every call check. Interviews mount nothing.
     auto servers = u"mcp_servers={}"_s;
     if (!interview) {
         auto upstream = embedded ? std::unique_ptr<mcp::Upstream>(std::make_unique<EmbeddedUpstream>(m_embedded))
                                  : mcp::httpUpstream(url, token.toUtf8());
-        mcp::Gate::Turn turn{zoneId, mode, m_lease ? std::optional(m_lease->room) : std::nullopt,
-                             std::move(trigger)};
+        mcp::Gate::Turn turn{zoneId, mode};
         servers = mountTools(job.get(), std::move(turn), std::move(upstream));
         if (servers.isEmpty()) {
             emit failed(tr("Could not open a private channel for the DJ turn."));
@@ -429,7 +392,7 @@ void Agent::run(QString mcpUrl, QString token, QString zoneId, QString profile,
         }
     }
     emit traced(u"DJ turn"_s, mcp::modeName(mode)
-                + (mode == mcp::Mode::Question || mode == mcp::Mode::Preview ? u" · read-only"_s : QString()));
+                + (mode == mcp::Mode::Question ? u" · read-only"_s : QString()));
 
     const QJsonObject request{
         {u"zone_id"_s, zoneId},
@@ -601,7 +564,8 @@ void Agent::launch(std::unique_ptr<Job> job, QStringList args, QByteArray input,
         finish(process, status == QProcess::NormalExit && code == 0);
     });
     const auto timeout = process->operation == Operation::Login ? 5min
-                       : (process->operation == Operation::Run || process->operation == Operation::Hqp) ? 2min : 15s;
+                       : process->operation == Operation::Run ? 5min
+                       : process->operation == Operation::Hqp ? 2min : 15s;
     QTimer::singleShot(timeout, process, [this, process] {
         if (m_job == process && process->stop == Job::Stop::None) {
             process->halt(Job::Stop::TimedOut);
@@ -616,9 +580,6 @@ void Agent::finish(Job *job, bool succeeded) {
             retire(job);  // cancel() already reported it and detained its gate
         return;
     }
-    if (job->settling) {
-        return;
-    }
     // Codex is gone; nothing may use the turn's channel again.
     if (job->proxy)
         job->proxy->revoke();
@@ -628,7 +589,7 @@ void Agent::finish(Job *job, bool succeeded) {
         m_job = nullptr;
         retire(job);
     };
-    // Any turn that might have changed playback without verifying the result leaves no lease.
+    // Only turns that may change playback can keep the set going.
     const bool writer = job->operation == Operation::Run
         && (job->mode == mcp::Mode::Interactive || job->mode == mcp::Mode::Background);
 
@@ -638,8 +599,6 @@ void Agent::finish(Job *job, bool succeeded) {
         emit notice(tr("Codex operation cancelled. Playback changes already sent may still take effect."));
         return;
     case Job::Stop::TimedOut:
-        if (writer)
-            m_lease.reset();
         end();
         emit failed(tr("Codex timed out. Check playback before retrying any changes."));
         return;
@@ -648,7 +607,6 @@ void Agent::finish(Job *job, bool succeeded) {
         emit failed(tr("Could not send the DJ request to Codex."));
         return;
     case Job::Stop::Revoked:
-        m_lease.reset();
         end();
         emit failed(tr("Local playback stopped, so the DJ turn ended. Check playback before retrying changes."));
         return;
@@ -691,16 +649,12 @@ void Agent::finish(Job *job, bool succeeded) {
     }
 
     if (!succeeded) {
-        if (writer)
-            m_lease.reset();
         end();
         emit failed(tr("The DJ turn did not complete. Check ChatGPT sign-in, the Codex CLI, and UHC. Check playback before retrying changes."));
         return;
     }
     QFile result(QDir(job->workspace->path()).filePath(ResultName));
     if (!result.open(QIODevice::ReadOnly)) {
-        if (writer)
-            m_lease.reset();
         end();
         emit failed(tr("Codex finished without a DJ response. Check playback before retrying changes."));
         return;
@@ -714,8 +668,6 @@ void Agent::finish(Job *job, bool succeeded) {
     if (reply.size() != 4 || !message.isString()
         || !(revision.isNull() || revision.isString()) || !keepPlaying.isBool()
         || !(room.isNull() || (room.isString() && !room.toString().trimmed().isEmpty()))) {
-        if (writer)
-            m_lease.reset();
         end();
         emit failed(tr("Codex returned an invalid DJ response. Check playback before retrying changes."));
         return;
@@ -724,42 +676,14 @@ void Agent::finish(Job *job, bool succeeded) {
     // The app-assigned mode bounds the answer too, whatever the model returned.
     const auto mode = job->mode;
     const bool keep = keepPlaying.toBool() && writer;
-    // Only turns that act on the listener's direction may revise taste; Ask and Preview never do.
+    // Only turns that act on the listener's direction may revise taste; Ask never does.
     const bool revises = mode == mcp::Mode::Interactive || mode == mcp::Mode::Interview;
     const auto profile = revision.isNull() || !revises ? job->profile : revision.toString();
     const auto destination = mode == mcp::Mode::Interactive ? room.toString().simplified() : QString();
     auto text = message.toString();
-    if ((mode == mcp::Mode::Question || mode == mcp::Mode::Preview) && room.isString())
+    if (mode == mcp::Mode::Question && room.isString())
         text = tr("This request is read-only. I did not move anything.");
-    if (job->proxy && job->proxy->gate().foreign())
-        text = tr("Playback or the queue changed while I was deciding. I stopped without making another change.");
-    if (!keep || !job->proxy) {
-        if (writer)
-            m_lease.reset();  // A finite request, a stop or a failure ends the set.
-        conclude(job, std::move(text), profile, keep, destination);
-        return;
-    }
-    // Lease the room to the next turn only after reading it back and confirming it still follows
-    // what this turn verifiably left.
-    job->settling = true;
-    job->proxy->gate().settle([this, job = QPointer<Job>(job), text = std::move(text), profile, destination](
-                                  std::optional<mcp::Snapshot> lease, bool foreign) mutable {
-        if (!job || m_job != job)
-            return;
-        job->settling = false;
-        if (job->stop != Job::Stop::None) {
-            finish(job.data(), false);
-            return;
-        }
-        if (lease) {
-            m_lease = Lease{job->origin, job->zone, std::move(*lease)};
-        } else {
-            m_lease.reset();
-            if (foreign)
-                text = tr("Playback or the queue changed while I was deciding. I stopped without making another change.");
-        }
-        conclude(job.data(), std::move(text), profile, m_lease.has_value(), destination);
-    });
+    conclude(job, std::move(text), profile, keep, destination);
 }
 
 void Agent::finishHqp(Job *job, bool succeeded) {

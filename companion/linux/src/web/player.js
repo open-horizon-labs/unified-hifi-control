@@ -847,13 +847,6 @@ document.onvisibilitychange = () => {
 for (const button of document.querySelectorAll("[data-action]"))
   button.onclick = async () => {
     const action = button.dataset.action;
-    if (
-      action === "end" &&
-      !confirm(
-        "Stop DJ steering and clear the conversation? Music will keep its current playback state.",
-      )
-    )
-      return;
     if (await request(action)) {
       if (options.open && action !== "skip") options.close();
       if (action === "interview") el("question").focus();
@@ -861,13 +854,6 @@ for (const button of document.querySelectorAll("[data-action]"))
   };
 el("transport").onclick = () => request(state.transportAction);
 el("rooms").onchange = async (e) => {
-  if (
-    (state.active || state.conversation) &&
-    !confirm("Switch rooms and end the current conversation?")
-  ) {
-    e.target.value = state.zoneId;
-    return;
-  }
   if (await request("zone", e.target.value)) options.close();
 };
 function openPanel(taste) {

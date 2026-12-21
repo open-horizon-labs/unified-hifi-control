@@ -291,20 +291,22 @@ class HiphiDjTests : public QObject {
         QTest::addColumn<QString>("scenario");
         QTest::addColumn<int>("writes");
         QTest::addColumn<bool>("follow");
-        for (const auto *scenario : {"unmentioned", "question", "ambiguous", "occupied", "changed", "unsupported",
+        for (const auto *scenario : {"unmentioned", "question", "ambiguous", "unsupported",
                                      "wrongProvider", "sameRoom", "unavailable"})
             QTest::newRow(scenario) << QString(scenario) << 0 << false;
         for (const auto *scenario : {"refused", "wrongTrack", "stillPlaying", "cancelled"})
             QTest::newRow(scenario) << QString(scenario) << 1 << false;
         QTest::newRow("move to hqp") << QString("roon") << 1 << true;
         QTest::newRow("move an active set") << QString("musicassistant") << 1 << true;
-        for (const auto *scenario : {"roonCopy", "lmsDecline", "lmsSwapEmpty", "lmsBadGuard",
-                                     "lmsWrongQueue", "lmsNoCount", "lmsCancelled", "lmsChanged", "lmsMention",
-                                     "lmsDisconnected", "lmsInterrupted"})
+        // A room that is already playing is simply taken over.
+        QTest::newRow("occupied") << QString("occupied") << 1 << true;
+        for (const auto *scenario : {"roonCopy", "lmsSwapEmpty", "lmsBadGuard",
+                                     "lmsWrongQueue", "lmsNoCount", "lmsMention"})
             QTest::newRow(scenario) << QString(scenario) << 0 << false;
-        for (const auto *scenario : {"lmsCopy", "lmsOverwrite", "lmsCopyYes", "lmsStale", "lmsAccepted", "lmsWrongTrack"})
+        for (const auto *scenario : {"lmsCopy", "lmsOverwrite", "lmsCopyOccupied", "lmsStale", "lmsAccepted",
+                                     "lmsWrongTrack"})
             QTest::newRow(scenario) << QString(scenario) << 1 << false;
-        for (const auto *scenario : {"lmsPaused", "lmsMoveYes", "lmsSwap"})
+        for (const auto *scenario : {"lmsPaused", "lmsMoveOccupied", "lmsSwap"})
             QTest::newRow(scenario) << QString(scenario) << 1 << true;
     }
 
@@ -340,15 +342,14 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         const QString target = scenario == "wrongProvider" ? "lms:other" : provider + ":hqp";
         const QString title = "Santa Claus Is Back In Town";
         const QString room = scenario == "sameRoom" ? "hqp" : "Front Family Room";
-        int submissions = 0, snapshots = 0, reads = 0;
-        bool answered = false;
-        BridgeReply disconnect;
+        int submissions = 0, reads = 0;
+        BridgeReply events;
         QTcpServer bridge;
         QVERIFY(bridge.listen(QHostAddress::LocalHost));
         Backend dj(dir.path());
         serveLoopback(bridge, [&](const QByteArray &request, const QJsonObject &rpc, BridgeReply reply) {
             if (request.startsWith("GET /events ")) {
-                disconnect = std::move(reply);
+                events = std::move(reply);
                 return;
             }
             const bool moved = submissions && scenario != "refused" && scenario != "lmsStale";
@@ -384,11 +385,9 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
                 QVERIFY(zone == source || zone == target);
                 auto current = zone == source ? rooms.first().toObject() : rooms.last().toObject();
                 current["title"] = (zone == target && (scenario == "wrongTrack" || scenario == "lmsWrongTrack")) ||
-                    (zone == source && ((scenario == "changed" && snapshots > 0) ||
-                     (scenario == "lmsChanged" && answered) || (swap && moved))) ? QString("Another song") : title;
+                    (zone == source && swap && moved) ? QString("Another song") : title;
                 current["artist"] = "Elvis Presley";
                 current["album"] = "Christmas";
-                ++snapshots;
                 reply(toolResult(rpc, current));
             } else {
                 QCOMPARE(name, "hifi_queue");
@@ -409,7 +408,7 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
                 QJsonObject expected{{"zone_id", source}, {"action", copy ? "copy" : swap ? "swap" : "transfer"},
                                      {"target_zone_id", target}};
                 if (lms && !empty) {
-                    QVERIFY(answered || scenario == "lmsOverwrite");
+                    // The guard pins the queue that was read; no question precedes the change.
                     expected.insert("queue_ref", "target-ref");
                     expected.insert("queue_revision", "original-revision");
                 }
@@ -437,8 +436,8 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         dj.selectZone(source);
         QTRY_COMPARE(dj.property("track").toMap()["title"].toString(), title);
         dj.setProperty("signedIn", true);
-        const bool steering = provider == "musicassistant" || scenario == "lmsMoveYes" ||
-                              scenario == "lmsCopyYes" || scenario == "lmsWrongTrack";
+        const bool steering = provider == "musicassistant" || scenario == "lmsMoveOccupied" ||
+                              scenario == "lmsCopyOccupied" || scenario == "lmsWrongTrack";
         dj.setProperty("active", steering);
         if (scenario == "question")
             QVERIFY(dj.ask("Move playback to hqp", dj.property("trackRevision").toString()));
@@ -453,29 +452,11 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         else
             dj.send(scenario == "unmentioned" ? "Move playback to hqp2" : "Move playback to hqp.");
         QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 8000);
-        if (lms && !empty && scenario != "lmsOverwrite" && scenario != "lmsMention" &&
-            scenario != "lmsNoCount" && scenario != "lmsBadGuard" && scenario != "lmsWrongQueue") {
-            QCOMPARE(submissions, 0);
-            const auto question = dj.property("status").toString();
-            QVERIFY(question.contains("hqp") && question.contains("2") && question.contains('?'));
-            QVERIFY(dj.property("conversation").toString().contains(question));
-            if (scenario == "lmsCancelled") {
-                dj.cancel();
-            } else if (scenario == "lmsDisconnected") {
-                QVERIFY(disconnect);
-                disconnect({});
-                QTRY_VERIFY(dj.property("conversation").toString().contains("Connection interrupted"));
-            } else if (scenario == "lmsInterrupted") {
-                dj.send("What are we listening to?");
-                QTRY_VERIFY(!dj.property("busy").toBool());
-            }
-            answered = true;
-            dj.send(scenario == "lmsDecline" ? "No, thanks." : "Yes, please!");
-            QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 8000);
-        }
-        if (lms && scenario != "lmsMention")
+        if (lms && scenario != "lmsMention") {
             QCOMPARE(reads, 1);
-        if (scenario == "lmsCopy" || scenario == "lmsCopyYes" || scenario == "lmsOverwrite")
+            QVERIFY(!dj.property("status").toString().contains('?'));  // a move never asks
+        }
+        if (scenario == "lmsCopy" || scenario == "lmsCopyOccupied" || scenario == "lmsOverwrite")
             QVERIFY(dj.property("conversation").toString().contains("copied", Qt::CaseInsensitive));
         QCOMPARE(submissions, writes);
         QCOMPARE(dj.property("zoneId").toString(), follow ? target : source);
@@ -544,8 +525,7 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
     void queueWatchdogRecoversAndDoesNotRestartAnEndedSet() {
         QTcpServer bridge;
         QVERIFY(bridge.listen(QHostAddress::LocalHost));
-        QString state = "playing";
-        int reads = 0, pauses = 0;
+        int reads = 0;
         std::function<void(int)> queueReply;
         serveLoopback(bridge, [&](const QByteArray &request, const QJsonObject &rpc, BridgeReply reply) {
             if (request.startsWith("GET /zones ")) {
@@ -573,14 +553,9 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
                     reply(toolResult(rpc, {{"zone_id", "roon:a"}, {"offset", 0},
                                            {"count", int(items.size())}, {"items", items}}));
                 };
-            } else if (params["name"] == "hifi_control") {
-                QCOMPARE(args["action"].toString(), "pause");
-                ++pauses;
-                // Leave now-playing stale to cover a queue reply before pause is observed.
-                reply(toolResult(rpc, {}));
             } else {
                 QCOMPARE(params["name"].toString(), "hifi_now_playing");
-                reply(toolResult(rpc, {{"zone_id", "roon:a"}, {"state", state}, {"title", "Opener"}}));
+                reply(toolResult(rpc, {{"zone_id", "roon:a"}, {"state", "playing"}, {"title", "Opener"}}));
             }
         });
 
@@ -631,35 +606,24 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
         QCOMPARE(turns, 0); // A successful read of a healthy queue is not a trigger.
         std::exchange(queueReply, {})(0);
         QTRY_COMPARE(turns, 1);
-        QVERIFY(!dj.property("active").toBool()); // Deliberately invalid agent URL.
+        // A failed turn (here a deliberately invalid agent URL) keeps the set; the watchdog checks again.
+        QVERIFY(dj.property("active").toBool());
+        QTRY_COMPARE(reads, 6);
+        QVERIFY(dj.setProperty("active", false));
+        std::exchange(queueReply, {})(2);
+        QTRY_COMPARE(queueSize(), 3);
 
-        for (const QString &action : {QString("cancel"), QString("end"), QString("pause"),
-                                      QString("paused"), QString("stopped")}) {
+        for (const QString &action : {QString("cancel"), QString("end")}) {
             const int nextRead = reads + 1;
             QVERIFY(dj.setProperty("active", true));
             QTRY_COMPARE(reads, nextRead);
             if (action == "cancel")
                 dj.cancel();
-            else if (action == "end")
+            else
                 dj.endSession();
-            else if (action == "pause") {
-                QVERIFY(dj.transport("pause"));
-                QTRY_COMPARE(pauses, 1);
-                QCOMPARE(observedState(), "playing");
-            } else {
-                state = action;
-                dj.refresh();
-                QTRY_COMPARE(observedState(), action);
-            }
             const int upcoming = queueSize() == 1 ? 1 : 0;
             std::exchange(queueReply, {})(upcoming);
-            if (state == "playing") {
-                QTRY_COMPARE(queueSize(), 1 + upcoming); // Low reply arrived after the user action.
-            } else {
-                state = "playing";
-                dj.refresh();
-                QTRY_COMPARE(observedState(), "playing");
-            }
+            QTRY_COMPARE(queueSize(), 1 + upcoming); // Low reply arrived after the user action.
             QTest::qWait(100);
             QCOMPARE(reads, nextRead);
             QCOMPARE(turns, 1);

@@ -23,15 +23,14 @@ Item {
     readonly property bool hasTracks: preview.length > 0
     readonly property bool direct: c.local && c.running
     readonly property bool mixing: direct && host.searchMix
-    readonly property bool confirming: available && direct && c.confirmation !== ""
-    readonly property bool canWrite: canQueue && idle && !confirming
+    readonly property bool canWrite: canQueue && idle
     property bool pendingCue: false
 
     implicitHeight: Math.min(390, column.implicitHeight)
 
     function find(mix) {
         const term = field.text.trim()
-        if (!idle || confirming || !canSearch || (mix ? !direct : term === ""))
+        if (!idle || !canSearch || (mix ? !direct : term === ""))
             return
         host.searchQuery = term
         host.searchMix = mix
@@ -39,7 +38,7 @@ Item {
     }
 
     function perform(action, tracks) {
-        if (action === "accept" ? !confirming || !idle : !canWrite)
+        if (!canWrite)
             return
         pendingCue = direct
         c.cue(action, tracks, "")
@@ -57,9 +56,7 @@ Item {
     }
 
     function focusFirst() {
-        if (confirming)
-            acceptButton.forceActiveFocus()
-        else if (field.visible) {
+        if (field.visible) {
             field.forceActiveFocus()
             field.selectAll()
         } else {
@@ -89,7 +86,6 @@ Item {
         function onSearchQueryChanged() { field.text = root.host.searchQuery }
     }
     onIdleChanged: if (idle) pendingCue = false
-    onConfirmingChanged: if (confirming) Qt.callLater(focusFirst)
     Connections {
         target: root.Window.window
         function onActiveFocusItemChanged() { root.revealFocused() }
@@ -191,14 +187,14 @@ Item {
             Btn {
                 text: qsTr("Search")
                 primary: !root.mixing
-                enabled: root.idle && !root.confirming && field.text.trim() !== ""
+                enabled: root.idle && field.text.trim() !== ""
                 onClicked: root.find(false)
             }
             Btn {
                 text: qsTr("Mix")
                 visible: root.direct
                 primary: root.mixing
-                enabled: root.idle && !root.confirming
+                enabled: root.idle
                 Accessible.description: qsTr("Build a mix from your listening history, optionally steered by the search text")
                 onClicked: root.find(true)
             }
@@ -227,33 +223,6 @@ Item {
             visible: root.hasRoom && root.canSearch && !root.hasTracks && !root.c.busy && root.c.notice === ""
             text: root.direct ? qsTr("Search for exact tracks or build a mix, review the list, then play it.")
                 : qsTr("Search for tracks, review the list, then play it.")
-        }
-
-        // Pending model-driven change awaiting an explicit decision.
-        ColumnLayout {
-            visible: root.confirming
-            Layout.fillWidth: true
-            spacing: 6
-            Copy {
-                text: root.c.confirmation
-                font.weight: Font.DemiBold
-                Accessible.role: Accessible.StaticText
-                Accessible.name: text
-            }
-            RowLayout {
-                spacing: 8
-                Btn {
-                    id: acceptButton
-                    text: qsTr("Accept")
-                    primary: true
-                    enabled: root.idle
-                    onClicked: root.perform("accept", [])
-                }
-                Btn {
-                    text: qsTr("Cancel")
-                    onClicked: root.c.cue("end", [], "")
-                }
-            }
         }
 
         // Whole-preview actions.
@@ -321,7 +290,7 @@ Item {
                     onClicked: root.play([entry.modelData], "play")
                     Keys.onReturnPressed: clicked()
                     Keys.onEnterPressed: clicked()
-                    Keys.onDeletePressed: if (!root.confirming) root.c.removePreview(entry.index)
+                    Keys.onDeletePressed: root.c.removePreview(entry.index)
                     Keys.onDownPressed: root.focusRow(list.itemAt(entry.index + 1))
                     Keys.onUpPressed: entry.index > 0 ? root.focusRow(list.itemAt(entry.index - 1)) : field.forceActiveFocus()
                     background: Rectangle {
@@ -366,7 +335,7 @@ Item {
                 }
                 Btn {
                     text: qsTr("Remove")
-                    enabled: root.idle && !root.confirming
+                    enabled: root.idle
                     Accessible.name: qsTr("Remove %1 from preview").arg(entry.modelData.title)
                     onClicked: root.c.removePreview(entry.index)
                 }
@@ -403,7 +372,7 @@ Item {
                 }
                 Btn {
                     text: qsTr("End set")
-                    enabled: !root.confirming && root.c.active
+                    enabled: root.c.active
                     onClicked: root.c.cue("end", [], "")
                 }
             }

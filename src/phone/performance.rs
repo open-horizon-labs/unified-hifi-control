@@ -69,15 +69,6 @@ struct Set {
     played: Vec<Track>,
 }
 
-/// An "after this track" request that would land behind someone else's next track.
-#[derive(Clone, Debug)]
-struct Pending {
-    room: String,
-    snapshot: Lineup,
-    tracks: Vec<Track>,
-    prompt: String,
-}
-
 #[derive(Default)]
 struct State {
     revision: u64,
@@ -89,7 +80,6 @@ struct State {
     guard: u64,
     snapshot: Option<Lineup>,
     set: Option<Set>,
-    pending: Option<Pending>,
 }
 
 pub(crate) struct Performance {
@@ -120,7 +110,6 @@ enum Action {
     Play,
     Append,
     AfterCurrent,
-    Accept,
     End,
     Observe,
 }
@@ -308,7 +297,6 @@ fn unix_now() -> f64 {
 struct Takeover<'a> {
     turn: Turn<'a>,
     previous: Option<Set>,
-    pending: Option<Pending>,
     was_busy: bool,
 }
 
@@ -367,14 +355,12 @@ impl Performance {
         let was_busy = state.busy;
         state.busy = cue.action != Action::End;
         let previous = state.set.take();
-        let pending = state.pending.take();
         let mut turn = self.turn(state.revision, state.token.clone(), true, now);
         state.guard += 1;
         turn.expected = state.snapshot.take().filter(|_| cue.guard.is_some());
         Some(Takeover {
             turn,
             previous,
-            pending,
             was_busy,
         })
     }
@@ -382,7 +368,7 @@ impl Performance {
     /// A passive transition check runs only when nothing else holds the room.
     fn observing(&self, room: &str, sequence: Option<u64>, now: f64) -> Option<(Turn<'_>, Set)> {
         let mut state = self.lock();
-        if sequence.is_some_and(|s| s < state.sequence) || state.busy || state.pending.is_some() {
+        if sequence.is_some_and(|s| s < state.sequence) || state.busy {
             return None;
         }
         let set = state
@@ -477,8 +463,7 @@ impl Performance {
                 let turn = &claim.turn;
                 let result = match action {
                     Action::End => {
-                        let ended =
-                            claim.previous.is_some() || claim.pending.is_some() || claim.was_busy;
+                        let ended = claim.previous.is_some() || claim.was_busy;
                         turn.record(
                             "Ended",
                             if ended {
@@ -493,15 +478,9 @@ impl Performance {
                             ""
                         }))
                     }
-                    Action::Play | Action::Append | Action::AfterCurrent | Action::Accept => {
-                        turn.direct(
-                            player,
-                            &room,
-                            action,
-                            cue.tracks.unwrap_or_default(),
-                            claim.pending,
-                        )
-                        .await
+                    Action::Play | Action::Append | Action::AfterCurrent => {
+                        turn.direct(player, &room, action, cue.tracks.unwrap_or_default())
+                            .await
                     }
                     _ => turn.programme(player, &room, cue, claim.previous).await,
                 };
@@ -538,9 +517,6 @@ impl Performance {
         });
         if let Some(next) = lease.and_then(Lineup::next) {
             body["next"] = json!(next);
-        }
-        if let Some(pending) = state.pending.as_ref().filter(|p| p.room == room) {
-            body["confirmation"] = pending.prompt.clone().into();
         }
         drop(state);
         if let Some(receipt) = outcome.receipt {

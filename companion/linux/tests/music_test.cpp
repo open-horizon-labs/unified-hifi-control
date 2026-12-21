@@ -238,11 +238,11 @@ private slots:
         player.selectZone("roon:a");
         QTRY_COMPARE(tracks.last().first().toMap()["title"].toString(), "Opener");
         QTRY_VERIFY(!rooms.isEmpty());
-        player.movePlayback("Study", "transfer", false);
+        player.movePlayback("Study", "transfer");
         QTRY_VERIFY(confirmWrite);
         player.cancelMove();
         QVERIFY(player.handoffDraining());
-        player.movePlayback("Study", "transfer", false);
+        player.movePlayback("Study", "transfer");
         QCOMPARE(finished.size(), 1);
         QVERIFY(finished.first().first().toString().isEmpty());
         QCOMPARE(drained.size(), 0);
@@ -253,6 +253,110 @@ private slots:
         QCOMPARE(drained.first().first().toString().isEmpty(), !uncertain);
         QVERIFY(!player.handoffDraining());
         QCOMPARE(finished.size(), 1); // A late success never repins the cancelled destination.
+    }
+
+    void movingIntoAPlayingRoomWithAQueueReplacesItWithoutAsking() {
+        QTcpServer bridge;
+        QVERIFY(bridge.listen(QHostAddress::LocalHost));
+        bool written = false;
+        QJsonObject write;
+        serve(bridge, [&](const QByteArray &line, const QJsonObject &rpc, Respond respond) {
+            const QJsonArray zones{
+                QJsonObject{{"zone_id", "lms:a"}, {"zone_name", "Lounge"}, {"state", written ? "stopped" : "playing"}},
+                QJsonObject{{"zone_id", "lms:b"}, {"zone_name", "Study"}, {"state", "playing"}}};
+            if (line.startsWith("GET /zones "))
+                return respond({{"zones", zones}});
+            if (rpc.isEmpty())
+                return;
+            const auto args = rpc["params"]["arguments"].toObject();
+            const auto name = rpc["params"]["name"].toString();
+            if (name == "hifi_now_playing") {
+                respond(toolResult(rpc, QJsonObject{{"zone_id", args["zone_id"]}, {"state", "playing"},
+                                                    {"title", "Opener"}, {"artist", "Ada"}, {"album", "First"}}));
+            } else if (name == "hifi_capabilities") {
+                const QJsonArray caps{QJsonObject{{"capability", "queue_transfer"}, {"support", "supported"}}};
+                const QJsonArray providers{QJsonObject{{"provider", "lms"}, {"capabilities", caps}}};
+                respond(toolResult(rpc, QJsonObject{{"providers", providers}}));
+            } else if (name == "hifi_zones") {
+                respond(toolResult(rpc, zones));
+            } else if (name == "hifi_queue" && args["action"] == "read" && args["zone_id"] == "lms:b") {
+                respond(toolResult(rpc, QJsonObject{{"zone_id", "lms:b"}, {"count", 2}, {"offset", 0},
+                                                    {"queue_ref", "ref-b"}, {"queue_revision", "rev-7"},
+                                                    {"items", QJsonArray{QJsonObject{{"title", "Theirs"}},
+                                                                         QJsonObject{{"title", "Next"}}}}}));
+            } else if (name == "hifi_queue" && args["action"] == "read") {
+                respond(toolResult(rpc, QJsonObject{{"zone_id", "lms:a"}, {"count", 1}, {"offset", 0},
+                                                    {"items", QJsonArray{QJsonObject::fromVariantMap(playing)}}}));
+            } else if (name == "hifi_queue") {
+                write = args;
+                written = true;
+                respond(toolResult(rpc, QJsonObject{{"status", "confirmed"}}));
+            }
+        });
+
+        Music player;
+        QSignalSpy tracks(&player, &Music::trackChanged);
+        QSignalSpy rooms(&player, &Music::zonesChanged);
+        QSignalSpy finished(&player, &Music::moveFinished);
+        player.connectBridge(QString("http://127.0.0.1:%1").arg(bridge.serverPort()), {});
+        player.selectZone("lms:a");
+        QTRY_COMPARE(tracks.last().first().toMap()["title"].toString(), "Opener");
+        QTRY_VERIFY(!rooms.isEmpty());
+        player.movePlayback("Study", "transfer");
+        QTRY_VERIFY(written);
+        QCOMPARE(write["action"].toString(), "transfer");
+        QCOMPARE(write["zone_id"].toString(), "lms:a");
+        QCOMPARE(write["target_zone_id"].toString(), "lms:b");
+        QCOMPARE(write["queue_ref"].toString(), "ref-b");
+        QCOMPARE(write["queue_revision"].toString(), "rev-7");
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().first().toString(), "lms:b");
+    }
+
+    void queueLowFiresWhenTheSetRanDryButNotWhenPaused_data() {
+        QTest::addColumn<QString>("state");
+        QTest::addColumn<bool>("low");
+        QTest::newRow("stopped") << "stopped" << true;
+        QTest::newRow("paused") << "paused" << false;
+    }
+
+    void queueLowFiresWhenTheSetRanDryButNotWhenPaused() {
+        QFETCH(QString, state);
+        QFETCH(bool, low);
+        QTcpServer bridge;
+        QVERIFY(bridge.listen(QHostAddress::LocalHost));
+        int reads = 0;
+        serve(bridge, [&](const QByteArray &line, const QJsonObject &rpc, Respond respond) {
+            if (line.startsWith("GET /zones "))
+                return respond({{"zones", QJsonArray{QJsonObject{{"zone_id", "lms:a"}, {"zone_name", "Lounge"}}}}});
+            if (rpc.isEmpty())
+                return;
+            const auto name = rpc["params"]["name"].toString();
+            if (name == "hifi_now_playing") {
+                respond(toolResult(rpc, QJsonObject{{"zone_id", "lms:a"}, {"state", state},
+                                                    {"title", "Opener"}, {"artist", "Ada"}, {"album", "First"}}));
+            } else if (name == "hifi_queue") {
+                ++reads;
+                respond(toolResult(rpc, QJsonObject{{"zone_id", "lms:a"}, {"count", 0}, {"offset", 0},
+                                                    {"items", QJsonArray{}}}));
+            }
+        });
+
+        Music player;
+        QSignalSpy tracks(&player, &Music::trackChanged);
+        QSignalSpy lowSpy(&player, &Music::queueLow);
+        player.connectBridge(QString("http://127.0.0.1:%1").arg(bridge.serverPort()), {});
+        player.selectZone("lms:a");
+        QTRY_COMPARE(tracks.last().first().toMap()["state"].toString(), state);
+        const auto before = reads;
+        player.checkQueue();
+        QTRY_VERIFY(reads > before);
+        if (low)
+            QTRY_VERIFY(!lowSpy.isEmpty());
+        else {
+            QTest::qWait(200);
+            QVERIFY(lowSpy.isEmpty());
+        }
     }
 
     void bridgeQueuePagesAndSettlesStaleToolRepliesWithoutData() {

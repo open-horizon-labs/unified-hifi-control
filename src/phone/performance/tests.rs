@@ -326,7 +326,6 @@ async fn surprise_plays_one_library_pick_and_owns_exactly_one_refill() {
     assert_eq!(reply["active"], true);
     assert!(stages(&reply).contains(&"Playback confirmed".to_owned()));
     assert!(stages(&reply).contains(&"Queue confirmed".to_owned()));
-    assert!(reply.get("confirmation").is_none());
 }
 
 #[tokio::test]
@@ -542,51 +541,44 @@ async fn library_browsing_wraps_from_a_random_row_through_the_whole_catalog() {
 }
 
 #[tokio::test]
-async fn after_current_asks_first_and_accept_refuses_a_changed_queue() {
+async fn play_next_appends_behind_an_occupied_slot_without_asking() {
     let fake = Fake::new(room("lms:p"));
     let pick = track("lms:p", "t", "Wanted", "W");
     fake.with(|w| {
         w.upcoming = vec![row("Theirs", "T")];
         w.catalog = vec![pick.clone()];
     });
-    let perf = perf();
-    let request = json!({"room":"lms:p","action":"afterCurrent","tracks":[pick]});
-    let asked = cue(&perf, &fake, request.clone()).await;
-    assert_eq!(
-        asked["confirmation"],
-        "“Theirs” is next in Den. “Wanted” would go at the end."
-    );
-    assert!(fake.writes().is_empty());
-    let preview = cue(
-        &perf,
+    let reply = cue(
+        &perf(),
         &fake,
-        json!({"room":"lms:p","action":"preview","query":"Wanted"}),
+        json!({"room":"lms:p","action":"afterCurrent","tracks":[pick]}),
     )
     .await;
-    assert_eq!(preview["confirmation"], asked["confirmation"]);
-    assert!(fake.writes().is_empty());
-    // A passive check never runs while the listener is deciding.
-    cue(&perf, &fake, json!({"room":"lms:p","action":"observe"})).await;
-    fake.with(|w| w.upcoming.push(row("Sneaked in", "S")));
-    let refused = cue(&perf, &fake, json!({"room":"lms:p","action":"accept"})).await;
-    assert!(
-        refused["notice"].as_str().unwrap().contains("changed"),
-        "{refused}"
-    );
-    assert!(fake.writes().is_empty());
-    assert!(refused.get("confirmation").is_none());
-    let nothing = cue(&perf, &fake, json!({"room":"lms:p","action":"accept"})).await;
-    assert_eq!(nothing["notice"], "Nothing is waiting for confirmation.");
-
-    cue(&perf, &fake, request).await;
-    let accepted = cue(&perf, &fake, json!({"room":"lms:p","action":"accept"})).await;
     assert_eq!(fake.writes(), [("lms:p|t".to_owned(), true)]);
-    assert_eq!(fake.titles(), ["Theirs", "Sneaked in", "Wanted"]);
+    assert_eq!(fake.titles(), ["Theirs", "Wanted"]);
     assert_eq!(
-        accepted["notice"],
-        "Added “Wanted” by W to the end of the queue."
+        reply["notice"],
+        "Added “Wanted” by W to the end of the queue. It plays after the 1 track already queued."
     );
-    assert_eq!(accepted["active"], false);
+    assert!(reply.get("confirmation").is_none());
+}
+
+#[tokio::test]
+async fn play_next_in_a_paused_room_plays_now() {
+    let fake = Fake::new(room("lms:p"));
+    let pick = track("lms:p", "t", "Wanted", "W");
+    fake.with(|w| {
+        w.catalog = vec![pick.clone()];
+        w.room.playing = false;
+    });
+    let reply = cue(
+        &perf(),
+        &fake,
+        json!({"room":"lms:p","action":"afterCurrent","tracks":[pick]}),
+    )
+    .await;
+    assert_eq!(fake.writes(), [("lms:p|t".to_owned(), false)]);
+    assert_eq!(reply["notice"], "Playing “Wanted” by W.");
 }
 
 #[tokio::test]
@@ -631,13 +623,12 @@ async fn after_current_with_an_empty_queue_sends_without_asking() {
     let pick = track("lms:p", "t", "Wanted", "W");
     fake.with(|w| w.catalog = vec![pick.clone()]);
     let perf = perf();
-    let reply = cue(
+    cue(
         &perf,
         &fake,
         json!({"room":"lms:p","action":"afterCurrent","tracks":[pick]}),
     )
     .await;
-    assert!(reply.get("confirmation").is_none());
     assert_eq!(fake.titles(), ["Wanted"]);
 }
 
@@ -659,8 +650,8 @@ async fn a_later_occurrence_of_the_current_song_does_not_prove_the_next_slot() {
     assert!(reply["notice"]
         .as_str()
         .unwrap()
-        .starts_with("I can’t see the queue"));
-    assert!(fake.writes().is_empty());
+        .contains("I can’t see the queue"));
+    assert_eq!(fake.writes(), [("lms:p|t".to_owned(), true)]);
 }
 
 #[tokio::test]
@@ -805,33 +796,6 @@ async fn play_now_then_queue_the_rest_proving_each_position() {
 }
 
 #[tokio::test]
-async fn a_foreign_tail_after_play_now_stops_the_rest_of_a_batch() {
-    let fake = Fake::new(room("lms:p"));
-    let picks = [
-        track("lms:p", "t", "Wanted", "W"),
-        track("lms:p", "u", "Another", "A"),
-    ];
-    fake.with(|w| {
-        w.catalog = picks.to_vec();
-        w.replace = false;
-        w.upcoming = vec![row("Later", "L")];
-        w.mode = Mode::Foreign;
-    });
-    let reply = cue(
-        &perf(),
-        &fake,
-        json!({"room":"lms:p","action":"play","tracks":picks}),
-    )
-    .await;
-    assert_eq!(fake.writes(), [("lms:p|t".to_owned(), false)]);
-    assert_eq!(reply["tracks"][0]["title"], "Wanted");
-    assert_eq!(
-        reply["notice"],
-        "Sent 1 of 2 to Den. The queue changed. I left the rest alone."
-    );
-}
-
-#[tokio::test]
 async fn albums_from_direct_search_are_appended_and_proven_once_settled() {
     let fake = Fake::new(room("lms:p"));
     let album = Track {
@@ -859,24 +823,6 @@ async fn albums_from_direct_search_are_appended_and_proven_once_settled() {
     )
     .await;
     assert_eq!(played["notice"], "Playing “Blue” by Joni.", "{played}");
-}
-
-#[tokio::test]
-async fn a_set_does_not_claim_a_foreign_tail_that_clears_after_the_opener() {
-    let fake = library_room();
-    fake.with(|w| {
-        w.upcoming.clear();
-        w.replace = false;
-        w.mode = Mode::TransientForeign;
-    });
-    let reply = cue(&perf(), &fake, json!({"room":"roon:z","action":"surprise"})).await;
-    assert_eq!(reply["active"], false, "{reply}");
-    assert!(reply["notice"]
-        .as_str()
-        .unwrap()
-        .contains("Other music is queued"));
-    assert_eq!(fake.writes().len(), 1);
-    assert!(fake.titles().is_empty());
 }
 
 #[tokio::test]
@@ -992,19 +938,8 @@ async fn refusals_happen_before_any_write() {
         .contains("can’t queue music"));
     fake.with(|w| {
         w.room.can_queue = true;
-        w.room.playing = false;
+        w.mode = Mode::Fail;
     });
-    let paused = cue(
-        &perf,
-        &fake,
-        json!({"room":"lms:p","action":"afterCurrent","tracks":[track("lms:p","t","Here","H")]}),
-    )
-    .await;
-    assert!(paused["notice"]
-        .as_str()
-        .unwrap()
-        .starts_with("Resume playback"));
-    fake.with(|w| w.mode = Mode::Fail);
     let refused = cue(
         &perf,
         &fake,
@@ -1055,7 +990,7 @@ async fn an_unreadable_queue_is_never_treated_as_empty() {
     assert!(next["notice"]
         .as_str()
         .unwrap()
-        .starts_with("I can’t see the queue"));
+        .contains("I can’t see the queue"));
     let surprise = cue(
         &perf,
         &fake,
@@ -1072,7 +1007,7 @@ async fn an_unreadable_queue_is_never_treated_as_empty() {
             .contains("won’t add more"),
         "{surprise}"
     );
-    assert_eq!(fake.writes().len(), 2);
+    assert_eq!(fake.writes().len(), 3);
 }
 
 #[tokio::test]

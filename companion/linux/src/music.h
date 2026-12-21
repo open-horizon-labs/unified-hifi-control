@@ -63,8 +63,7 @@ public:
     // One MCP tool on the bridge, with unwrapped data. A stale reply settles
     // with an error, not data from the previous connection or room.
     void bridgeTool(QString name, QJsonObject arguments, Reply callback);
-    void movePlayback(const QString &room, const QString &action, bool replace);
-    void confirmMove();
+    void movePlayback(const QString &room, const QString &action);
     void cancelMove();
     bool handoffDraining() const { return bool(m_moveWrite); }
     QVariantMap volume() const;
@@ -92,7 +91,6 @@ signals:
     void queueChanged();
     void roomArtists(QStringList artists);
     void connected(QString url,QString session);
-    void confirmReplacement(QString question);
     void handoffSubmitted();
     void handoffDrained(QString uncertainty);
     void moveFinished(QString target, QString message);
@@ -155,8 +153,6 @@ private:
         QString target, room, action, state, recordingRevision;
         QVariantMap recording;
         QJsonObject guards;
-        int count = 0;
-        bool replace = false;
         int observations = 0;
     };
     Move m_move;

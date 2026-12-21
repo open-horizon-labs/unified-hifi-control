@@ -33,9 +33,6 @@ public:
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void run(QString mcpUrl, QString token, QString zoneId, QString profile,
                          QString context, QString prompt);
-    // Forget what the last DJ turn verifiably left in the room. Background turns cannot add music
-    // until an interactive turn changes playback again.
-    Q_INVOKABLE void releaseLease();
     // A cancelled or ended turn still has a playback change in flight. True from the moment
     // cancel() returns; `drained()` follows exactly once when the last such change answers.
     // New DJ turns are refused meanwhile; direct steering should wait for it too.
@@ -55,11 +52,6 @@ signals:
 private:
     enum class Operation { Login, Status, Logout, Run, Hqp };
     struct Job;
-    struct Lease {
-        QString origin;
-        QString zone;
-        mcp::Snapshot room;
-    };
 
     void start(Operation operation, QStringList args);
     std::unique_ptr<Job> prepare(Operation operation, QString profile = {});
@@ -78,6 +70,5 @@ private:
     QPointer<Hqp> m_hqp;
     QString m_hqpPending;
     quint64 m_hqpRequest = 0;
-    std::optional<Lease> m_lease;
     int m_draining = 0;
 };

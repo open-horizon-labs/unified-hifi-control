@@ -12,7 +12,6 @@ void Companion::resetSelections() {
     ++m_scope;
     m_active = m_performing = m_previewing = m_observing = m_observeAgain = false;
     m_catalogPending = m_bridgeSending = false;
-    m_confirmation.clear();
     m_history.clear();
     m_profile.clear();
     m_profiles.clear();
@@ -375,7 +374,7 @@ void Companion::observe() {
 }
 
 bool Companion::nativeSteering() const {
-    return m_active || m_observing || (m_performing && !m_previewing) || !m_confirmation.isEmpty();
+    return m_active || m_observing || (m_performing && !m_previewing);
 }
 
 bool Companion::steeringPending() const {
@@ -409,7 +408,6 @@ void Companion::drainNative() {
     m_active = m_observing = m_observeAgain = false;
     if (!m_previewing)
         m_performing = false;
-    m_confirmation.clear();
     m_nativeEnding = true;
     m_engine->call({{"op", "cue"}, {"action", "end"}, {"room", m_room}, {"sequence", qint64(++m_sequence)}},
                    this, [this](QJsonValue data, QString error) {
@@ -501,14 +499,11 @@ void Companion::cue(QString action, QVariantList tracks, QString query) {
             m_observeAgain = true;
             return;
         }
-        if (!m_active || !m_confirmation.isEmpty())
+        if (!m_active)
             return;
     }
-    if (action == "accept" && m_confirmation.isEmpty())
-        return;
     const auto scope = m_scope;
     quint64 id = 0;
-    const auto confirmation = action == "accept" ? m_confirmation : QString();
     if (observe) {
         m_observing = true;
     } else {
@@ -525,15 +520,9 @@ void Companion::cue(QString action, QVariantList tracks, QString query) {
     if (!query.isEmpty())
         request["query"] = query;
     request["profile"] = m_preferences;
-    auto perform = [this, request = std::move(request), confirmation, scope, id, observe, preview]() mutable {
-        if (!confirmation.isEmpty() && confirmation != m_confirmation) {
-            m_performing = false;
-            return finish(tr("The next track changed. Review the queue and try again."));
-        }
-        if (!preview && !observe) {
+    auto perform = [this, request = std::move(request), scope, id, observe, preview]() mutable {
+        if (!preview && !observe)
             m_observing = m_observeAgain = false;
-            m_confirmation.clear();
-        }
         const auto seq = preview ? m_sequence : ++m_sequence;
         request["sequence"] = qint64(seq);
         callRoom(std::move(request), [this, seq, scope, id, observe, preview](QJsonValue value, QString error) {
@@ -546,10 +535,8 @@ void Companion::cue(QString action, QVariantList tracks, QString query) {
             const bool again = !m_observing && !m_performing && std::exchange(m_observeAgain, false);
             const bool interrupted = value["interrupted"].toBool() || value["stale"].toBool();
             if (error.isEmpty() && !interrupted) {
-                if (!preview) {
+                if (!preview)
                     m_active = value["active"].toBool();
-                    m_confirmation = value["confirmation"].toString();
-                }
                 if (!observe && value["tracks"].isArray())
                     m_preview = value["tracks"].toVariant().toList();
                 if (seq == m_sequence && value["trace"].isArray())

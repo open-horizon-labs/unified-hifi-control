@@ -7,6 +7,7 @@
 #include "music.h"
 #include "taste.h"
 #include "voice.h"
+#include <QDateTime>
 #include <QJsonObject>
 #include <QTimer>
 #include <functional>
@@ -110,8 +111,6 @@ class Backend : public QObject {
     Q_INVOKABLE void loadMoreQueue() { if (pinned()) music.loadMoreQueue(); }
     Q_INVOKABLE bool ask(QString question, const QString &revision);
     Q_INVOKABLE void cancel();
-    // An app-originated queue edit invalidates either DJ's ownership.
-    Q_INVOKABLE void releaseLease();
   signals:
     void changed();
     void hqpRequested();
@@ -127,10 +126,9 @@ class Backend : public QObject {
     bool persist(QJsonObject updates, bool connectionOnly = false);
     void rememberRoom();
     bool saveTaste(QString text, bool completedInterview);
-    enum class Turn { None, Request, Background, Question, Preview, Move, ConfirmMove };
+    enum class Turn { None, Request, Background, Question, Move };
     enum class Audio { None, Recording, Transcribing };
     static bool readOnly(Turn mode);
-    void dismissMove();
     void finishMove(const QString &target, const QString &message);
     void run(QString prompt, Turn mode);
     void launchTurn(QString prompt, Turn mode, QString endpoint, QString bearer);
@@ -180,6 +178,8 @@ class Backend : public QObject {
     Hqp hqp_;
     Companion *companion_ = nullptr;
     Agent agent;
-    QTimer settle, queueWatchdog, confirmationTimeout;
+    QTimer settle, queueWatchdog;
     bool checkAfterTurn = false;
+    // When the listener's latest direction started, so the DJ can honor a requested duration.
+    QDateTime setStarted;
 };
