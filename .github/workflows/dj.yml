@@ -39,6 +39,9 @@ jobs:
           runuser -u tester --preserve-environment -- env HOME=/home/tester bash -ec '
             rustup show active-toolchain
             make css
+            # Build.yml skips DJ-only changes, so lint the code it would have linted here.
+            cargo clippy --locked --features standalone --lib -- -D warnings
+            cargo clippy --locked -p uhc-phone -- -D warnings
             cargo test --locked --features standalone --test phone_engine --test phone_hqp --test api_contract --test mcp_contract
             cargo test --locked --features standalone --test lms_dj_catalog --test musicassistant_provider_auth -- native_search_
             cargo test --locked --features standalone --lib -- phone:: standalone::

@@ -15,10 +15,40 @@ on:
     # annotations, nothing to act on -- leaving a red run against each release for a
     # change that cannot break a build. It is downloaded from the release, not
     # compiled. Skipping it removes the failure and the waste together.
+    #
+    # DJ-only changes are covered by dj.yml (and swift.yml for the iOS companion).
+    # The server build never compiles them: src/phone and src/standalone sit behind
+    # the `standalone` feature, and crates/phone is not a dependency of the server.
+    # A PR that also touches anything else still runs this whole workflow.
     paths-ignore:
       - 'lms-plugin/repo-beta.xml'
+      - 'companion/linux/**'
+      - 'companion/android/**'
+      - 'companion/dj/**'
+      - 'companion/apple_music_ios/**'
+      - 'crates/phone/**'
+      - 'src/phone.rs'
+      - 'src/phone/**'
+      - 'src/standalone.rs'
+      - 'src/standalone/**'
+      - 'tests/phone_*.rs'
+      - '.github/workflows/dj.yml'
   push:
     branches: [v3, v4, 'feature/**']
+    # Same DJ-only exclusion as pull requests. Path filters never apply to tag
+    # pushes, so releases still build everything.
+    paths-ignore:
+      - 'companion/linux/**'
+      - 'companion/android/**'
+      - 'companion/dj/**'
+      - 'companion/apple_music_ios/**'
+      - 'crates/phone/**'
+      - 'src/phone.rs'
+      - 'src/phone/**'
+      - 'src/standalone.rs'
+      - 'src/standalone/**'
+      - 'tests/phone_*.rs'
+      - '.github/workflows/dj.yml'
     # Tag pushes are the single release trigger. `release: [published]` used to be
     # listed here as well, which meant `gh release create` — the way releases are
     # actually cut — fired both events for the same commit and built the entire
