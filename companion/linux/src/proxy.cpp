@@ -40,9 +40,8 @@ using mcp::Mode;
 
 struct ToolPolicy {
     QStringList reads = {};  // An empty string denotes a tool without an action.
-    QStringList interactiveWrites = {};
+    QStringList writes = {};  // Allowed in interactive and background turns.
     QString defaultAction = {};
-    QStringList queueAppends = {};  // Also allowed in background mode.
 };
 
 const QHash<QString, ToolPolicy> &toolPolicies()
@@ -61,8 +60,8 @@ const QHash<QString, ToolPolicy> &toolPolicies()
                                        "prev", "next", "seek", "repeat_off", "repeat_context",
                                        "repeat_track", "shuffle_on", "shuffle_off", "set_repeat",
                                        "set_shuffle", "set_auto_radio"}}},
-        {"hifi_play", {{}, {"play", "radio"}, "play", {"queue"}}},
-        {"hifi_play_ref", {{}, {"play", "next", "shuffle", "radio"}, "play", {"queue"}}},
+        {"hifi_play", {{}, {"play", "radio", "queue"}, "play"}},
+        {"hifi_play_ref", {{}, {"play", "next", "shuffle", "radio", "queue"}, "play"}},
         {"hifi_collections", {{"browse", "playlists", "favorites", "streaming_services", "streaming_browse",
                                "streaming_album", "streaming_playlist", "streaming_artist_albums",
                                "streaming_search_artist_albums"}}},
@@ -244,70 +243,6 @@ QString normalized(const QString &text)
     return out.simplified();
 }
 
-QJsonObject envelope(const QJsonObject &result)
-{
-    return result.value("structuredContent").toObject();
-}
-
-QJsonObject resultData(const QJsonObject &result)
-{
-    const auto fields = envelope(result);
-    if (result.value("isError").toBool() || fields.value("outcome") != QStringLiteral("ok"))
-        return {};
-    return fields.value("data").toObject();
-}
-
-QString text(const QJsonObject &object, const char *key)
-{
-    return object.value(QLatin1StringView(key)).toString();
-}
-
-bool reportsZone(const QJsonObject &result, const QJsonObject &data, const QString &zone)
-{
-    const auto payload = data.value("zone_id");
-    const auto scope = envelope(result).value("scope").toObject().value("zone_id");
-    // Music Assistant reports scope in the envelope; Roon and Lyrion also identify the page.
-    if (!payload.isUndefined() && payload.toString() != zone)
-        return false;
-    if (!scope.isUndefined() && scope.toString() != zone)
-        return false;
-    return !payload.isUndefined() || !scope.isUndefined();
-}
-
-bool appendObservable(const mcp::Snapshot &snapshot)
-{
-    return snapshot.queueKnown && !snapshot.truncated &&
-           (snapshot.state == u"stopped" ||
-            ((snapshot.state == u"playing" || snapshot.state == u"paused") && !snapshot.title.isEmpty()));
-}
-
-std::optional<mcp::Snapshot> playback(const QJsonObject &data)
-{
-    const auto state = text(data, "state").toLower();
-    if (state.isEmpty())
-        return std::nullopt;
-    mcp::Snapshot room;
-    room.state = state;
-    room.title = normalized(text(data, "title"));
-    room.current = mcp::recordingKey(text(data, "title"), text(data, "artist"));
-    room.queueKnown = false;
-    return room;
-}
-
-bool zoneQueue(const QString &zone)
-{
-    // Spotify supplies an account queue, not evidence for a specific speaker. Other transport-only
-    // providers cannot read a queue at all, but can still honor an explicit playback request.
-    return zone.startsWith(QStringLiteral("roon:")) || zone.startsWith(QStringLiteral("lms:")) ||
-           zone.startsWith(QStringLiteral("musicassistant:"));
-}
-
-bool playbackTool(const QString &name)
-{
-    return name == QStringLiteral("hifi_play") || name == QStringLiteral("hifi_play_ref") ||
-           name == QStringLiteral("hifi_control") || name == QStringLiteral("hifi_queue");
-}
-
 QJsonObject listing(QJsonArray tools = {})
 {
     return {{"tools", std::move(tools)}, {"resultType", "complete"}, {"cacheScope", "private"}, {"ttlMs", 0}};
@@ -466,26 +401,6 @@ QJsonObject hqpResult(const QJsonObject &data)
     return {{"structuredContent", data}, {"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", text}}}}};
 }
 
-// Messages read by the model. They tell it what to return, so a refused write ends the set cleanly.
-const auto noLease = QStringLiteral(
-    "No verified DJ set is leased for this room, so nothing may be added. Make no change and return keepPlaying false.");
-const auto foreignEdit = QStringLiteral(
-    "This room's playback or queue changed while the DJ was deciding. Leave it alone and return keepPlaying false.");
-const auto staleEvent = QStringLiteral(
-    "Playback moved past the track this event was raised for. Make no change and return keepPlaying true; the app "
-    "will send a fresh event.");
-const auto notPlaying = QStringLiteral(
-    "This room is not playing. Leave the queue alone and return keepPlaying false.");
-const auto unreadable = QStringLiteral(
-    "This room's playback and queue could not be confirmed. Leave it alone and return keepPlaying false.");
-const auto unconfirmedAppend = QStringLiteral(
-    "The player accepted the append, but the queue addition could not be confirmed. Don't retry; return keepPlaying false.");
-const auto halted = QStringLiteral(
-    "An earlier change in this turn was refused or is uncertain. Don't retry; return keepPlaying false.");
-const auto healthy = QStringLiteral(
-    "This room already has music queued. Leave it alone and return keepPlaying true.");
-const auto filled = QStringLiteral(
-    "This event already added two picks. Leave the queue alone and return keepPlaying true.");
 }
 
 namespace mcp {
@@ -500,8 +415,6 @@ std::optional<Mode> parseMode(QStringView text)
         return Mode::Interview;
     if (text == u"question")
         return Mode::Question;
-    if (text == u"preview")
-        return Mode::Preview;
     return std::nullopt;
 }
 
@@ -512,7 +425,6 @@ QString modeName(Mode mode)
     case Mode::Background: return QStringLiteral("background");
     case Mode::Interview: return QStringLiteral("interview");
     case Mode::Question: return QStringLiteral("question");
-    case Mode::Preview: return QStringLiteral("preview");
     }
     return {};
 }
@@ -577,102 +489,11 @@ QJsonObject hqpHandoffContext(const QJsonObject &snapshot, const QJsonArray &pro
     return {{"status", hqpReadback(snapshot)}, {"controls", controls}};
 }
 
-QString recordingKey(const QString &title, const QString &artist)
-{
-    return normalized(title) + QChar(u'\x1f') + normalized(artist);
-}
-
-std::optional<Snapshot> snapshot(const QJsonObject &nowPlaying, const QJsonObject &queue)
-{
-    const auto playing = resultData(nowPlaying);
-    const auto page = resultData(queue);
-    const auto zone = text(playing, "zone_id");
-    auto room = playback(playing);
-    if (!room || (!zone.isEmpty() && (!zoneQueue(zone) || page.value("zone_id").toString(zone) != zone)) ||
-        !page.value("items").isArray())
-        return std::nullopt;
-    const auto offset = page.value("offset");
-    if (!offset.isUndefined() && offset.toInteger(-1) != 0)
-        return std::nullopt;
-    const auto items = page.value("items").toArray();
-    const auto activeQueue = page.value("queue").toObject();  // Music Assistant's full-queue metadata
-    const bool hasCurrent = room->state == u"playing" || room->state == u"paused";
-    qsizetype first = 0;
-    if (!activeQueue.isEmpty()) {
-        const auto at = activeQueue.value("current_index").toInteger(-1);
-        if (at < 0 && hasCurrent)
-            return std::nullopt;
-        if (at >= items.size())  // current entry fell outside the returned prefix
-            return std::nullopt;
-        first = std::max<qint64>(at, 0);
-    }
-    room->queue.reserve(items.size() - first);
-    for (auto i = first; i < items.size(); ++i) {
-        const auto item = items.at(i).toObject();
-        const auto lines = item.value("three_line").toObject();
-        const auto media = item.value("media_item").toObject();
-        const auto artists = media.value("artists").toArray();
-        const auto title = item.value("title").toString(lines.value("line1").toString(
-            media.value("name").toString(item.value("name").toString())));
-        const auto artist = item.value("artist").toString(lines.value("line2").toString(
-            artists.isEmpty() ? media.value("artist").toString(item.value("subtitle").toString())
-                              : artists.first().toObject().value("name").toString()));
-        if (normalized(title).isEmpty())
-            return std::nullopt;  // don't lease unidentifiable queue entries
-        room->queue << recordingKey(title, artist);
-    }
-    if ((!activeQueue.isEmpty() || !offset.isUndefined()) && hasCurrent &&
-        (room->queue.isEmpty() || room->queue.first() != room->current))
-        return std::nullopt;  // current-relative providers raced the now-playing read
-    const auto next = page.value("next_offset");
-    room->truncated = page.value("truncated").toBool() || next.isDouble() ||
-        page.value("count").toInteger() > items.size() || page.value("total").toInteger() > items.size() ||
-        activeQueue.value("items").toInteger() > items.size();
-    const auto guard = page.value("guard").toObject();
-    room->revision = page.value("queue_revision").toString(guard.value("revision").toString());
-    room->queueIdentity = activeQueue.isEmpty() ? guard.value("queue") : activeQueue.value("queue_id");
-    room->queueKnown = true;
-    return room;
-}
-
-bool follows(const Snapshot &baseline, const Snapshot &fresh)
-{
-    if (baseline.state != fresh.state || (baseline.queueKnown && !fresh.queueKnown))
-        return false;
-    if (!baseline.queueKnown)
-        return baseline.current == fresh.current;
-    if (baseline.queueIdentity != fresh.queueIdentity)
-        return false;
-    const auto size = baseline.queue.size();
-    for (qsizetype consumed = 0; consumed <= size; ++consumed) {
-        const auto kept = size - consumed;
-        if (fresh.queue.size() < kept ||
-            !std::equal(baseline.queue.cbegin() + consumed, baseline.queue.cend(), fresh.queue.cbegin()))
-            continue;
-        // A longer page is only acceptable when the earlier read could not see the rest.
-        if (fresh.queue.size() > kept && (!baseline.truncated || consumed == 0))
-            continue;
-        if (consumed == 0) {
-            if (fresh.current == baseline.current && baseline.truncated == fresh.truncated &&
-                (baseline.revision.isEmpty() || baseline.revision == fresh.revision))
-                return true;
-            continue;
-        }
-        // Playback advanced onto the last consumed item, or onto the new head when the provider
-        // lists the playing track first. Items vanishing while the track stays put are an edit.
-        if (!fresh.title.isEmpty() && fresh.current != baseline.current &&
-            (baseline.queue.at(consumed - 1) == fresh.current ||
-             (consumed < size && baseline.queue.at(consumed) == fresh.current)))
-            return true;
-    }
-    return false;
-}
-
 Gate::Gate(Turn turn, Upstream &upstream, QObject *parent)
     : Gate(std::move(turn), &upstream, parent) {}
 
 Gate::Gate(Turn turn, Upstream *upstream, QObject *parent)
-    : QObject(parent), m_turn(std::move(turn)), m_upstream(upstream), m_baseline(m_turn.lease)
+    : QObject(parent), m_turn(std::move(turn)), m_upstream(upstream)
 {
     Q_ASSERT(m_turn.hqp || m_upstream);
 }
@@ -748,7 +569,6 @@ void Gate::hold(const QJsonValue &id)
         // The operation may still complete upstream. Never let a later call overtake it.
         trace(QStringLiteral("DJ tool"), QStringLiteral("Timed out; music tools revoked for this turn"));
         m_pending = false;
-        m_halted = true;
         error(m_pendingId, -32000, QStringLiteral("The music request timed out. Check playback before retrying."));
         revoke();
     });
@@ -776,12 +596,6 @@ void Gate::error(const QJsonValue &id, int code, const QString &message)
 void Gate::trace(const QString &stage, const QString &detail)
 {
     emit traced(stage, detail);
-}
-
-void Gate::refuse(const QJsonValue &id, const QString &stage, const QString &message)
-{
-    trace(stage, message);
-    error(id, -32000, message);
 }
 
 void Gate::dispatch(const QJsonObject &request)
@@ -823,18 +637,6 @@ void Gate::dispatch(const QJsonObject &request)
             return listHqpTools(id);
         if (m_turn.mode == Mode::Interview)
             return result(id, listing());
-        // Codex discovers tools before deciding. An interactive turn without a prior lease needs
-        // evidence from that moment, not a baseline freshly invented just before its first write.
-        if (m_turn.mode == Mode::Interactive && !m_baseline && !std::exchange(m_primed, true)) {
-            hold(id);
-            const auto generation = m_generation;
-            return capture([this, id, generation](std::optional<Snapshot> room) {
-                if (!current(generation))
-                    return;
-                m_baseline = std::move(room);
-                listTools(id);
-            });
-        }
         listTools(id);
     } else if (method == QStringLiteral("tools/call")) {
         if (m_turn.hqp)
@@ -967,10 +769,7 @@ void Gate::listTools(const QJsonValue &id)
         const auto &policies = toolPolicies();
         for (const auto &entry : tools.toArray()) {
             const auto policy = policies.constFind(entry.toObject().value("name").toString());
-            if (policy != policies.cend() &&
-                (!policy->reads.isEmpty() || m_turn.mode == Mode::Interactive ||
-                 (m_turn.mode == Mode::Background && m_baseline && m_baseline->queueKnown &&
-                  !m_baseline->truncated && !m_turn.trigger.isEmpty() && !policy->queueAppends.isEmpty())))
+            if (policy != policies.cend() && (!policy->reads.isEmpty() || canWrite(m_turn.mode)))
                 allowed.append(entry);
         }
         result(id, listing(std::move(allowed)));
@@ -1011,136 +810,41 @@ void Gate::callTool(const QJsonValue &id, const QJsonObject &params)
          action == u"set_shuffle" || action.startsWith(u"shuffle_")))
         return deny(QStringLiteral("Review HQPlayer repeat and shuffle in the HQPlayer panel."));
     const bool allowed = (selector.isUndefined() || !action.isEmpty()) &&
-        (read || (canWrite(mode) && policy->queueAppends.contains(action)) ||
-         (mode == Mode::Interactive && policy->interactiveWrites.contains(action)));
+        (read || (canWrite(mode) && policy->writes.contains(action)));
     if (!allowed) {
-        return deny(mode == Mode::Background ? QStringLiteral("Background mode allows only reads and explicit queue appends.")
-                    : mode == Mode::Question ? QStringLiteral("Question mode allows only reads.")
-                    : mode == Mode::Preview ? QStringLiteral("Preview mode allows only reads. Suggest music; don't change playback.")
-                    : QStringLiteral("Tool action not available on this proxy."));
+        return deny(mode == Mode::Question ? QStringLiteral("Question mode allows only reads.")
+                                           : QStringLiteral("Tool action not available on this proxy."));
     }
     // Pin the permitted default instead of relying on the bridge's default for read-only turns.
     if (!canWrite(mode) && selector.isUndefined() && !action.isEmpty())
         arguments.insert("action", action);
     // Forward the checked arguments, pinning even tools for which zone_id is optional.
     arguments.insert("zone_id", m_turn.zone);
-    if (read)
-        forward(id, name, arguments, action, Effect::Read);
-    else if (playbackTool(name))
-        guardedWrite(id, name, arguments, action);
-    else
-        forward(id, name, arguments, action, Effect::LibraryWrite);
+    forward(id, name, arguments, action, !read);
 }
 
 void Gate::forward(const QJsonValue &id, const QString &name, const QJsonObject &arguments,
-                   const QString &action, Effect effect)
+                   const QString &action, bool write)
 {
     if (m_revoked)
         return;
     hold(id);
     const auto generation = m_generation;
-    const bool write = effect == Effect::PlaybackWrite;
-    ask(name, arguments, [this, id, name, action, write, effect, generation](
-                             QJsonObject outcome, QString failure) {
+    ask(name, arguments, [this, id, name, action, write, generation](QJsonObject outcome, QString failure) {
         if (!current(generation))
             return;
         const auto stage = QStringLiteral("DJ tool · %1").arg(name);
         const auto detail = action.isEmpty() ? QStringLiteral("read") : action;
         if (!failure.isEmpty()) {
-            m_halted = m_halted || write;
             trace(stage, detail + QStringLiteral(" · failed"));
             error(id, -32000, failure);
             return;
         }
         const bool refused = outcome.value("isError").toBool();
         trace(stage, detail + (refused ? QStringLiteral(" · refused by player")
-                           : effect != Effect::Read ? QStringLiteral(" · accepted by player") : QStringLiteral(" · ok")));
-        if (!write || refused) {
-            m_halted = m_halted || write;
-            result(id, outcome);
-            return;
-        }
-        if (envelope(outcome).value("outcome") != QStringLiteral("accepted")) {
-            m_halted = true;
-            return refuse(id, stage, halted);
-        }
-        ++m_writes;
-        // Acceptance alone does not confirm a change or grant a new lease.
-        hold(id);
-        capture([this, id, outcome = std::move(outcome), name, action, generation](std::optional<Snapshot> room) {
-            if (!current(generation))
-                return;
-            if (action == u"queue") {
-                const bool added = room && appendObservable(*room) && room->queueIdentity == m_baseline->queueIdentity &&
-                    room->queue.size() > m_baseline->queue.size() && room->current == m_baseline->current &&
-                    room->state == m_baseline->state && std::equal(m_baseline->queue.cbegin(),
-                        m_baseline->queue.cend(), room->queue.cbegin());
-                if (!added) {
-                    m_halted = true;
-                    return refuse(id, QStringLiteral("DJ guard"), unconfirmedAppend);
-                }
-                m_verifiedWrite = true;
-            } else if (!room || (m_baseline->queueKnown && !room->queueKnown)) {
-                m_halted = true;
-                trace(QStringLiteral("DJ guard"), QStringLiteral("Could not read back the room after a change"));
-            } else if ((name == QStringLiteral("hifi_play") || name == QStringLiteral("hifi_play_ref")) &&
-                       (action == QStringLiteral("play") || action == QStringLiteral("radio") ||
-                        action == QStringLiteral("shuffle"))) {
-                m_verifiedWrite |= room->state == QStringLiteral("playing") && !room->title.isEmpty() &&
-                    (room->current != m_baseline->current || room->state != m_baseline->state ||
-                     room->queue != m_baseline->queue);
-            }
-            if (room && !m_halted)
-                m_baseline = std::move(room);
-            result(id, outcome);
-        });
-    }, effect != Effect::Read);
-}
-
-void Gate::guardedWrite(const QJsonValue &id, const QString &name, const QJsonObject &arguments,
-                        const QString &action)
-{
-    const auto stage = QStringLiteral("DJ guard");
-    const bool background = m_turn.mode == Mode::Background;
-    if (m_foreign)
-        return refuse(id, stage, foreignEdit);
-    if (m_halted)
-        return refuse(id, stage, halted);
-    if (background && (!m_baseline || !m_baseline->queueKnown || m_baseline->truncated || m_turn.trigger.isEmpty()))
-        return refuse(id, stage, noLease);
-    if (background && m_writes == 2)
-        return refuse(id, stage, filled);
-    // Check before every write, including the first interactive change after tool discovery.
-    hold(id);
-    const auto generation = m_generation;
-    capture([this, id, name, arguments, action, background, generation, stage](std::optional<Snapshot> room) {
-        if (!current(generation))
-            return;
-        if (!room || (!m_baseline && m_primed) ||
-            (action == u"queue" && (!appendObservable(*room) || (m_baseline && !appendObservable(*m_baseline))))) {
-            m_halted = true;
-            return refuse(id, stage, unreadable);
-        }
-        if (m_baseline && !follows(*m_baseline, *room)) {
-            m_foreign = true;
-            return refuse(id, stage, foreignEdit);
-        }
-        if (background) {
-            if (room->state != QStringLiteral("playing")) {
-                m_halted = true;
-                return refuse(id, stage, notPlaying);
-            }
-            if (room->current != m_turn.trigger)
-                return refuse(id, stage, staleEvent);
-            const auto upcoming = room->queue.size() -
-                int(!room->queue.isEmpty() && room->queue.first() == room->current);
-            if (m_writes == 0 && upcoming > 1)
-                return refuse(id, stage, healthy);
-            trace(stage, QStringLiteral("Room unchanged since the DJ last verified it"));
-        }
-        m_baseline = std::move(room);
-        forward(id, name, arguments, action, Effect::PlaybackWrite);
-    });
+                           : write ? QStringLiteral(" · accepted by player") : QStringLiteral(" · ok")));
+        result(id, outcome);
+    }, write);
 }
 
 Reply Gate::counted(Reply reply)
@@ -1163,63 +867,6 @@ void Gate::ask(const QString &name, const QJsonObject &arguments, Reply reply, b
 {
     // Only changes are awaited after a revoke; a late read has no effect.
     m_upstream->call(name, arguments, this, write ? counted(std::move(reply)) : std::move(reply));
-}
-
-void Gate::capture(std::function<void(std::optional<Snapshot>)> done)
-{
-    const QJsonObject zone{{"zone_id", m_turn.zone}};
-    const auto generation = m_generation;
-    ask(QStringLiteral("hifi_now_playing"), zone,
-        [this, generation, done = std::move(done)](QJsonObject playing, QString failure) mutable {
-        if (!failure.isEmpty() || generation != m_generation)
-            return done(std::nullopt);
-        const auto data = resultData(playing);
-        auto room = playback(data);
-        if (!room || !reportsZone(playing, data, m_turn.zone))
-            return done(std::nullopt);
-        if (!zoneQueue(m_turn.zone))
-            return done(std::move(room));
-        ask(QStringLiteral("hifi_queue"), {{"action", "read"}, {"zone_id", m_turn.zone}},
-            [zone = m_turn.zone, playing = std::move(playing), room = std::move(room),
-             done = std::move(done)](QJsonObject queue, QString failure) mutable {
-            if (failure.isEmpty() && reportsZone(queue, resultData(queue), zone)) {
-                if (auto verified = snapshot(playing, queue))
-                    return done(std::move(verified));
-            }
-            done(std::move(room));
-        });
-    });
-}
-
-void Gate::settle(std::function<void(std::optional<Snapshot>, bool)> done)
-{
-    if (m_turn.hqp || !canWrite(m_turn.mode) || !idle() || m_foreign || m_halted || !m_baseline ||
-        !m_baseline->queueKnown || m_baseline->truncated || (!m_verifiedWrite && !m_turn.lease)) {
-        done(std::nullopt, m_foreign);
-        return;
-    }
-    auto pending = std::make_shared<std::function<void(std::optional<Snapshot>, bool)>>(std::move(done));
-    QTimer::singleShot(requestTimeoutMs, this, [pending] {
-        if (auto finish = std::exchange(*pending, nullptr))
-            finish(std::nullopt, false);
-    });
-    capture([this, pending](std::optional<Snapshot> room) {
-        auto finish = std::exchange(*pending, nullptr);
-        if (!finish)
-            return;
-        const auto stage = QStringLiteral("DJ lease");
-        if (!room || !room->queueKnown || room->truncated || room->state != QStringLiteral("playing")) {
-            trace(stage, QStringLiteral("No verified room state to continue from"));
-            return finish(std::nullopt, m_foreign);
-        }
-        // A change found after the last own write is never folded into the lease.
-        if (m_foreign || !follows(*m_baseline, *room)) {
-            trace(stage, QStringLiteral("Room changed by another controller; the set stops here"));
-            return finish(std::nullopt, true);
-        }
-        trace(stage, QStringLiteral("Room verified; the set may continue"));
-        finish(std::move(room), false);
-    });
 }
 
 }  // namespace mcp
@@ -1366,7 +1013,7 @@ int runProxy(int argc, char **argv)
         return relay(argv[3]);
     if (argc != 5 || QByteArrayView(argv[1]) != QByteArrayView("--mcp-proxy")) {
         std::fputs("Usage: hiphidj --mcp-proxy <HTTP(S) URL ending in /mcp> <prefixed zone id> "
-                   "interactive|background|interview|question|preview\n", stderr);
+                   "interactive|background|interview|question\n", stderr);
         return 2;
     }
     const QUrl endpoint(QString::fromLocal8Bit(argv[2]), QUrl::StrictMode);
@@ -1390,8 +1037,7 @@ int runProxy(int argc, char **argv)
     }
     QCoreApplication app(argc, argv);
     const auto upstream = mcp::httpUpstream(endpoint, token);
-    // Without a lease from an app turn, a stand-alone background session can read but never write.
-    mcp::Gate gate({zone, *mode, std::nullopt, {}}, *upstream);
+    mcp::Gate gate({zone, *mode}, *upstream);
     StdioTransport transport(gate);
     const int status = app.exec();
     ::fcntl(STDOUT_FILENO, F_SETFL, outputFlags);

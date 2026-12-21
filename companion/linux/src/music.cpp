@@ -756,7 +756,7 @@ void Music::endMove(QString error) {
         emit moveFinished(move.target, tr("Playback moved to %1.").arg(move.room));
 }
 
-void Music::movePlayback(const QString &room, const QString &action, bool replace) {
+void Music::movePlayback(const QString &room, const QString &action) {
     if (!m_move.target.isEmpty())
         return;
     if (m_moveWrite)
@@ -765,7 +765,6 @@ void Music::movePlayback(const QString &room, const QString &action, bool replac
     if (action != "transfer" && (provider != "lms" || (action != "copy" && action != "swap")))
         return endMove(tr("Copy and swap require two Lyrion rooms."));
     m_move.action = action;
-    m_move.replace = replace;
     m_move.state = m_track.value("state").toString();
     if (!online() || m_transportReply ||
         (m_move.state != "playing" && !(provider == "lms" && m_move.state == "paused")) ||
@@ -826,19 +825,10 @@ void Music::readDestination() {
             return endMove(tr("I couldn’t verify the queue in %1.").arg(m_move.room));
         if (!count && m_move.action == "swap")
             return endMove(tr("Both rooms need a queue to swap. %1 is empty.").arg(m_move.room));
-        m_move.count = count;
         if (count)
             m_move.guards = {{"queue_ref", ref}, {"queue_revision", revision}};
         checkMove();
     });
-}
-
-void Music::confirmMove() {
-    // Recheck the pair and recording, never refresh the approved destination guards.
-    if (m_move.guards.isEmpty() || m_move.replace)
-        return;
-    m_move.replace = true;
-    checkMove();
 }
 
 void Music::checkMove() {
@@ -847,13 +837,12 @@ void Music::checkMove() {
     call(m_moveReply, "hifi_zones", {}, readTimeoutMs, [this](QJsonValue data, QString error, QString) {
         if (!error.isEmpty())
             return endMove(error);
-        QString from, to, source;
+        QString from, to;
         for (const auto &entry : data.toArray()) {
             const auto zone = entry.toObject();
             const auto id = zone.value("zone_id").toString();
             if (id == m_zone) {
                 from = zone.value("state").toString();
-                source = zone.value("zone_name").toString();
             }
             if (zone.value("zone_name").toString().simplified().compare(m_move.room, Qt::CaseInsensitive) == 0) {
                 if (id != m_move.target)
@@ -865,10 +854,8 @@ void Music::checkMove() {
         if (from.isEmpty() || to.isEmpty())
             return endMove(tr("The room list changed. Check the destination and try again."));
         if (!m_move.observations) {
-            if (from != m_move.state)
-                return endMove(tr("The track changed. Ask again to move the current music."));
-            if (!idle(to) && !(m_zone.startsWith("lms:") && to == "playing"))
-                return endMove(tr("Pause %1 before moving playback there.").arg(m_move.room));
+            // The listener's music may have advanced since the request: move what plays now.
+            m_move.state = from;
         } else if ((m_move.action == "transfer" && !idle(from)) ||
                    (m_move.action == "copy" && from != m_move.state) || to != m_move.state) {
             if (++m_move.observations <= 6)
@@ -877,7 +864,7 @@ void Music::checkMove() {
         }
         const auto id = m_move.observations ? m_move.target : m_zone;
         call(m_moveReply, "hifi_now_playing", {{"zone_id", id}}, readTimeoutMs,
-             [this, id, source](QJsonValue value, QString error, QString) {
+             [this, id](QJsonValue value, QString error, QString) {
             const auto current = value.toObject();
             if (!error.isEmpty())
                 return endMove(error);
@@ -888,20 +875,17 @@ void Music::checkMove() {
                     return m_moveCheck.start(500);
                 return endMove(matches ? QString() : tr("Queue change not confirmed. Check both rooms before trying again."));
             }
-            if (!matches || m_transportReply || m_track.value("state") != m_move.state ||
-                m_track.value("recordingRevision").toString() != m_move.recordingRevision ||
-                !matchesMusic(QJsonObject::fromVariantMap(m_move.recording), m_track))
-                return endMove(tr("The track changed. Ask again to move the current music."));
-            if (m_move.count && !m_move.replace) {
-                if (source.trimmed().isEmpty())
-                    return endMove(tr("The room list changed. Check the destination and try again."));
-                const auto question = m_move.action == "swap"
-                    ? tr("%1 has a queue of %2. Swap it with the queue in %3?")
-                    : m_move.action == "copy"
-                    ? tr("%1 has a queue of %2. Replace it with a copy of the queue from %3?")
-                    : tr("%1 has a queue of %2. Replace it and move the queue out of %3?");
-                emit confirmReplacement(question.arg(m_move.room, QString::number(m_move.count), source));
-                return;
+            if (current.value("zone_id") != id)
+                return endMove(tr("The room list changed. Check the destination and try again."));
+            if (m_transportReply)
+                return endMove(tr("The previous playback change is still in progress. Try again."));
+            if (!matches) {
+                // Follow what the source plays now rather than refusing.
+                m_move.state = current.value("state").toString();
+                m_move.recording.clear();
+                for (const auto &field : itemFields)
+                    m_move.recording.insert(field, current.value(field).toVariant());
+                m_move.recordingRevision = m_track.value("recordingRevision").toString();
             }
             submitMove();
         });
@@ -1047,7 +1031,10 @@ void Music::checkQueue() {
     if (!online() || m_zone.isEmpty() || m_queueReply || (m_local && !m_track.value("canReadQueue").toBool()))
         return;
     readQueuePage(m_queueReply, 0, [this](QVariantMap queue, QString error) {
-        if (m_track.value("state").toString().compare(QStringLiteral("playing"), Qt::CaseInsensitive))
+        // Paused is the listener's choice; stopped means the set ran dry.
+        const auto state = m_track.value("state").toString();
+        if (state.compare(QStringLiteral("playing"), Qt::CaseInsensitive) &&
+            state.compare(QStringLiteral("stopped"), Qt::CaseInsensitive))
             return;
         if (!error.isEmpty()) {
             emit failed(error);

@@ -685,8 +685,9 @@ class BackendTests : public QObject {
         QTest::addColumn<bool>("askAboutTrack");
         QTest::addColumn<bool>("readOnly");
         QTest::newRow("explicit-question") << QString("Who produced this?") << true << true;
-        QTest::newRow("typed-question") << QString("Who produced this") << false << true;
-        QTest::newRow("typed-preview") << QString("Suggest a quieter next track") << false << true;
+        // Typed text always reaches the DJ as a request; only the Ask button is read-only.
+        QTest::newRow("typed-question") << QString("Who produced this") << false << false;
+        QTest::newRow("typed-suggestion") << QString("Suggest a quieter next track") << false << false;
         QTest::newRow("typed-request") << QString("Could you play something quiet?") << false << false;
     }
 
@@ -748,7 +749,7 @@ echo '{"message":"A few suggestions.","keepPlaying":false,"updatedProfile":"Do n
         item["state"] = "paused";
         dj.setProperty("track", item);
         dj.setProperty("active", true);
-        QVERIFY(dj.send("Suggest alternate versions"));
+        QVERIFY(dj.ask("Suggest alternate versions", dj.property("trackRevision").toString()));
         QVERIFY(dj.property("busy").toBool());
         QCOMPARE(dj.transportAction(), "play");
         QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 3000);
@@ -757,7 +758,56 @@ echo '{"message":"A few suggestions.","keepPlaying":false,"updatedProfile":"Do n
         QCOMPARE(dj.profileText(), "My taste");
     }
 
-    void pausingEndsTheModelsSet() {
+    void typedTextAlwaysReachesTheDjWithTheConversation() {
+        QTemporaryDir dir;
+        const auto restore = useCodexFixture(dir);
+        // The first turn asks a clarifying question; every later turn answers plainly.
+        QVERIFY(write(dir.filePath("codex"), QStringLiteral(R"(#!/bin/sh
+cat >>'%1/inputs'
+echo >>'%1/inputs'
+if [ -e '%1/asked' ]; then
+  echo '{"message":"Queued an hour.","keepPlaying":false,"updatedProfile":null,"moveToRoom":null}' >response.json
+else
+  : >'%1/asked'
+  echo '{"message":"Which Roon profile should I use, Muness or Emily?","keepPlaying":false,"updatedProfile":null,"moveToRoom":null}' >response.json
+fi
+)").arg(dir.path()).toUtf8()));
+        QVERIFY(QFile::setPermissions(dir.filePath("codex"), QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        QVERIFY(write(dir.filePath("listener.json"), "{\"version\":1,\"url\":\"http://127.0.0.1:9\"}"));
+        Backend dj(dir.path());
+        pin(dj);
+        dj.setProperty("signedIn", true);
+        dj.setProperty("track", playing(song));
+        const auto turns = [&] {
+            QList<QJsonObject> requests;
+            for (const auto &line : read(dir.filePath("inputs")).split('\n'))
+                if (!line.trimmed().isEmpty())
+                    requests << QJsonDocument::fromJson(line).object();
+            return requests;
+        };
+
+        QVERIFY(dj.send("Queue up an hour of older Christmas music"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 3000);
+        // A question mark is how listeners answer, not a sign they changed the subject.
+        QVERIFY(dj.send("huh? Muness, but why does that matter?"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 3000);
+        auto requests = turns();
+        QCOMPARE(requests.size(), 2);
+        QCOMPARE(requests[1].value("mode").toString(), "interactive");
+        QCOMPARE(requests[1].value("prompt").toString(), "huh? Muness, but why does that matter?");
+        QVERIFY(requests[1].value("context").toObject().value("conversation").toString().contains("Which Roon profile"));
+        QVERIFY(!dj.property("conversation").toString().contains("About Night Game"));
+
+        // A typed question about the recording is still the DJ's, so it can act on a follow-up.
+        QVERIFY(dj.send("Who wrote this?"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 3000);
+        requests = turns();
+        QCOMPARE(requests.size(), 3);
+        QCOMPARE(requests[2].value("mode").toString(), "interactive");
+        QCOMPARE(requests[2].value("prompt").toString(), "Who wrote this?");
+    }
+
+    void pausingOrSkippingKeepsTheModelsSet() {
         QTemporaryDir dir;
         Backend dj(dir.path());
         pin(dj);
@@ -765,7 +815,25 @@ echo '{"message":"A few suggestions.","keepPlaying":false,"updatedProfile":"Do n
         dj.setProperty("track", playing(QVariantMap(song)));
         // Not a network call: no bridge is connected, so only the app's own state is checked.
         dj.transport("pause");
-        QVERIFY(!dj.property("active").toBool());
+        QVERIFY(dj.property("active").toBool());
+        dj.nextTrack(dj.property("trackRevision").toString());
+        QVERIFY(dj.property("active").toBool());
+    }
+
+    void aFailedTurnLeavesTheSetRunning() {
+        QTemporaryDir dir;
+        const auto restore = useCodexFixture(dir);
+        QVERIFY(write(dir.filePath("codex"), "#!/bin/sh\ncat >/dev/null\nexit 1\n"));
+        QVERIFY(QFile::setPermissions(dir.filePath("codex"), QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        QVERIFY(write(dir.filePath("listener.json"), "{\"version\":1,\"url\":\"http://127.0.0.1:9\"}"));
+        Backend dj(dir.path());
+        pin(dj);
+        dj.setProperty("signedIn", true);
+        dj.setProperty("track", playing(song));
+        dj.setProperty("active", true);
+        QVERIFY(dj.send("More like this"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 3000);
+        QVERIFY(dj.property("active").toBool());
     }
 };
 

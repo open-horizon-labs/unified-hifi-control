@@ -1,10 +1,10 @@
 //! What each cue does to the room (`DJPerformance.request`, `begin`, `extend`, `observe`).
 use super::lineup::{read, Lineup, Player};
-use super::model::{rows_match, Event, Kind, Room, Track};
+use super::model::{Event, Room, Track};
 use super::selection::{matches_request, Selection};
 use super::taste::Taste;
 use super::text::key;
-use super::{interrupted, Action, Cue, Outcome, Pending, Receipt, Set, Source, Turn};
+use super::{interrupted, Action, Cue, Outcome, Receipt, Set, Source, Turn};
 use anyhow::{bail, ensure, Result};
 use std::collections::HashSet;
 
@@ -132,22 +132,8 @@ impl Turn<'_> {
         player: &P,
         room_id: &str,
         action: Action,
-        tracks: Vec<Track>,
-        pending: Option<Pending>,
+        mut tracks: Vec<Track>,
     ) -> Result<Outcome> {
-        if action == Action::Accept {
-            let Some(pending) = pending.filter(|p| p.room == room_id) else {
-                return Ok(Outcome::notice("Nothing is waiting for confirmation."));
-            };
-            self.record(
-                format!("Confirmed · {}", pending.snapshot.room.label()),
-                pending.prompt,
-            );
-            // The first write re-reads and refuses unless the queue still matches the question.
-            return self
-                .deliver(player, pending.snapshot, &pending.tracks, true)
-                .await;
-        }
         let snapshot = self.initial(player, room_id).await?;
         let room = &snapshot.room;
         let name = room.label().to_owned();
@@ -174,40 +160,29 @@ impl Turn<'_> {
                 self.deliver(player, snapshot, &tracks, true).await
             }
             Action::AfterCurrent => {
-                ensure!(
-                    room.can_queue,
-                    "{name} can’t queue music. Use Play now instead."
-                );
-                ensure!(
-                    room.playing,
-                    "Resume playback in {name} before adding music."
-                );
-                let Some(upcoming) = &snapshot.upcoming else {
-                    bail!("I can’t see the queue in {name}. Use Add to queue instead.");
-                };
-                // Players only append. Ask before putting the request behind someone's next track.
-                if let Some(next) = upcoming.first() {
-                    let more = match tracks.len() {
-                        1 => String::new(),
-                        n => format!(" and {} more", n - 1),
-                    };
-                    let prompt = format!(
-                        "“{}” is next in {name}. “{}”{more} would go at the end.",
-                        next.title, tracks[0].title
-                    );
-                    self.record("Next slot occupied", prompt.clone());
-                    let room = room_id.to_owned();
-                    self.commit(move |state| {
-                        state.pending = Some(Pending {
-                            room,
-                            snapshot,
-                            tracks,
-                            prompt,
-                        });
-                    })?;
-                    return Ok(Outcome::default());
+                if !room.can_queue || !room.playing {
+                    // Nothing to follow: play it now.
+                    if !room.can_queue {
+                        tracks.truncate(1);
+                    }
+                    return self.deliver(player, snapshot, &tracks, false).await;
                 }
-                self.deliver(player, snapshot, &tracks, true).await
+                // Players only append: the request goes after whatever is already queued.
+                let ahead = snapshot.upcoming.as_ref().map(Vec::len);
+                let mut outcome = self.deliver(player, snapshot, &tracks, true).await?;
+                match ahead {
+                    Some(0) => {}
+                    Some(1) => outcome
+                        .notice
+                        .push_str(" It plays after the 1 track already queued."),
+                    Some(n) => outcome
+                        .notice
+                        .push_str(&format!(" It plays after the {n} tracks already queued.")),
+                    None => outcome.notice.push_str(&format!(
+                        " I can’t see the queue in {name}, so it went to the end."
+                    )),
+                }
+                Ok(outcome)
             }
             _ => bail!("Unsupported DJ action."),
         }
@@ -241,26 +216,8 @@ impl Turn<'_> {
                             opaque += 1;
                         }
                     }
-                    let next = result.lineup;
-                    let foreign_tail = !enqueue
-                        && index == 0
-                        && tracks.len() > 1
-                        && track.kind() == Kind::Recording
-                        && next.upcoming.as_deref().is_some_and(|rows| {
-                            !rows.is_empty()
-                                && lineup
-                                    .upcoming
-                                    .as_deref()
-                                    .is_none_or(|before| !rows_match(rows, before))
-                        });
-                    lineup = next;
+                    lineup = result.lineup;
                     sent.push(track.clone());
-                    if foreign_tail {
-                        let error = anyhow::anyhow!("The queue changed. I left the rest alone.");
-                        self.record("Stopped", error.to_string());
-                        failure = Some(error);
-                        break;
-                    }
                 }
                 Err(error) if interrupted(&error) => return Err(error),
                 Err(error) => {
@@ -503,30 +460,18 @@ impl Turn<'_> {
         }
         let tracks = Some(vec![first.clone()]);
         let observed = sent.lineup;
-        let queued = after && snapshot.next().is_some();
-        let declined = if queued {
-            // Appending to someone else's queue does not authorize future refills.
-            Some(format!("Added {} to the end of the queue.", first.label()))
-        } else if !sent.confirmed || !observed.room.can_queue || observed.upcoming.is_none() {
-            Some(format!(
+        // Rows already queued play first; the set refills once they run out.
+        if !sent.confirmed || !observed.room.can_queue || observed.upcoming.is_none() {
+            let notice = format!(
                 "Playing {}. I can’t check the queue here, so I won’t add more.",
                 first.label()
-            ))
-        } else if !after && observed.next().is_some() {
-            Some(format!(
-                "Playing {}. Other music is queued after it, so I won’t add more.",
-                first.label()
-            ))
-        } else {
-            None
-        };
-        if let Some(notice) = declined {
+            );
             self.record("Single pick", notice.clone());
             self.commit(move |state| state.set = Some(set))?;
             return Ok(Outcome {
                 notice,
                 tracks,
-                receipt: (queued && sent.confirmed).then_some(Receipt::Queued),
+                receipt: None,
             });
         }
         set.lease = Some(observed);

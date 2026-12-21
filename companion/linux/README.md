@@ -32,7 +32,7 @@ cmake --install build --prefix ~/.local
 
 Launch `hiphidj`. Ctrl+P opens your profile and previous versions. Escape backs out or hides the window. Reopen from the tray, by launching again, or with Ctrl+Alt+J if granted by the desktop shortcut portal.
 
-When the queue runs low, the DJ checks the pinned room's playback and queue before appending. It cannot start or replace playback in the background. End the session to stop steering. Open **Track details** for credits and lyrics from the connected player. Timed lyrics follow playback, and you can select a line to seek if the room supports it. Extra HiPhi Cloud details require a paired bridge.
+When the queue runs low, the DJ adds the next records to the pinned room, and starts the music again if the queue ran out. Pausing or skipping keeps the set going; end the session to stop steering. Open **Track details** for credits and lyrics from the connected player. Timed lyrics follow playback, and you can select a line to seek if the room supports it. Extra HiPhi Cloud details require a paired bridge.
 
 Drag the volume slider and release to set the room’s level, or tap − and + for fine adjustments. Rapid taps combine into one change. The range, ceiling and step come from the room or its linked amplifier. Only you control volume, not the DJ agent. On the web, tap the album cover for track details and the list icon for the queue. **Ask about this track** answers without changing playback. **Conversation** opens the full exchange. Use the three dots beside the title to change rooms, edit your listening profile, reload the app, or end a session.
 
@@ -40,11 +40,9 @@ The heart shows where **Like** and **Unlike** apply, on Linux and in the browser
 
 **DJ** means local feedback only. This includes bridge connections, Roon without a writable library, and LMS streams. DJ remembers the title, artist and album across rooms and can share likes with the model. **Next** skips the track. Skipping, disliking, clearing feedback and clearing history never remove a favorite from your music service.
 
-Say or type **“Move playback to hqp”** to take the current queue to another Roon room, or move between two Music Assistant rooms. Use the room’s name and pause any playback there first. The bridge must support queue transfer. DJ keeps the conversation and follows the set only after the first room stops playing and the same recording is playing in the new room. Choosing a room manually just changes which room you control.
+Say or type **“Move playback to hqp”** to take the current queue to another Roon room, or move between two Music Assistant rooms. Use the room’s name; whatever plays there is replaced. The bridge must support queue transfer. DJ keeps the conversation and follows the set only after the first room stops playing and the same recording is playing in the new room. Choosing a room manually just changes which room you control.
 
-Between two Lyrion (LMS) rooms, try **“Move playback to Kitchen”**, **“Copy this queue to Kitchen”** or **“Swap queues with Kitchen”**. Start from a playing or paused queue. DJ follows your music after a verified move or swap. Copy leaves DJ and the original queue where they are. Swap needs music in both rooms.
-
-If Kitchen already has a queue, even a paused one, DJ asks first. Reply **“Yes”** or **“No”** within 90 seconds. The answer applies only to that request and the queue DJ checked. You can also say **“Copy this to Kitchen and overwrite its queue”**. If the queue changes or the connection drops, check both rooms before asking again. DJ won’t retry the change.
+Between two Lyrion (LMS) rooms, try **“Move playback to Kitchen”**, **“Copy this queue to Kitchen”** or **“Swap queues with Kitchen”**. It happens right away, replacing whatever the other room was playing, and DJ follows your music after a move or swap. Copy leaves DJ and the original queue where they are. Swap needs music in both rooms.
 
 When a request depends on the room, DJ can read that room’s notes from UHC, such as equipment, acoustic treatment or favorite styles. Notes used by DJ can reach OpenAI. DJ can’t change them, and they stay separate from your personal profile.
 

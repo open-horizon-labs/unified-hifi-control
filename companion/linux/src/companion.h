@@ -15,7 +15,6 @@ class Companion final : public QObject {
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool active READ active NOTIFY changed)
     Q_PROPERTY(QString notice READ notice NOTIFY changed)
-    Q_PROPERTY(QString confirmation READ confirmation NOTIFY changed)
     Q_PROPERTY(QString libraryStatus READ libraryStatus NOTIFY changed)
     Q_PROPERTY(QString profile READ profile NOTIFY changed)
     Q_PROPERTY(QVariantMap settings READ settings NOTIFY changed)
@@ -37,7 +36,6 @@ public:
     bool busy() const { return m_busy; }
     bool active() const { return m_active; }
     QString notice() const { return m_notice; }
-    QString confirmation() const { return m_confirmation; }
     QString libraryStatus() const { return m_library; }
     QString profile() const { return m_profile; }
     // Library loads profiles lazily. Before it opens, the engine can validate
@@ -107,7 +105,7 @@ private:
     const QString m_path;
     QVariantMap m_config, m_connection, m_devices, m_marks;
     QVariantList m_servers, m_diagnostics, m_preview, m_history, m_profiles, m_albums;
-    QString m_notice, m_confirmation, m_profile, m_preferences, m_room, m_shelf, m_query;
+    QString m_notice, m_profile, m_preferences, m_room, m_shelf, m_query;
     QString m_library = "disabled";
     qint64 m_next = -1;
     bool m_running = false, m_switching = false, m_roomRequest = false;

@@ -20,8 +20,7 @@ Item {
     readonly property bool canQueue: available && backend.track.canQueue !== false
     readonly property bool queueReady: canRead && phase === "ready"
     readonly property bool hasNext: queueReady && typeof queue.next === "number" && queue.next > 0
-    readonly property bool confirming: available && direct && c.confirmation !== ""
-    readonly property bool canWrite: canQueue && !c.busy && !confirming
+    readonly property bool canWrite: canQueue && !c.busy
     readonly property var items: queueReady ? queue.items : []
     property bool pendingCue: false
 
@@ -33,11 +32,10 @@ Item {
     }
 
     function send(action) {
-        const accept = action === "accept"
-        if (accept ? !confirming || c.busy : !canWrite || c.preview.length === 0)
+        if (!canWrite || c.preview.length === 0)
             return
         pendingCue = direct
-        c.cue(action, accept ? [] : c.preview, "")
+        c.cue(action, c.preview, "")
         if (!c.busy)
             pendingCue = false
     }
@@ -73,7 +71,6 @@ Item {
     Component.onCompleted: Qt.callLater(load)
     onRoomChanged: Qt.callLater(load)
     onCanReadChanged: if (canRead) Qt.callLater(load)
-    onConfirmingChanged: if (confirming) Qt.callLater(focusFirst)
     Connections {
         target: root.c
         function onBusyChanged() {
@@ -149,9 +146,7 @@ Item {
             spacing: 8
 
             function focusControl() {
-                if (acceptButton.visible && acceptButton.enabled)
-                    acceptButton.forceActiveFocus()
-                else if (refreshButton.enabled)
+                if (refreshButton.enabled)
                     refreshButton.forceActiveFocus()
                 else
                     list.forceActiveFocus()
@@ -198,23 +193,10 @@ Item {
                 visible: root.available && root.c.notice !== ""
                 text: root.c.notice
             }
-            Copy {
-                visible: root.confirming
-                text: root.c.confirmation
-                font.weight: Font.DemiBold
-            }
             Flow {
-                visible: root.confirming || (root.direct && root.pendingCue)
+                visible: root.direct && root.pendingCue
                 Layout.fillWidth: true
                 spacing: 8
-                Btn {
-                    id: acceptButton
-                    visible: root.confirming
-                    text: qsTr("Accept")
-                    primary: true
-                    enabled: !root.c.busy
-                    onClicked: root.send("accept")
-                }
                 Btn {
                     text: qsTr("Cancel")
                     onClicked: root.c.cue("end", [], "")

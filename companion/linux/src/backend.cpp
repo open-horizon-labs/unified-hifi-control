@@ -14,20 +14,6 @@
 #include <utility>
 
 namespace {
-bool isQuestion(const QString &text) {
-    static const QRegularExpression question(
-        QStringLiteral(R"(^(?:(?:can|could|would|will) you )?(?:who|whose|what|where|when|why|how|which|tell me|explain|do you know|is|are|was|were)\b)"),
-        QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression noHandoff(
-        QStringLiteral(R"(\b(?:don['’]t|dont|do not|without|never) (?:move|transfer|copy|swap|switch|replace|overwrite)\b)"),
-        QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression request(
-        QStringLiteral(R"(^(?:(?:can|could|would|will) you )?(?:please )?(?:play|queue|add|shuffle|move|transfer|copy|swap|switch)\b)"),
-        QRegularExpression::CaseInsensitiveOption);
-    return question.match(text).hasMatch() || noHandoff.match(text).hasMatch()
-        || (text.contains('?') && !(text.indexOf('?') == text.size() - 1 && request.match(text).hasMatch()));
-}
-
 QString bridgeAddress(const QString &address) {
     QUrl endpoint(address.trimmed(), QUrl::StrictMode);
     if (!endpoint.isValid() || endpoint.host().isEmpty() ||
@@ -207,8 +193,7 @@ Backend::Backend(QString directory, QObject *parent)
         if (failed != Turn::None || changingAccount)
             busy = false;
         if (failed != Turn::None) {
-            if (!readOnly(failed))
-                stopWriter();
+            // A failed turn leaves the set as it was; the next queue check tries again.
             trace(QStringLiteral("model"), QStringLiteral("The model turn failed"));
         }
         show(error);
@@ -241,20 +226,6 @@ Backend::Backend(QString directory, QObject *parent)
         emit changed();
     });
 
-    confirmationTimeout.setSingleShot(true);
-    connect(&confirmationTimeout, &QTimer::timeout, this, [this] {
-        dismissMove();
-        const auto message = tr("Confirmation expired. Ask again to check both rooms.");
-        say("DJ", message);
-        show(message);
-    });
-    connect(&music, &Music::confirmReplacement, this, [this](const QString &question) {
-        turn = Turn::ConfirmMove;
-        busy = false;
-        confirmationTimeout.start(90000);
-        say("DJ", question);
-        show(question);
-    });
     connect(&music, &Music::handoffSubmitted, this, [this] {
         // The original room may now contain someone else's queue. Resume
         // steering only after the destination and recording are verified.
@@ -266,66 +237,55 @@ Backend::Backend(QString directory, QObject *parent)
         if (turn != Turn::Request && turn != Turn::Background && !readOnly(turn))
             return;
         if (turn == Turn::Request && !room.isEmpty()) {
-            // The model interprets intent, not authority. Never take a name from a
-            // previous turn, a profile, another track or a background event.
-            // The native command binds the verb to the destination, not a room
-            // mentioned in passing. Overwrite permission is never model output.
-            const QRegularExpression command(
-                "^(?:(?:can|could|would) you )?(?:please )?(move|transfer|switch|copy|duplicate|swap|exchange) "
-                "(?:(?:the |my |our |this )?(?:current )?(?:playback|music|set|queues?|this|it|what(?:['’]s| is) playing) )?"
-                "(?:to|into|with|over to) (?:the )?" + QRegularExpression::escape(room) +
-                "(?:(?:,| and|, and|\\.) (?:please )?((?:replace|overwrite|replacing|overwriting) "
-                "(?:(?:its|the|that|the existing|the destination|the target) queue|what['’]s there|it)))?"
-                "(?:,? please)?[.!?]*$", QRegularExpression::CaseInsensitiveOption);
-            const auto request = command.match(turnPrompt);
-            if (turn != Turn::Request || !request.hasMatch()) {
+            // Move only to a room the listener named in this request, never when they said not to.
+            static const QRegularExpression negated(
+                QStringLiteral(R"(\b(?:don['’]?t|do not|never|without) (?:move|transfer|switch|copy|duplicate|swap|exchange)\b)"),
+                QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpression named(QStringLiteral(R"((?<!\w)%1(?!\w))").arg(QRegularExpression::escape(room)),
+                                           QRegularExpression::CaseInsensitiveOption);
+            const bool declined = negated.match(turnPrompt).hasMatch();
+            if (declined || !named.match(turnPrompt).hasMatch()) {
                 busy = false;
                 turn = Turn::None;
-                const auto message = tr("Name one destination, for example: Move playback to Kitchen.");
+                const auto message = declined ? tr("I didn't move anything.")
+                                              : tr("Name one destination, for example: Move playback to Kitchen.");
                 say("DJ", message);
                 show(message);
                 return;
             }
-            const auto verb = request.captured(1).toLower();
-            const QString action = verb == "copy" || verb == "duplicate" ? "copy" :
-                                   verb == "swap" || verb == "exchange" ? "swap" : "transfer";
+            // The listener's words pick copy or swap over a move.
+            static const QRegularExpression copy(QStringLiteral(R"(\b(?:copy|duplicate)\b)"),
+                                                 QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression swap(QStringLiteral(R"(\b(?:swap|exchange)\b)"),
+                                                 QRegularExpression::CaseInsensitiveOption);
+            const QString action = copy.match(turnPrompt).hasMatch() ? QStringLiteral("copy")
+                                 : swap.match(turnPrompt).hasMatch() ? QStringLiteral("swap")
+                                                                     : QStringLiteral("transfer");
             turn = Turn::Move;
             steeringBeforeMove = active;
             trace(QStringLiteral("move"), QStringLiteral("Checking a %1 to another room").arg(action));
-            if (turnRevision.isEmpty() || turnRevision != trackRevision) {
-                finishMove({}, tr("The track changed. Ask again to move the current music."));
-                return;
-            }
             show(tr("Checking %1…").arg(room));
-            afterWriter([this, room, action, replace = !request.captured(2).isEmpty(), ticket = turnGeneration]
-                        (QString error) {
+            afterWriter([this, room, action, ticket = turnGeneration](QString error) {
                 if (ticket != turnGeneration || turn != Turn::Move || !pinned())
                     return;
                 if (!error.isEmpty())
                     finishMove({}, error);
-                else if (turnRevision != trackRevision)
-                    finishMove({}, tr("The track changed. Ask again to move the current music."));
                 else
-                    music.movePlayback(room, action, replace);
+                    music.movePlayback(room, action);
             });
             return;
         }
         busy = false;
         const auto completed = std::exchange(turn, Turn::None);
-        if (completed == Turn::Question && turnRevision != trackRevision) {
-            // An answer about another recording is worse than none.
-            trace(QStringLiteral("model"), QStringLiteral("Dropped an answer after the track changed"));
-            status = tr("The track changed before the answer arrived. Ask again.");
-            emit changed();
-            return;
-        }
         if (!readOnly(completed))
             active = keep && !companion_->steeringPending();
         if (!message.isEmpty())
             say("DJ", message);
         status = message;
+        // Each new direction restarts the clock for a requested duration.
+        if (completed == Turn::Request && active)
+            setStarted = QDateTime::currentDateTime();
         trace(QStringLiteral("model"), completed == Turn::Question ? QStringLiteral("Answered a question")
-                                       : completed == Turn::Preview ? QStringLiteral("Finished a preview")
                                        : completed == Turn::Background ? QStringLiteral("Checked the queue")
                                                                        : QStringLiteral("Finished a request"));
         if (completed == Turn::Request && profile == turnProfile && updated != profile) {
@@ -358,24 +318,12 @@ void Backend::say(const QString &speaker, const QString &text) {
     conversation += speaker + "   " + text + "\n\n";
 }
 
-void Backend::dismissMove() {
-    if (turn == Turn::ConfirmMove) {
-        confirmationTimeout.stop();
-        music.cancelMove();
-        turn = Turn::None;
-    }
-}
-
 void Backend::finishMove(const QString &target, const QString &message) {
-    if (turn != Turn::Move && turn != Turn::ConfirmMove)
+    if (turn != Turn::Move)
         return;
-    const bool wasMoving = turn == Turn::Move;
-    confirmationTimeout.stop();
     turn = Turn::None;
     checkAfterTurn = false;
     settle.stop();
-    // Keep the conversation and steering intent, not the old room's queue authority.
-    agent.releaseLease();
     status = message;
     say("DJ", message);
     trace(QStringLiteral("move"), target.isEmpty() ? QStringLiteral("The move did not complete")
@@ -390,8 +338,7 @@ void Backend::finishMove(const QString &target, const QString &message) {
         if (active)
             settle.start(350);
     }
-    if (wasMoving)
-        busy = false;
+    busy = false;
     emit changed();
 }
 
@@ -422,15 +369,7 @@ void Backend::setTrack(QVariantMap item) {
             status = tr("The track changed before the voice request finished. Try again.");
         }
     }
-    if (active && stateChanged && (state == "paused" || state == "stopped")) {
-        active = false;
-        settle.stop();
-        checkAfterTurn = false;
-        if (turn == Turn::Background)
-            stopWriter();
-        else if (turn != Turn::Request)
-            agent.releaseLease();
-    }
+    // A pause or a dry queue suspends the set; it is not the listener ending it.
     const auto ticket = authority;
     emit changed();
     if (ticket != authority || !pinned())
@@ -587,13 +526,15 @@ bool Backend::pinned() const {
 }
 
 bool Backend::readOnly(Turn mode) {
-    return mode == Turn::Question || mode == Turn::Preview;
+    return mode == Turn::Question;
 }
 
 bool Backend::canSteer() const {
-    return turn != Turn::Move && turn != Turn::ConfirmMove && active && signedIn && pinned() &&
+    // Stopped means the set ran dry: steer so the DJ can start the next record. Paused waits.
+    const auto state = track.value("state").toString().toLower();
+    return turn != Turn::Move && active && signedIn && pinned() &&
            !companion_->steeringPending() && !writerDraining() && !hqp_.assistantBusy() &&
-           track.value("state").toString().compare(QStringLiteral("playing"), Qt::CaseInsensitive) == 0;
+           (state == QStringLiteral("playing") || state == QStringLiteral("stopped"));
 }
 
 bool Backend::writerDraining() const {
@@ -930,37 +871,14 @@ bool Backend::send(QString text) {
     }
     if (busy || guide)
         return false;
-    if (turn == Turn::ConfirmMove && signedIn && pinned()) {
-        static const QRegularExpression yes("^(?:yes|yeah|yep|confirm|go ahead|do it)(?:,? (?:please|go ahead|do it))?[.!]*$",
-                                            QRegularExpression::CaseInsensitiveOption);
-        static const QRegularExpression no("^(?:no|nope|cancel|never ?mind|stop)(?:,? (?:thanks|please|thank you))?[.!]*$",
-                                           QRegularExpression::CaseInsensitiveOption);
-        const bool consent = yes.match(text.simplified()).hasMatch();
-        if (consent || no.match(text.simplified()).hasMatch()) {
-            confirmationTimeout.stop();
-            say(tr("You"), text);
-            if (!consent || turnRevision != trackRevision) {
-                music.cancelMove();
-                finishMove({}, consent ? tr("The track changed. Ask again to move the current music.")
-                                       : tr("Cancelled. Both queues are unchanged."));
-            } else {
-                busy = true;
-                turn = Turn::Move;
-                show(tr("Checking the queue…"));
-                if (turn == Turn::Move)
-                    music.confirmMove();
-            }
-            return true;
-        }
-    }
-    const auto mode = mcp::readOnlyRequest(text) ? Turn::Preview : isQuestion(text) ? Turn::Question : Turn::Request;
-    if (!signedIn && mode != Turn::Question && modeLocal && pinned() && companion_->running() &&
-        !companion_->busy()) {
-        // A library lookup is not permission to play or to replace a running set.
+    if (!signedIn && modeLocal && pinned() && companion_->running() && !companion_->busy()) {
+        // Without an account there is no DJ model; search the local library instead.
         companion_->search(std::move(text), false);
         return true;
     }
-    run(std::move(text), mode);
+    // Typed text always goes to the DJ with the conversation. The model decides whether to answer,
+    // play, queue or replace; only the explicit Ask button makes a read-only question.
+    run(std::move(text), Turn::Request);
     return busy;
 }
 
@@ -999,9 +917,6 @@ void Backend::run(QString prompt, Turn mode) {
         endpoint = QStringLiteral("embedded:/mcp");
         bearer.clear();
     }
-    // A new utterance is not consent to an earlier handoff. Dismiss the unsubmitted
-    // move so a later “yes” can't be mistaken for permission to replace its queue.
-    dismissMove();
     busy = true;
     turn = mode;
     turnProfile = profile;
@@ -1053,7 +968,6 @@ void Backend::launchTurn(QString prompt, Turn mode, QString endpoint, QString be
         return;
     }
     trace(QStringLiteral("model"), mode == Turn::Question ? QStringLiteral("Started a question")
-                                   : mode == Turn::Preview ? QStringLiteral("Started a preview")
                                    : background ? QStringLiteral("Started a queue check")
                                                 : QStringLiteral("Started a request"));
     QJsonObject current;
@@ -1066,15 +980,21 @@ void Backend::launchTurn(QString prompt, Turn mode, QString endpoint, QString be
         ctx.insert("conversation", conversation);
         ctx.insert("local_time", QDateTime::currentDateTime().toString(Qt::ISODate));
         ctx.insert("active", active);
+        if (active && setStarted.isValid())
+            ctx.insert("set_started", setStarted.toString(Qt::ISODate));
         if (!likes.isEmpty())
             ctx.insert("liked_tracks", QJsonValue::fromVariant(likes));
+        // The listener already chose a Roon profile in Library; don't make the DJ ask again.
+        if (modeLocal && zoneId.startsWith("roon:")) {
+            const auto roonProfile = companion_->favoriteProfile();
+            if (!roonProfile.isEmpty())
+                ctx.insert("roon_profile_id", roonProfile);
+        }
     }
     if (background) {
         ctx.insert("mode", "background");
         ctx.insert("trigger", "queue_low");
     } else {
-        if (mode == Turn::Preview)
-            ctx.insert("mode", "preview");
         if (mode == Turn::Question) {
             ctx.insert("mode", "question");
             ctx.insert("track_details", detailsText);
@@ -1082,7 +1002,7 @@ void Backend::launchTurn(QString prompt, Turn mode, QString endpoint, QString be
         }
         say(tr("You"), prompt);
     }
-    show(background ? tr("Checking the queue…") : tr("Listening…"));
+    show(background ? tr("Checking the queue…") : tr("Thinking…"));
     if (ticket != turnGeneration || turn != mode || !pinned())
         return;
     agent.run(endpoint, bearer, zoneId, mode == Turn::Question ? QString() : profile,
@@ -1092,7 +1012,6 @@ void Backend::launchTurn(QString prompt, Turn mode, QString endpoint, QString be
 void Backend::interview() {
     if (busy || active || guide)
         return;
-    dismissMove();
     guide.emplace(profile, track);
     tasteRevision = QUuid::createUuid().toString(QUuid::Id128);
     if (pinned())
@@ -1147,7 +1066,6 @@ void Backend::skip() {
 void Backend::halt(bool native) {
     ++authority;
     ++turnGeneration;
-    confirmationTimeout.stop();
     const auto cancelled = std::exchange(turn, Turn::None);
     settle.stop();
     checkAfterTurn = false;
@@ -1157,14 +1075,11 @@ void Backend::halt(bool native) {
     busy = accountBusy;
     if (cancelled == Turn::Request || cancelled == Turn::Background || readOnly(cancelled))
         agent.cancel();
-    // The listener or the app now owns the room; a DJ turn's queue snapshot is void.
-    agent.releaseLease();
     if (native)
         companion_->endCue();
     status.clear();
-    if (cancelled == Turn::Move || cancelled == Turn::ConfirmMove) {
-        status = cancelled == Turn::ConfirmMove ? tr("Cancelled. Both queues are unchanged.")
-                                                : tr("Cancelled. A change already sent may still take effect. Check both rooms.");
+    if (cancelled == Turn::Move) {
+        status = tr("Cancelled. A change already sent may still take effect. Check both rooms.");
         say("DJ", status);
         trace(QStringLiteral("move"), QStringLiteral("Cancelled"));
     } else if (cancelled != Turn::None) {
@@ -1183,17 +1098,10 @@ void Backend::stopWriter() {
     stopAudio();
     settle.stop();
     checkAfterTurn = false;
-    agent.releaseLease();
     if (wasListening)
         status.clear();
     if (wasActive || wasListening)
         emit changed();
-}
-
-void Backend::releaseLease() {
-    ++authority;
-    stopWriter();
-    companion_->endCue();
 }
 
 void Backend::cancel() {
@@ -1238,8 +1146,8 @@ bool Backend::transport(const QString &action) {
 }
 
 bool Backend::manualTransport(QString action, QString revision) {
+    // Pausing, resuming or skipping is listening, not ending the DJ's set.
     const auto room = zoneId;
-    stopWriter();
     const auto ticket = ++authority;
     const auto send = [this, action, revision, room, ticket] {
         if (ticket != authority || room != zoneId || !pinned() || (!revision.isEmpty() && revision != trackRevision))
