@@ -467,7 +467,20 @@ wrapper: `unified-hifi-control/build.yaml` pins a specific `muness/unified-hifi-
 Docker Hub tag as `build_from`, and the Home Assistant Supervisor builds the
 add-on image locally on the user's box from that base at install/update time.
 
-After cutting a release here that you want the add-on to track:
+Every stable release updates the add-on automatically. Once the release assets
+and the multi-arch Docker manifest are published, the `publish-ha-addon` job
+(`.github/workflows/publish-ha-addon.yml`) checks that the version's image has
+both `linux/amd64` and `linux/arm64`, pins the add-on to it, adds the release
+notes to the add-on's `CHANGELOG.md`, runs the add-on's version-pin test and
+linter, and pushes to the add-on's `main`. Home Assistant then offers the
+update. Beta and rc tags never reach the add-on. A version the add-on already
+pins is a no-op, and an older one is refused.
+
+The job pushes with a write deploy key on the add-on repository, whose private
+half is this repository's `HA_ADDON_DEPLOY_KEY` secret. To retry a failed run or
+publish an earlier release, dispatch `publish-ha-addon.yml` with the version.
+
+What the job does, for doing it by hand:
 
 1. In the `uhc-home-assistant-addon` repo, edit `unified-hifi-control/build.yaml`:
    bump both `build_from.amd64` and `build_from.aarch64` to the new version tag
@@ -477,16 +490,12 @@ After cutting a release here that you want the add-on to track:
 2. Bump `version` in `unified-hifi-control/config.yaml` to match (Home
    Assistant's add-on store uses this field to show/offer the update — it
    must change or users won't see an update available).
-3. Commit and push directly to `main` (that repo has no release process of
+3. Add a `## <version>` entry to `unified-hifi-control/CHANGELOG.md`.
+4. Commit and push directly to `main` (that repo has no release process of
    its own; the add-on version *is* the tracked UHC version).
-4. The repo's `Lint` GitHub Actions workflow (`frenck/action-addon-linter`)
+5. The repo's `Lint` GitHub Actions workflow (`frenck/action-addon-linter`)
    validates the config schema on push — confirm it's green before telling
    anyone to update.
-
-There's no automation wiring this to this repo's own release workflow yet;
-it's a manual two-field bump after you're satisfied a release is stable
-enough to push to Home Assistant users (skip beta/rc tags — point the add-on
-at stable releases only).
 
 ### Recovering Docker prerelease publication
 

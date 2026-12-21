@@ -1,0 +1,100 @@
+name: Publish Home Assistant add-on
+
+# Pins open-horizon-labs/uhc-home-assistant-addon to a published stable UHC
+# release: both build_from image tags, the add-on version Home Assistant offers,
+# and a changelog entry from the GitHub release notes. Pushes to the add-on's
+# main branch with a write deploy key (HA_ADDON_DEPLOY_KEY), which also runs
+# the add-on's own Lint workflow on that push.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    secrets:
+      HA_ADDON_DEPLOY_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published stable version, e.g. 4.1.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-ha-addon
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # frenck/action-addon-linter is a Docker container action.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate stable version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+
+      - name: Require the multi-arch image the add-on builds from
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          url="https://hub.docker.com/v2/repositories/muness/unified-hifi-control/tags/${VERSION}"
+          platforms=$(curl --fail --silent --show-error --location \
+            --retry 5 --retry-all-errors --retry-delay 5 "$url" \
+            | jq -r '.images[] | "\(.os)/\(.architecture)"')
+          for platform in linux/amd64 linux/arm64; do
+            grep -qx "$platform" <<< "$platforms" || {
+              echo "::error::muness/unified-hifi-control:${VERSION} has no ${platform} image."
+              exit 1
+            }
+          done
+
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ inputs.version }}
+          sparse-checkout: .github/scripts
+
+      - uses: actions/checkout@v7
+        with:
+          repository: open-horizon-labs/uhc-home-assistant-addon
+          ref: main
+          path: addon
+          ssh-key: ${{ secrets.HA_ADDON_DEPLOY_KEY }}
+
+      - name: Pin the add-on
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          .github/scripts/ha-addon-bump.sh "$VERSION" addon "$RUNNER_TEMP/notes.md"
+          if git -C addon diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          addon/test/version_pin_test.sh
+
+      - name: Lint the add-on
+        if: steps.bump.outputs.changed == 'true'
+        uses: frenck/action-addon-linter@v2
+        with:
+          path: ./addon/unified-hifi-control
+
+      - name: Push to the add-on's main branch
+        if: steps.bump.outputs.changed == 'true'
+        working-directory: addon
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: update Home Assistant add-on to UHC ${VERSION}"
+          git push origin HEAD:main
