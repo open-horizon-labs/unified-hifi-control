@@ -92,6 +92,12 @@ pub(super) fn publish(v: &mut Value, zone: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `token` was sealed here for `zone`, so a caller can tell a catalog
+/// ref missing its fields from a ref nobody minted.
+pub(super) fn is_sealed(token: &str, zone: &str) -> bool {
+    open(&Value::String(token.into()), zone).is_ok()
+}
+
 pub(super) fn resolve(v: &mut Value, zone: &str) -> Result<()> {
     match v {
         Value::Array(rows) => {
@@ -147,6 +153,10 @@ mod tests {
         publish(&mut item, "roon:a").unwrap();
         assert!(item.get("handle").is_none());
         assert_eq!(item["queue_revision"], "snap");
+        let token = item["item_ref"].as_str().unwrap();
+        assert!(is_sealed(token, "roon:a"));
+        assert!(!is_sealed(token, "roon:b"));
+        assert!(!is_sealed("ref_AAAAAAAAAAAAAAAAAAAAAA", "roon:a"));
         assert!(resolve(&mut item.clone(), "roon:b").is_err());
         let mut bad = item.clone();
         bad["queue_ref"] = json!("X".repeat(59));

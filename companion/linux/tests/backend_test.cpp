@@ -807,6 +807,80 @@ fi
         QCOMPARE(requests[2].value("prompt").toString(), "Who wrote this?");
     }
 
+    void aRemoteBridgeSuppliesTheRoonProfile_data() {
+        QTest::addColumn<QString>("listed");
+        QTest::addColumn<QString>("chosen");
+        QTest::addColumn<int>("offered");
+        const QString one = R"([{"id":"01aa","name":"Muness"}])";
+        const QString two = R"([{"id":"01aa","name":"Muness"},{"id":"01bb","name":"Emily"}])";
+        QTest::newRow("only profile") << one << "01aa" << 0;
+        QTest::newRow("several profiles") << two << "" << 2;
+        QTest::newRow("bridge without profiles") << "" << "" << 0;
+    }
+
+    void aRemoteBridgeSuppliesTheRoonProfile() {
+        QFETCH(QString, listed);
+        QTemporaryDir dir;
+        const auto restore = useCodexFixture(dir);
+        QVERIFY(write(dir.filePath("codex"), QStringLiteral(R"(#!/bin/sh
+cat >'%1/input'
+echo '{"message":"Queued.","keepPlaying":false,"updatedProfile":null,"moveToRoom":null}' >response.json
+)").arg(dir.path()).toUtf8()));
+        QVERIFY(QFile::setPermissions(dir.filePath("codex"), QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        QTcpServer bridge;
+        QVERIFY(bridge.listen(QHostAddress::LocalHost));
+        connect(&bridge, &QTcpServer::newConnection, &bridge, [&] {
+            auto *socket = bridge.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket, wire = QByteArray()]() mutable {
+                wire += socket->readAll();
+                const auto headers = wire.indexOf("\r\n\r\n");
+                if (headers < 0)
+                    return;
+                QJsonObject response;
+                if (wire.startsWith("GET /zones ")) {
+                    response.insert("zones", QJsonArray{QJsonObject{{"zone_id", "roon:a"}, {"zone_name", "Office"}}});
+                } else {
+                    const auto rpc = QJsonDocument::fromJson(wire.mid(headers + 4)).object();
+                    if (rpc.isEmpty())
+                        return;
+                    const auto params = rpc["params"].toObject();
+                    QJsonObject content;
+                    if (params["name"] == "hifi_profiles") {
+                        QCOMPARE(params["arguments"].toObject(), (QJsonObject{{"zone_id", "roon:a"}}));
+                        if (listed.isEmpty())
+                            content = {{"outcome", "unsupported"}};
+                        else
+                            content = {{"outcome", "ok"}, {"data", QJsonObject{
+                                {"profiles", QJsonDocument::fromJson(listed.toUtf8()).array()}}}};
+                    } else {
+                        content = {{"data", QJsonObject{{"zone_id", "roon:a"}, {"title", "Night Game"},
+                                                        {"artist", "Paul Simon"}, {"state", "playing"}}}};
+                    }
+                    response = {{"jsonrpc", "2.0"}, {"id", rpc["id"]},
+                                {"result", QJsonObject{{"structuredContent", content}}}};
+                }
+                const auto body = QJsonDocument(response).toJson(QJsonDocument::Compact);
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+        QVERIFY(write(dir.filePath("listener.json"), QJsonDocument(QJsonObject{
+            {"version", 1}, {"zone", "roon:a"},
+            {"url", QString("http://127.0.0.1:%1").arg(bridge.serverPort())}}).toJson()));
+        Backend dj(dir.path());
+        dj.start();
+        QTRY_COMPARE_WITH_TIMEOUT(dj.transportAction(), "pause", 3000);
+        dj.setProperty("signedIn", true);
+
+        QVERIFY(dj.send("Fill the queue with similar music"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dj.property("busy").toBool(), 5000);
+        const auto context = QJsonDocument::fromJson(read(dir.filePath("input"))).object()["context"].toObject();
+        QCOMPARE(context["current"].toObject()["title"].toString(), "Night Game");
+        QTEST(context["roon_profile_id"].toString(), "chosen");
+        QTEST(int(context["roon_profiles"].toArray().size()), "offered");
+    }
+
     void pausingOrSkippingKeepsTheModelsSet() {
         QTemporaryDir dir;
         Backend dj(dir.path());

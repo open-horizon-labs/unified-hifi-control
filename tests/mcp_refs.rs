@@ -776,6 +776,108 @@ async fn roon_play_ref_honors_the_queue_action() {
     core.stop().await;
 }
 
+/// An ordinary ref already names one exact item, so catalog fields a model adds
+/// to it are redundant, not a reason to refuse the write.
+#[tokio::test]
+async fn an_ordinary_roon_ref_queues_even_with_catalog_fields() {
+    let core = FakeRoonCore::start().await;
+    let state = app_state_with_roon(connected_roon(&core).await).await;
+
+    let search = handle_search(&state, search_args("kind of blue")).await;
+    let ref_token = search_results_of(&search)[0]
+        .get("ref")
+        .and_then(Value::as_str)
+        .expect("ref")
+        .to_string();
+
+    let mut args = play_ref_args(&ref_token, "roon:zone_fake_1", Some("queue"));
+    args.kind = Some("album".into());
+    args.profile_id = Some("0102".into());
+    let played = handle_play_ref(&state, args).await;
+    assert_eq!(outcome_of(&played), "accepted", "{}", text_of(&played));
+    assert_eq!(operation_of(&played), "queue");
+    assert!(core.browsed_titles().await.contains(&"Queue".to_string()));
+
+    core.stop().await;
+}
+
+/// Catalog fields must not turn an expired ordinary ref into a catalog error:
+/// the recovery is still a fresh search.
+#[tokio::test]
+async fn an_expired_ordinary_ref_with_catalog_fields_still_points_at_search() {
+    let core = FakeRoonCore::start().await;
+    let state = app_state_with_roon(connected_roon(&core).await).await;
+
+    let mut args = play_ref_args(
+        "ref_AAAAAAAAAAAAAAAAAAAAAA",
+        "roon:zone_fake_1",
+        Some("queue"),
+    );
+    args.kind = Some("track".into());
+    args.profile_id = Some("0102".into());
+    let refusal = structured_of(&handle_play_ref(&state, args).await)["refusal"].clone();
+    assert_eq!(refusal["reason"], "unknown_target", "{refusal}");
+    assert_eq!(refusal["parameter"], "ref");
+    assert_eq!(refusal["discover_with"], "hifi_search");
+
+    core.stop().await;
+}
+
+/// A refused catalog call names `hifi_play_ref`'s own parameters. It used to
+/// answer with the internal `play_media` help, whose `item_ref` and `mode`
+/// this tool does not accept.
+#[tokio::test]
+async fn a_catalog_ref_refusal_names_the_missing_hifi_play_ref_parameter() {
+    let core = FakeRoonCore::start().await;
+    let state = app_state_with_roon(connected_roon(&core).await).await;
+    let catalog_ref = "A".repeat(80);
+
+    for (kind, profile, action, parameter, mentions) in [
+        (Some("track"), None, "queue", "profile_id", "hifi_profiles"),
+        (None, Some("0102"), "queue", "kind", "album_version"),
+        (Some("song"), Some("0102"), "queue", "kind", "song"),
+        (
+            Some("album_version"),
+            Some("0102"),
+            "queue",
+            "album_ref",
+            "album_ref",
+        ),
+        (
+            Some("track"),
+            Some("0102"),
+            "radio",
+            "action",
+            "play, next, queue",
+        ),
+        (
+            Some("artist"),
+            Some("0102"),
+            "queue",
+            "action",
+            "radio, shuffle",
+        ),
+    ] {
+        let mut args = play_ref_args(&catalog_ref, "roon:zone_fake_1", Some(action));
+        args.kind = kind.map(Into::into);
+        args.profile_id = profile.map(Into::into);
+        let played = handle_play_ref(&state, args).await;
+        assert_eq!(outcome_of(&played), "invalid");
+        let refusal = structured_of(&played)["refusal"].clone();
+        assert_eq!(refusal["parameter"], parameter, "{refusal}");
+        assert!(
+            refusal["detail"].as_str().unwrap().contains(mentions),
+            "{refusal}"
+        );
+        let shown = format!("{refusal} {}", text_of(&played));
+        for internal in ["item_ref", "mode=", "play_media", "queue_revision"] {
+            assert!(!shown.contains(internal), "leaked {internal}: {shown}");
+        }
+    }
+
+    core.stop().await;
+}
+
 /// `action=next` is LMS-only; a Roon ref must refuse it capability-honestly
 /// rather than silently falling back to "play" -- `PlayAction::parse` would
 /// otherwise do exactly that.

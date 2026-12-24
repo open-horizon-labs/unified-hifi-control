@@ -63,6 +63,8 @@ public:
     // One MCP tool on the bridge, with unwrapped data. A stale reply settles
     // with an error, not data from the previous connection or room.
     void bridgeTool(QString name, QJsonObject arguments, Reply callback);
+    // The bridge's Roon profiles for the selected room; empty when it has none to offer.
+    void roonProfiles(std::function<void(QJsonArray)> callback);
     void movePlayback(const QString &room, const QString &action);
     void cancelMove();
     bool handoffDraining() const { return bool(m_moveWrite); }
