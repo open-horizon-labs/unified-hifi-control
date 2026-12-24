@@ -101,6 +101,11 @@ async fn ready(state: &AppState, zone: &str) -> Option<DirectAccess> {
     }
 }
 
+/// Whether `token` is a Roon catalog or streaming ref minted for `zone`.
+pub(crate) fn is_catalog_ref(token: &str, zone: &str) -> bool {
+    references::is_sealed(token, zone)
+}
+
 pub(crate) async fn native(
     state: &AppState,
     tool: &'static str,
@@ -193,6 +198,17 @@ pub(crate) async fn native_at_epoch(
             return env.refused(
                 "Action classification mismatch",
                 Refusal::backend_error("Action classification mismatch"),
+            )
+        }
+        // The tool checked its other fields already, so only a ref can fail here.
+        Err(e) if tool == "hifi_play_ref" => {
+            return env.refused(
+                &e,
+                Refusal::UnknownTarget {
+                    parameter: "ref",
+                    discover_with: "hifi_search",
+                    detail: format!("{e}. Search again and use the new ref; never edit a ref."),
+                },
             )
         }
         Err(e) => {

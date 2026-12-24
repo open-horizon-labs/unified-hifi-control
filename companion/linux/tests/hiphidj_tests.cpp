@@ -389,6 +389,8 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
                 current["artist"] = "Elvis Presley";
                 current["album"] = "Christmas";
                 reply(toolResult(rpc, current));
+            } else if (name == "hifi_profiles") {
+                reply(toolResult(rpc, {{"profiles", QJsonArray{}}}));
             } else {
                 QCOMPARE(name, "hifi_queue");
                 if (lms && args["action"] == "read") {
@@ -553,6 +555,8 @@ echo '{"message":"I moved it!","keepPlaying":true,"updatedProfile":"wrong","move
                     reply(toolResult(rpc, {{"zone_id", "roon:a"}, {"offset", 0},
                                            {"count", int(items.size())}, {"items", items}}));
                 };
+            } else if (params["name"] == "hifi_profiles") {
+                reply(toolResult(rpc, {{"profiles", QJsonArray{}}}));
             } else {
                 QCOMPARE(params["name"].toString(), "hifi_now_playing");
                 reply(toolResult(rpc, {{"zone_id", "roon:a"}, {"state", "playing"}, {"title", "Opener"}}));

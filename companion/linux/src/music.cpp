@@ -663,6 +663,18 @@ void Music::bridgeTool(QString name, QJsonObject arguments, Reply callback) {
          [lane, done](QJsonValue data, QString error, QString) { done(std::move(data), std::move(error)); });
 }
 
+void Music::roonProfiles(std::function<void(QJsonArray)> callback) {
+    if (m_local || !online() || !m_zone.startsWith("roon:")) {
+        callback({});
+        return;
+    }
+    auto lane = std::make_shared<Lane>();
+    call(*lane, "hifi_profiles", {{"zone_id", m_zone}}, readTimeoutMs,
+         [lane, callback = std::move(callback)](QJsonValue data, QString error, QString) {
+             callback(error.isEmpty() ? data["profiles"].toArray() : QJsonArray());
+         });
+}
+
 void Music::bootstrap(QString base, QString secret) {
     cancel(m_bootstrap);
     QNetworkRequest req(QUrl(base + "/api/controller/bootstrap"));

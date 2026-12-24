@@ -119,6 +119,12 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
 
 const TOKEN_PREFIX: &str = "ref_";
 
+/// Whether `token` has the shape this table mints, live or expired. Roon catalog
+/// refs are sealed handles from `music_actions` and never carry the prefix.
+pub(crate) fn is_ordinary_ref(token: &str) -> bool {
+    token.starts_with(TOKEN_PREFIX)
+}
+
 /// What a Roon ref resolves through: the `item_key` **and** the
 /// `multi_session_key` that minted it.
 ///

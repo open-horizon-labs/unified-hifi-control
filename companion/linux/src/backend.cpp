@@ -1003,10 +1003,25 @@ void Backend::launchTurn(QString prompt, Turn mode, QString endpoint, QString be
         say(tr("You"), prompt);
     }
     show(background ? tr("Checking the queue…") : tr("Thinking…"));
-    if (ticket != turnGeneration || turn != mode || !pinned())
+    auto start = [this, ticket, mode, endpoint = std::move(endpoint), bearer = std::move(bearer),
+                  prompt = std::move(prompt)](const QJsonObject &context) {
+        if (ticket != turnGeneration || turn != mode || !pinned())
+            return;
+        agent.run(endpoint, bearer, zoneId, mode == Turn::Question ? QString() : profile,
+                  QString::fromUtf8(QJsonDocument(context).toJson(QJsonDocument::Compact)), prompt);
+    };
+    if (mode == Turn::Question || modeLocal || !zoneId.startsWith("roon:")) {
+        start(ctx);
         return;
-    agent.run(endpoint, bearer, zoneId, mode == Turn::Question ? QString() : profile,
-              QString::fromUtf8(QJsonDocument(ctx).toJson(QJsonDocument::Compact)), prompt);
+    }
+    // Library's profile choice belongs to local players and is gone in bridge mode.
+    music.roonProfiles([ctx, start = std::move(start)](const QJsonArray &profiles) mutable {
+        if (profiles.size() == 1)
+            ctx.insert("roon_profile_id", profiles.first().toObject().value("id"));
+        else if (!profiles.isEmpty())
+            ctx.insert("roon_profiles", profiles);
+        start(ctx);
+    });
 }
 
 void Backend::interview() {

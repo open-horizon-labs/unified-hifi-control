@@ -1070,12 +1070,91 @@ fn provider_label(provider: Provider) -> &'static str {
     }
 }
 
+const CATALOG_REF_KINDS: &[&str] = &["album", "album_version", "track", "playlist", "artist"];
+
+/// Build the native request for a Roon catalog or streaming ref.
+///
+/// Checked here rather than left to the shared `play_media` action, whose help
+/// describes `item_ref` and `mode` -- parameters this tool does not have.
+fn catalog_ref_params(args: &HifiPlayRefTool, action: &str) -> Result<serde_json::Value, Refusal> {
+    fn given(field: &Option<String>) -> Option<&str> {
+        field.as_deref().filter(|value| !value.trim().is_empty())
+    }
+    let kind = match given(&args.kind) {
+        Some(kind) if CATALOG_REF_KINDS.contains(&kind) => kind,
+        other => {
+            let problem = other.map_or_else(
+                || "A Roon catalog or streaming ref also needs kind".to_string(),
+                |kind| format!("'{kind}' is not a playable kind"),
+            );
+            return Err(Refusal::invalid_parameter(
+                "kind",
+                CATALOG_REF_KINDS,
+                format!(
+                    "{problem}. Accepted: {}. Retry with kind and profile_id, or use the ref from \
+                     an ordinary hifi_search, which needs neither.",
+                    CATALOG_REF_KINDS.join(", ")
+                ),
+            ));
+        }
+    };
+    let Some(profile_id) = given(&args.profile_id) else {
+        return Err(Refusal::invalid_parameter(
+            "profile_id",
+            &["a profile id from hifi_profiles"],
+            "A Roon catalog or streaming ref also needs profile_id. Call hifi_profiles and retry, \
+             or use the ref from an ordinary hifi_search, which needs no profile.",
+        ));
+    };
+    let actions: &[&str] = match kind {
+        "track" => &["play", "next", "queue"],
+        "artist" => &["radio", "shuffle"],
+        _ => NATIVE_REF_ACTIONS,
+    };
+    if !actions.contains(&action) {
+        return Err(Refusal::invalid_parameter(
+            "action",
+            actions,
+            format!(
+                "Action '{action}' is not available for kind {kind}. Accepted: {}.",
+                actions.join(", ")
+            ),
+        ));
+    }
+    let mut params = json!({
+        "profile_id": profile_id,
+        "kind": kind,
+        "item_ref": args.r#ref,
+        "mode": if action == "play" { "now" } else { action },
+    });
+    if kind == "album_version" {
+        let Some(album_ref) = given(&args.album_ref) else {
+            return Err(Refusal::invalid_parameter(
+                "album_ref",
+                &["the parent album's ref from the same result"],
+                "kind album_version also needs album_ref, the parent album's ref.",
+            ));
+        };
+        params["album_ref"] = album_ref.into();
+    }
+    Ok(params)
+}
+
 pub async fn handle_play_ref(
     state: &AppState,
     args: HifiPlayRefTool,
 ) -> Result<CallToolResult, CallToolError> {
     let target = ZoneTarget::classify(&args.zone_id);
-    if args.kind.is_some() || args.profile_id.is_some() || args.album_ref.is_some() {
+    // An ordinary ref already names one exact item, so it wins over any catalog
+    // fields sent with it. An expired one still needs a fresh search, not a kind.
+    let ordinary = state.mcp_refs.resolve(&args.r#ref).await;
+    let catalog_fields =
+        args.kind.is_some() || args.profile_id.is_some() || args.album_ref.is_some();
+    if ordinary.is_none()
+        && target.provider() == Provider::Roon
+        && !crate::mcp::refs::is_ordinary_ref(&args.r#ref)
+        && (catalog_fields || crate::music_actions::is_catalog_ref(&args.r#ref, &args.zone_id))
+    {
         let action = match validate_ref_action(args.action.as_deref(), NATIVE_REF_ACTIONS) {
             Ok(action) => action,
             Err(refusal) => {
@@ -1087,16 +1166,16 @@ pub async fn handle_play_ref(
                     );
             }
         };
-        let mode = if action == "play" { "now" } else { action };
-        let mut params = json!({
-            "profile_id": args.profile_id,
-            "kind": args.kind,
-            "item_ref": args.r#ref,
-            "mode": mode,
-        });
-        if let Some(album_ref) = args.album_ref {
-            params["album_ref"] = album_ref.into();
-        }
+        let params = match catalog_ref_params(&args, action) {
+            Ok(params) => params,
+            Err(refusal) => {
+                return Envelope::write("hifi_play_ref", action)
+                    .param("zone_id", &*args.zone_id)
+                    .param("action", action)
+                    .scope(Scope::for_zone(state, &args.zone_id, target.provider()).await)
+                    .refused("This Roon catalog ref cannot be played as sent.", refusal);
+            }
+        };
         return crate::music_actions::native(
             state,
             "hifi_play_ref",
@@ -1137,7 +1216,7 @@ pub async fn handle_play_ref(
         return refuse_library_zone(env, &args.zone_id, refused, Capability::PlayByQuery);
     }
 
-    let Some(ref_target) = state.mcp_refs.resolve(&args.r#ref).await else {
+    let Some(ref_target) = ordinary else {
         return env.refused(
             "ref is unknown or expired. Refs are short-lived -- call hifi_search again for a \
              fresh one; never guess or reuse an old ref.",
