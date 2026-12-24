@@ -430,9 +430,12 @@ QString Agent::mountTools(Job *job, mcp::Gate::Turn turn, std::unique_ptr<mcp::U
 
 void Agent::launchDj(std::unique_ptr<Job> job, QString instructions, QString servers, const QJsonObject &request) {
     const bool background = job->mode == mcp::Mode::Background;
+    // Filling hours of queue takes dozens of calls; luna stops early whatever the instructions say.
+    const bool picksMusic = background
+        || (job->operation == Operation::Run && job->mode == mcp::Mode::Interactive);
     QStringList args{
         u"--no-daemon"_s, u"exec"_s, u"-c"_s, u"approval_policy=\"never\""_s,
-        u"--model"_s, background ? u"gpt-6.2-sol"_s : u"gpt-6-luna"_s,
+        u"--model"_s, picksMusic ? u"gpt-6.2-sol"_s : u"gpt-6-luna"_s,
         u"-c"_s, background ? u"model_reasoning_effort=\"medium\""_s : u"model_reasoning_effort=\"low\""_s,
         u"--ephemeral"_s, u"--skip-git-repo-check"_s, u"--ignore-user-config"_s,
         u"--ignore-rules"_s, u"--strict-config"_s, u"--sandbox"_s, u"read-only"_s,
