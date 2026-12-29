@@ -165,6 +165,24 @@ struct ConnectorTask {
     handle: tokio::task::JoinHandle<()>,
 }
 
+impl ConnectorTask {
+    fn spawn(
+        supervisor: ConnectorSupervisor,
+        generation: u64,
+        mut state: crate::api::AppState,
+        config: CloudConnectorConfig,
+        identity: InstallationIdentity,
+    ) -> Self {
+        state.shutdown = state.shutdown.child_token();
+        let shutdown = state.shutdown.clone();
+        let handle = tokio::spawn(async move {
+            let final_phase = run(state, config, identity, supervisor.clone(), generation).await;
+            supervisor.finish(generation, final_phase).await;
+        });
+        Self { shutdown, handle }
+    }
+}
+
 #[derive(Default)]
 struct SupervisorState {
     running: Option<ConnectorTask>,
@@ -288,7 +306,7 @@ impl ConnectorSupervisor {
 
     async fn start_config(
         &self,
-        mut state: crate::api::AppState,
+        state: crate::api::AppState,
         config: CloudConnectorConfig,
         identity: InstallationIdentity,
     ) -> anyhow::Result<ConnectorStart> {
@@ -302,15 +320,14 @@ impl ConnectorSupervisor {
         inner.generation = inner.generation.saturating_add(1);
         inner.installation_id = Some(config.installation_id.clone());
         inner.phase = Some(ConnectorPhase::Connecting);
-        let generation = inner.generation;
-        let supervisor = self.clone();
-        state.shutdown = state.shutdown.child_token();
-        let shutdown = state.shutdown.clone();
-        let handle = tokio::spawn(async move {
-            let final_phase = run(state, config, identity, supervisor.clone(), generation).await;
-            supervisor.finish(generation, final_phase).await;
-        });
-        inner.running = Some(ConnectorTask { shutdown, handle });
+        // Register the handle before finish() can acquire the same lock.
+        inner.running = Some(ConnectorTask::spawn(
+            self.clone(),
+            inner.generation,
+            state,
+            config,
+            identity,
+        ));
         Ok(ConnectorStart::Started)
     }
 
