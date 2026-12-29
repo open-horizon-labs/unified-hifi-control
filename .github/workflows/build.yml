@@ -1,4 +1,8 @@
 name: Build
+run-name: >-
+  ${{ github.event_name == 'push' && github.ref == 'refs/heads/v4' && format('Verify v4: {0}', github.event.head_commit.message)
+      || github.event_name == 'push' && github.ref_type == 'tag' && format('Release {0}', github.ref_name)
+      || '' }}
 
 permissions:
   contents: read
@@ -372,6 +376,28 @@ jobs:
   # ALWAYS RUN: Lint, Test, Web Assets, Linux x64
   # =============================================================================
 
+  # Sharing a concurrency group would also let a later push displace a release.
+  # Only a tag whose plan succeeded can retire redundant branch work.
+  preempt-v4:
+    name: Retire duplicate v4 build
+    needs: plan
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.plan.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            await require('./.github/scripts/preempt-v4.cjs')({ github, context, core });
+
   lms-feed-automerge-test:
     name: LMS feed auto-merge contract
     runs-on: ubuntu-latest
@@ -382,6 +408,8 @@ jobs:
           node-version: '26.12.1'
       - name: Test API-only feed merge behavior
         run: node --test tests/lms_feed_automerge.test.cjs
+      - name: Test release preemption boundaries
+        run: node --test tests/preempt_v4.test.cjs
 
   lint:
     name: Lint
