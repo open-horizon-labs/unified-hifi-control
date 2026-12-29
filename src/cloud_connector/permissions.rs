@@ -65,6 +65,7 @@ fn files(config: &CloudConnectorConfig) -> anyhow::Result<Vec<ConnectionFile>> {
         (config.epoch_path.with_extension("attempts"), false),
         (config.epoch_path.with_extension("resume"), false),
         (config.epoch_path.with_extension("retry"), false),
+        (config.epoch_path.with_extension("pairing-retry"), false),
         (config.epoch_path.with_extension("quarantine"), false),
     ] {
         let handle = match std::fs::OpenOptions::new()

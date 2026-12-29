@@ -36,6 +36,11 @@ and confirm the installation. This disconnects the local connector without
 deleting your Cloud account or removing the bridge from the Cloud dashboard.
 Local players, settings, installation key, replay protection and usage limits
 stay intact. Follow the setup steps in Settings with a fresh enrollment file.
+After you complete pairing in Settings, UHC tries to connect immediately.
+If needed it retries after 5–35 seconds, then after another 30–60 seconds.
+After that it returns to the usual outage schedule. A new pairing can start
+this faster sequence only once every 15 minutes, even across restarts.
+The 32-attempt hourly limit and any cost protection pause still apply.
 Once the new bridge is online, pair your watch to it again.
 
 On QNAP, a pairing created in Settings stays resettable after restarting or

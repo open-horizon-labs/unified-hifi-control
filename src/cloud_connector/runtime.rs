@@ -213,15 +213,49 @@ impl ConnectorSupervisor {
         state: crate::api::AppState,
         config_dir: impl Into<std::path::PathBuf>,
     ) -> anyhow::Result<ConnectorStart> {
+        self.activate(state, config_dir.into(), None).await
+    }
+
+    /// Only the successful local completion of a Cloud claim supplies an ID.
+    /// Startup and recovery must not manufacture a fresh pairing window.
+    pub(crate) async fn activate(
+        &self,
+        state: crate::api::AppState,
+        config_dir: std::path::PathBuf,
+        confirmed_id: Option<&str>,
+    ) -> anyhow::Result<ConnectorStart> {
         let _operation_guard = self.operation.lock().await;
-        let Some(config) = CloudConnectorConfig::from_runtime(config_dir)? else {
-            return Ok(ConnectorStart::NotConfigured);
+        let config = if let Some(id) = confirmed_id {
+            anyhow::ensure!(
+                CloudConnectorConfig::from_env(&config_dir)?.is_none(),
+                "Cloud pairing is managed by the service environment"
+            );
+            let saved = CloudConnectorConfig::from_persisted(config_dir)?
+                .ok_or_else(|| anyhow::anyhow!("Cloud pairing is no longer configured"))?;
+            anyhow::ensure!(saved.installation_id == id, "Cloud pairing changed");
+            saved
+        } else {
+            let Some(config) = CloudConnectorConfig::from_runtime(config_dir)? else {
+                return Ok(ConnectorStart::NotConfigured);
+            };
+            config
         };
         let identity = InstallationIdentity::load(&config.key_path, config.installation_id.clone())
             .map_err(|error| {
                 anyhow::anyhow!("paired HiPhi installation key is unavailable: {error}")
             })?;
 
+        if confirmed_id.is_some() && self.inner.lock().await.running.is_none() {
+            if let Err(error) = super::retry::RetryPolicy::begin_pairing(
+                &config.epoch_path,
+                &config.installation_id,
+                now_ms() as u64,
+            ) {
+                // A failed fast-window reservation must not strand an otherwise
+                // valid enrollment. The normal supervisor rechecks all limits.
+                tracing::warn!("Keeping the existing HiPhi retry schedule: {error}");
+            }
+        }
         self.start_config(state, config, identity).await
     }
 
@@ -1879,6 +1913,46 @@ mod tests {
             supervisor.status_from_runtime(dir).await.unwrap().phase,
             super::ConnectorPhase::Revoked
         );
+        state.shutdown.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_replacement_connects_during_the_previous_bridges_outage_backoff() {
+        use crate::cloud_connector::{retry::RetryPolicy, safety::reconnect_attempt_count};
+
+        let (directory, id) = paired_directory();
+        let dir = directory.path();
+        InstallationIdentity::generate(id.clone())
+            .unwrap()
+            .save(&dir.join("hiphi-installation.key"))
+            .unwrap();
+        let epoch = dir.join("hiphi-relay-epoch");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&epoch, "12345").unwrap();
+        std::fs::set_permissions(&epoch, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let now = super::now_ms() as u64;
+        let mut retry = RetryPolicy::load(&epoch, now - 180_000).unwrap();
+        for time in [now - 180_000, now - 120_000, now - 30_000] {
+            retry.reserve(time).unwrap();
+        }
+        assert!(retry.next_ms() > now + 12 * 60_000);
+
+        let supervisor = ConnectorSupervisor::default();
+        let state = empty_app_state().await;
+        assert!(supervisor
+            .activate(state.clone(), dir.into(), Some("stale"))
+            .await
+            .is_err());
+        assert_eq!(reconnect_attempt_count(&epoch), Some(3));
+        supervisor
+            .activate(state.clone(), dir.into(), Some(&id))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        // Admission is recorded before any network I/O, even with no relay.
+        assert_eq!(reconnect_attempt_count(&epoch), Some(4));
+        assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "12345");
         state.shutdown.cancel();
     }
 

@@ -350,7 +350,11 @@ pub async fn complete(
         Ok(mut response) => {
             match state
                 .hiphi_connector
-                .start_from_runtime(state.clone(), crate::config::get_config_dir())
+                .activate(
+                    state.clone(),
+                    crate::config::get_config_dir(),
+                    Some(&response.installation_id),
+                )
                 .await
             {
                 Ok(crate::cloud_connector::runtime::ConnectorStart::Started)
