@@ -295,7 +295,7 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "Provider baseline plus per-zone music_actions (live extensions take precedence) and has_volume_control.",
+    "description": "Provider baseline and per-zone music_actions, playback_settings, library_filters, library_sorts and has_volume_control.",
     "inputSchema": {
       "properties": {
         "zone_id": {
@@ -393,17 +393,26 @@
     }
   },
   "hifi_control": {
-    "description": "Read native zone state and playback settings (status), or control transport and volume. Linked zones adjust device volume.",
+    "description": "Read status or control playback. Linked zones adjust device volume.",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon and LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. HQPlayer also: stop, mute.",
+          "description": "play, pause, playpause (play_pause), next, previous (prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon/LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. Direct Roon/LMS: sleep_timer, set_sleep_timer, crossfade, set_crossfade. HQPlayer: stop, mute.",
           "type": "string"
         },
         "enabled": {
           "description": "Required for set_shuffle and set_auto_radio: true to turn on, false to turn off.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "minutes": {
+          "description": "Required for set_sleep_timer: 1–720 whole minutes to start or restart, 0 to cancel.",
+          "maximum": 720,
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -415,7 +424,7 @@
           ]
         },
         "seconds": {
-          "description": "Seek: absolute whole seconds from the track start. Supply either seconds or value.",
+          "description": "Seek: whole seconds from track start instead of value. set_crossfade: whole seconds up to playback_settings.crossfade.max_seconds; 0 disables.",
           "maximum": 4294967295,
           "minimum": 0,
           "type": [
@@ -825,7 +834,7 @@
     }
   },
   "hifi_library": {
-    "description": "Browse a library or add an album. Supply profile_id except for genres.",
+    "description": "Browse or add albums. Roon needs profile_id except for genres. LMS statistics are server-wide.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -843,6 +852,108 @@
           "description": "Track album artist.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "filters": {
+          "description": "Albums/tracks: AND between filters, OR within lists. Use hifi_capabilities for supported fields. Sample rates in Hz; favorite accepts true only.",
+          "properties": {
+            "added_within_days": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "bit_depth_min": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "favorite": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "formats": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "genres": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "labels": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "not_played_within_days": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "play_count_max": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "play_count_min": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "played_within_days": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sample_rate_min": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "year_max": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "year_min": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
             "null"
           ]
         },
@@ -869,6 +980,13 @@
         },
         "ref": {
           "description": "Album item_ref for status/add.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sort": {
+          "description": "Albums/tracks: artist, title, year, added, random, play_count or last_played. Check library_sorts per room.",
           "type": [
             "string",
             "null"

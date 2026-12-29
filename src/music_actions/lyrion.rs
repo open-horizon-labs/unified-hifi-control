@@ -1,7 +1,7 @@
 //! Route the existing DJ catalog actions to Lyrion. The adapter handles IDs;
 //! clients receive only references minted by the same table as hifi_play_ref.
 use crate::{
-    adapters::lms::{LmsPlayTarget, LmsSearchResultType as Kind},
+    adapters::lms::{CatalogLimitation, LmsPlayTarget, LmsSearchResultType as Kind},
     api::AppState,
     library_playback::ItemUnavailable,
     mcp::{
@@ -102,6 +102,15 @@ pub(super) async fn handle(
             value[key] = text.to_owned().into();
         }
     }
+    if value["filters"]["genres"].as_array().is_some_and(|names| {
+        names.iter().any(|name| {
+            name.as_str()
+                .is_some_and(|s| s.trim_start().starts_with("sql="))
+        })
+    }) {
+        let detail = "Use plain genre names; Lyrion query expressions are not accepted";
+        return env.refused(detail, Refusal::invalid_parameter("filters", &[], detail));
+    }
     let service_requested = op == "find_album" && !value["service"].is_null();
     if service_requested && !matches!(value["service"].as_str(), Some("tidal" | "qobuz")) {
         let detail = "service must be tidal or qobuz";
@@ -167,6 +176,20 @@ pub(super) async fn handle(
     {
         Ok(data) => data,
         Err(error) if error.is::<ItemUnavailable>() => return stale_ref(env, &error.to_string()),
+        Err(error)
+            if error.is::<CatalogLimitation>()
+                && (!value["filters"].is_null() || !value["sort"].is_null()) =>
+        {
+            let detail = error.to_string();
+            return env.refused(
+                &detail,
+                Refusal::ProviderLimitation {
+                    operation: op.into(),
+                    alternatives: vec![tool.into()],
+                    detail: detail.clone(),
+                },
+            );
+        }
         Err(error) => {
             tracing::debug!(operation = op, error = ?error, "Lyrion catalog request failed");
             return env.failed(error.to_string());

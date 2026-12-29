@@ -43,6 +43,7 @@ fn scratch_config() {
 struct Replay {
     calls: Arc<Mutex<Vec<Value>>>,
     rescanned: Arc<AtomicBool>,
+    statistics_disabled: Arc<AtomicBool>,
 }
 
 fn album(id: i64, title: &str, artist: &str, artist_id: i64, tags: &str) -> Value {
@@ -52,7 +53,7 @@ fn album(id: i64, title: &str, artist: &str, artist_id: i64, tags: &str) -> Valu
         ('t', "title", json!(title)),
         ('a', "artist", json!(artist)),
         ('S', "artist_id", json!(artist_id)),
-        ('y', "year", json!("1959")),
+        ('y', "year", json!(if id == 43 { "1955" } else { "1959" })),
         ('j', "artwork_track_id", json!("art-42")),
         ('R', "role_ids", json!("1,2,1")),
     ] {
@@ -115,6 +116,9 @@ async fn reply(State(mock): State<Replay>, Json(request): Json<Value>) -> Json<V
     };
     assert_eq!(args[0], scope, "wrong scope for {cmd:?}");
     let data = match verb {
+        "pref" if cmd[1] == "disableStatistics" && cmd[2] == "?" => {
+            json!({"_p2":u8::from(mock.statistics_disabled.load(Ordering::Relaxed))})
+        }
         "players" => json!({"count":1, "players_loop":[
             {"playerid":PLAYER,"name":"Study","model":"squeezelite","connected":1,"power":1}
         ]}),
@@ -181,11 +185,22 @@ async fn reply(State(mock): State<Replay>, Json(request): Json<Value>) -> Json<V
                 entries[1].1 = "Different Album";
             }
             entries.retain(|&(id, title, _, artist)| {
-                tag("album_id").is_none_or(|v| v == id.to_string())
+                tag("album_id").is_none_or(|v| v.split(',').any(|i| i == id.to_string()))
+                    && tag("genre_id").is_none_or(|v| {
+                        let genre = match id {
+                            11 => "9",
+                            42 => "3",
+                            _ => "5",
+                        };
+                        v.split(',').any(|i| i == genre)
+                    })
                     && tag("artist_id").is_none_or(|v| v == artist.to_string())
                     && tag("search")
                         .is_none_or(|v| title.to_lowercase().contains(&v.to_lowercase()))
             });
+            if tag("sort") == Some("yearalbum") {
+                entries.sort_by_key(|&(id, ..)| if id == 43 { 1955 } else { 1959 });
+            }
             page(
                 cmd,
                 "albums_loop",
@@ -211,6 +226,60 @@ async fn reply(State(mock): State<Replay>, Json(request): Json<Value>) -> Json<V
                     })
             });
             page(cmd, "artists_loop", rows)
+        }
+        "titles" if tag("search") == Some("Broad") => page(
+            cmd,
+            "titles_loop",
+            (1..=251)
+                .map(|id| json!({"id":id,"title":"Broad"}))
+                .collect(),
+        ),
+        "titles" if tag("search").is_some_and(|s| s.starts_with("sql=")) => {
+            if tag("sort").is_some_and(|s| {
+                s.starts_with("sql=COALESCE(tracks_persistent.lastplayed, 0) DESC")
+            }) {
+                let query = tag("search").unwrap();
+                assert!(tags.contains('O') && tags.contains('D'));
+                assert!(query.contains("tracks_persistent.lastplayed >= "));
+                assert!(query.contains("tracks.added_time >= "));
+                assert!(
+                    query.contains("tracks.year >= 1955")
+                        && query.contains("tracks.year BETWEEN 1 AND 1960")
+                );
+                assert!(query.contains("tracks.id IN (512,501,544)"));
+                assert!(!query.contains("So What"));
+                return Json(
+                    json!({"result":page(cmd, "titles_loop", vec![track(501,"So What",1,1,tags)])}),
+                );
+            }
+            // The server applies these indexed predicates and ordering before LIMIT.
+            let query = tag("search").unwrap();
+            assert!(tags.contains('O') && tags.contains('x'));
+            assert!(query.contains("tracks.samplerate >= 96000"));
+            assert!(query.contains("tracks.samplesize >= 24"));
+            assert!(query.contains("COALESCE(tracks_persistent.playcount, 0) <= 2"));
+            assert!(query.contains("COALESCE(tracks_persistent.lastplayed, 0) < "));
+            assert!(query.contains("tracks.content_type IN ('flc','wav')"));
+            assert!(query.contains("COALESCE(tracks.remote, 0) = 0"));
+            assert_eq!(tag("genre_id"), Some("3"));
+            assert!(tag("sort")
+                .unwrap()
+                .starts_with("sql=COALESCE(tracks_persistent.playcount, 0) DESC"));
+            let rows = [(502, "Flamenco Sketches", Some(2)), (501, "So What", None)]
+                .into_iter()
+                .map(|(id, title, plays)| {
+                    let mut row = track(id, title, 1, 1, tags);
+                    row["samplerate"] = json!("96000");
+                    row["samplesize"] = json!(24);
+                    row["type"] = json!("flc");
+                    row["remote"] = json!("0");
+                    if let Some(n) = plays {
+                        row["playcount"] = json!(n);
+                    }
+                    row
+                })
+                .collect();
+            page(cmd, "titles_loop", rows)
         }
         "titles" => {
             let blue = [(501, "So What", 1, 1), (502, "Flamenco Sketches", 2, 1)];
@@ -247,6 +316,15 @@ async fn reply(State(mock): State<Replay>, Json(request): Json<Value>) -> Json<V
             page(cmd, "titles_loop", rows)
         }
         "genres" if cmd[1] == 200 => json!({}), // Missing mandatory count, not an empty catalog.
+        "genres" if tag("search").is_some() => page(
+            cmd,
+            "genres_loop",
+            vec![
+                json!({"id":3,"genre":"Jazz"}),
+                json!({"id":5,"genre":"Bop"}),
+                json!({"id":9,"genre":"Jazz Fusion"}),
+            ],
+        ),
         "genres" => page(cmd, "genres_loop", vec![json!({"id":3,"genre":"Jazz"})]),
         "search" if tag("term") == Some("Blue") => {
             let offset = cmd[1].as_u64().unwrap();
@@ -359,6 +437,16 @@ impl Harness {
         }
     }
 
+    async fn discover(&self, action: &str, mut args: Value) -> Value {
+        args["action"] = json!(action);
+        args["zone_id"] = json!(ZONE);
+        handle_library(&self.state, serde_json::from_value(args).unwrap())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()
+    }
+
     async fn library(&self, action: &str, mut args: Value) -> Value {
         args["action"] = json!(action);
         args["zone_id"] = json!(ZONE);
@@ -465,6 +553,149 @@ async fn library_filters_before_paging_and_mints_a_ref_that_can_queue_the_track(
         .unwrap()
         .iter()
         .any(|c| c == &json!([PLAYER, ["playlistcontrol", "cmd:add", "track_id:501"]])));
+}
+
+#[tokio::test]
+async fn discovery_filters_and_sorts_before_paging_and_publishes_playable_results() {
+    let h = Harness::new().await;
+    let result = h
+        .discover(
+            "tracks",
+            json!({
+                "offset":1,"limit":1,"sort":"play_count",
+                "filters":{"genres":["jazz"],"formats":["FLAC","wav"],"source":"local",
+                           "sample_rate_min":96000,"bit_depth_min":24,"play_count_max":2,
+                           "not_played_within_days":90}
+            }),
+        )
+        .await;
+    let tracks = data(&result);
+    assert_eq!(tracks["total"], 2);
+    assert_eq!(tracks["offset"], 1);
+    let item = &tracks["items"][0];
+    assert_eq!(item["Title"], "So What");
+    assert_eq!(item["SampleRate"], 96000);
+    assert_eq!(item["BitDepth"], 24);
+    assert!(!result.to_string().contains("sql="));
+    let played = browse::play_ref_handler(
+        State(h.state.clone()),
+        Json(
+            serde_json::from_value(json!({"zone_id":ZONE,"ref":item["item_ref"],"action":"queue"}))
+                .unwrap(),
+        ),
+    )
+    .await
+    .1
+     .0;
+    assert_eq!(played["outcome"], "accepted", "{played}");
+    let calls = h.replay.calls.lock().unwrap();
+    assert!(calls
+        .iter()
+        .any(|c| c == &json!([PLAYER, ["playlistcontrol", "cmd:add", "track_id:501"]])));
+    assert!(calls
+        .iter()
+        .any(|c| c[1][0] == "titles" && c[1][1] == 1 && c[1][2] == 1));
+}
+
+#[tokio::test]
+async fn track_discovery_intersects_plain_title_ids_with_play_and_added_history() {
+    let h = Harness::new().await;
+    let result = h.discover("tracks", json!({
+        "title":"So What","sort":"last_played",
+        "filters":{"year_min":1955, "year_max":1960, "played_within_days":30, "added_within_days":60}
+    })).await;
+    assert_eq!(data(&result)["total"], 1);
+    assert_eq!(data(&result)["items"][0]["Title"], "So What");
+    let missing = h
+        .discover("tracks", json!({"filters":{"genres":["No such genre"]}}))
+        .await;
+    assert_eq!(data(&missing)["total"], 0);
+}
+
+#[tokio::test]
+async fn album_discovery_combines_terms_genres_and_year_before_sorting() {
+    let h = Harness::new().await;
+    let result = h
+        .discover(
+            "albums",
+            json!({
+                "terms":"Kind of Blue","limit":1,"sort":"year",
+                "filters":{"genres":["jazz","Bop"],"year_min":1950,"year_max":1960}
+            }),
+        )
+        .await;
+    let albums = data(&result);
+    assert_eq!(albums["total"], 2);
+    assert_eq!(albums["items"][0]["Title"], "Kind of Blue Live");
+    let reference = &albums["items"][0]["item_ref"];
+    assert_eq!(
+        data(&h.library("status", json!({"ref":reference})).await)["in_library"],
+        true
+    );
+    let result = h
+        .discover(
+            "albums",
+            json!({
+                "offset":1,"limit":1,"filters":{"genres":["Jazz","Bop"],"year_min":1957}
+            }),
+        )
+        .await;
+    assert_eq!(data(&result)["total"], 1);
+    assert_eq!(data(&result)["items"], json!([]));
+}
+
+#[tokio::test]
+async fn disabled_statistics_never_fall_back_to_file_timestamp_order() {
+    let h = Harness::new().await;
+    h.replay.statistics_disabled.store(true, Ordering::Relaxed);
+    for (action, args) in [
+        ("albums", json!({"sort":"last_played"})),
+        ("tracks", json!({"filters":{"play_count_max":2}})),
+    ] {
+        let result = h.discover(action, args).await;
+        assert_eq!(result["outcome"], "unsupported", "{result}");
+    }
+    assert!(!h
+        .replay
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|cmd| matches!(cmd[1][0].as_str(), Some("titles" | "albums"))));
+}
+
+#[tokio::test]
+async fn discovery_rejects_unsafe_formats_and_incomplete_title_intersections() {
+    let h = Harness::new().await;
+    let result = h
+        .discover(
+            "tracks",
+            json!({
+                "filters":{"formats":["flc", "mp3') OR 1=1 --"]}
+            }),
+        )
+        .await;
+    assert!(
+        matches!(result["outcome"].as_str(), Some("invalid" | "unsupported")),
+        "{result}"
+    );
+    assert!(!h
+        .replay
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c[1][0] == "titles"));
+    let result = h
+        .discover(
+            "tracks",
+            json!({
+                "title":"Broad","filters":{"bit_depth_min":24}
+            }),
+        )
+        .await;
+    assert_eq!(result["outcome"], "unsupported", "{result}");
+    assert!(result.to_string().contains("250"));
 }
 
 #[tokio::test]

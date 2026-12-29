@@ -8,6 +8,7 @@ use std::{
 
 pub(super) const MAX_DELAY_MS: u64 = 930_000;
 const HEALTHY_FOR: Duration = Duration::from_secs(15 * 60);
+const PAIRING_WINDOW_MS: u64 = 15 * 60 * 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Admission {
@@ -22,6 +23,8 @@ struct SavedRetry {
     last_ms: u64,
     next_ms: u64,
     step: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_installation: Option<String>,
 }
 
 pub(super) struct RetryPolicy {
@@ -60,6 +63,49 @@ impl RetryPolicy {
         }
         Ok(policy)
     }
+    /// A confirmed replacement may restart the short retry sequence once per
+    /// device per 15 minutes. Persist the gate first: a crash can lose the
+    /// opportunity, but neither a restart nor another reset can refill it.
+    /// Keep the gate separate so older packages can still read the retry file.
+    pub(super) fn begin_pairing(
+        epoch: &Path,
+        installation_id: &str,
+        now: u64,
+    ) -> std::io::Result<()> {
+        if super::safety::pause_reason(epoch).is_some() {
+            return Ok(());
+        }
+        let mut policy = Self::load(epoch, now)?;
+        if policy.was_revoked(installation_id) {
+            return Ok(());
+        }
+        let gate = epoch.with_extension("pairing-retry");
+        if let Some(text) = super::safety::read_regular(&gate)? {
+            let (last, previous): (u64, String) =
+                serde_json::from_str(&text).map_err(std::io::Error::other)?;
+            if previous == installation_id || now.saturating_sub(last) < PAIRING_WINDOW_MS {
+                return Ok(());
+            }
+        }
+        save_json(&gate, &(now, installation_id))?;
+        // reserve() still charges every attempt and enforces quarantine.
+        policy.saved.step = 0;
+        policy.saved.last_ms = now;
+        policy.saved.next_ms = now;
+        policy.save()
+    }
+
+    /// Revocation is terminal only for the installation that received it.
+    /// A new enrollment still observes the device's traffic budget.
+    pub(super) fn was_revoked(&self, installation_id: &str) -> bool {
+        self.saved.revoked_installation.as_deref() == Some(installation_id)
+    }
+
+    pub(super) fn mark_revoked(&mut self, installation_id: &str) -> std::io::Result<()> {
+        self.saved.revoked_installation = Some(installation_id.to_owned());
+        self.save()
+    }
+
     #[cfg(test)]
     pub(super) fn next_ms(&self) -> u64 {
         self.saved.next_ms
@@ -89,6 +135,7 @@ impl RetryPolicy {
             _ => 900_000,
         };
         let jitter = rand::random::<u64>() % 30_001;
+        self.saved.revoked_installation = None;
         self.saved.step = self.saved.step.saturating_add(1).min(3);
         self.saved.last_ms = now;
         self.saved.next_ms = now.saturating_add(minimum + jitter);
@@ -110,39 +157,119 @@ impl RetryPolicy {
         Ok(())
     }
     fn save(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        let path = self.epoch.with_extension("retry");
-        let tmp = self
-            .epoch
-            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(&serde_json::to_vec(&self.saved).map_err(std::io::Error::other)?)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, path)?;
-            if let Some(parent) = self.epoch.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
-        result
+        save_json(&self.epoch.with_extension("retry"), &self.saved)
     }
+}
+
+fn save_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&serde_json::to_vec(value).map_err(std::io::Error::other)?)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn epoch(dir: &tempfile::TempDir) -> std::path::PathBuf {
         dir.path().join("epoch")
+    }
+
+    #[test]
+    fn confirmed_pairing_gets_three_attempts_without_refills_on_reset_or_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = epoch(&dir);
+        let mut retry = RetryPolicy::load(&path, 0).unwrap();
+        for time in [0, 40_000, 110_000] {
+            assert_eq!(retry.reserve(time).unwrap(), Admission::Attempt);
+        }
+        let paired = 120_000;
+        RetryPolicy::begin_pairing(&path, "replacement", paired).unwrap();
+        let mut now = paired;
+        for (min, max) in [(5_000, 35_000), (30_000, 60_000), (900_000, 930_000)] {
+            let mut retry = RetryPolicy::load(&path, now).unwrap();
+            assert_eq!(retry.reserve(now).unwrap(), Admission::Attempt);
+            let next = retry.next_ms();
+            assert!((min..=max).contains(&(next - now)));
+            RetryPolicy::begin_pairing(&path, "another", now + 1).unwrap();
+            let mut restarted = RetryPolicy::load(&path, now + 1).unwrap();
+            assert!(matches!(
+                restarted.reserve(now + 1).unwrap(),
+                Admission::Wait(_)
+            ));
+            assert_eq!(restarted.next_ms(), next);
+            now = next;
+        }
+        assert_eq!(
+            super::super::safety::reconnect_attempt_count(&path),
+            Some(6)
+        );
+        let later = paired + PAIRING_WINDOW_MS;
+        RetryPolicy::begin_pairing(&path, "replacement", later).unwrap();
+        assert_eq!(RetryPolicy::load(&path, later).unwrap().next_ms(), now);
+        RetryPolicy::begin_pairing(&path, "newer", later).unwrap();
+        assert_eq!(RetryPolicy::load(&path, later).unwrap().next_ms(), later);
+    }
+
+    #[test]
+    fn fresh_pairing_respects_quarantine_revocation_and_the_hourly_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = epoch(&dir);
+        let mut retry = RetryPolicy::load(&path, 1).unwrap();
+        retry.reserve(1).unwrap();
+        retry.mark_revoked("old").unwrap();
+        RetryPolicy::begin_pairing(&path, "old", 2).unwrap();
+        let unchanged = RetryPolicy::load(&path, 2).unwrap();
+        assert!(unchanged.was_revoked("old"));
+        assert_eq!(unchanged.next_ms(), retry.next_ms());
+
+        std::fs::write(path.with_extension("attempts"), "[1,32]").unwrap();
+        RetryPolicy::begin_pairing(&path, "replacement", 3).unwrap();
+        let mut retry = RetryPolicy::load(&path, 3).unwrap();
+        assert_eq!(
+            retry.reserve(3).unwrap(),
+            Admission::Wait(Duration::from_millis(3_599_998))
+        );
+        super::super::safety::quarantine(&path).unwrap();
+        RetryPolicy::begin_pairing(&path, "third", 3_600_001).unwrap();
+        let mut retry = RetryPolicy::load(&path, 3_600_001).unwrap();
+        assert_eq!(retry.reserve(3_600_001).unwrap(), Admission::Quarantined);
+        assert_eq!(
+            super::super::safety::reconnect_attempt_count(&path),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn unreadable_pairing_gate_does_not_bypass_or_block_normal_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = epoch(&dir);
+        let mut retry = RetryPolicy::load(&path, 1).unwrap();
+        retry.reserve(1).unwrap();
+        let next = retry.next_ms();
+        std::fs::write(path.with_extension("pairing-retry"), "broken").unwrap();
+        assert!(RetryPolicy::begin_pairing(&path, "new", 2).is_err());
+        let mut restarted = RetryPolicy::load(&path, 2).unwrap();
+        assert!(matches!(restarted.reserve(2).unwrap(), Admission::Wait(_)));
+        assert_eq!(restarted.reserve(next).unwrap(), Admission::Attempt);
     }
 
     #[test]

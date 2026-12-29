@@ -327,13 +327,15 @@ pub(super) async fn edit(
                 Writer::new().long(*item_id).finish(),
             )
             .await?;
-            observe(s, false, |s| {
+            let result = observe(s, false, |s| {
                 zone(s, id).is_ok_and(|z| {
                     z.reference("Queue") == Some(oid)
                         && z.reference("NowPlaying") == Some(target.oid)
                 })
             })
-            .await
+            .await?;
+            ensure!(result["status"] == "confirmed", "queue jump not observed");
+            Ok(result)
         }
         QueueEdit::Move {
             item_ids,

@@ -997,6 +997,7 @@ mod server {
             .route("/api/hiphi/pairing/prepare", post(api::hiphi_pairing::prepare))
             .route("/api/hiphi/pairing/initiate", post(api::hiphi_pairing::initiate))
             .route("/api/hiphi/pairing/complete", post(api::hiphi_pairing::complete))
+            .route("/api/hiphi/pairing/reset", post(api::hiphi_pairing::reset))
             // Provider authorization and native companion pairing
             .route("/api/providers/{provider}/oauth/start", get(api_oauth_start))
             .route("/api/providers/{provider}/oauth/callback", get(api_oauth_callback))

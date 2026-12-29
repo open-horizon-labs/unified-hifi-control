@@ -281,7 +281,7 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_zones` | List available zones (including Spotify Connect devices) |
 | `hifi_now_playing` | Get current track, artist, album, play state |
 | `hifi_listening_history` | Recall or group recent plays by room, provider, time, genre, artist, album or recording |
-| `hifi_control` | Play, pause, next, previous, volume control |
+| `hifi_control` | Play, pause, next, previous, volume control and Roon sleep timers |
 | `hifi_roon_connection` | Check, start or stop a permitted direct Roon connection on the server |
 | `hifi_admin` | Read and change server adapter switches and Roon permissions (alpha, opt-in) |
 | `hifi_search` | Search provider catalogs *(Roon, LMS, Spotify)* |
@@ -303,6 +303,56 @@ Control your hi-fi with natural language. The bridge includes an MCP server so c
 | `hifi_hqplayer_set_pipeline` | Change filter, shaper, dither settings |
 
 *Spotify is a controller for existing Spotify Connect devices, not a receiver. Spotify search, exact play/queue-add, queue read, playlists, liked tracks, repeat, and shuffle require the corresponding OAuth scopes. New Development Mode applications cannot use the removed categories, featured-playlists, or new-releases browse endpoints; UHC defaults to that mode. Existing Extended Quota applications can explicitly retain those legacy browse calls with `UHC_SPOTIFY_QUOTA_MODE=extended`. Spotify exposes no active-queue jump/reorder/remove/clear/transfer operations, and Transfer Playback selects one device rather than synchronizing a multiroom group. Transport controls work with all enabled adapters.*
+
+### Sleep timers and crossfade for DJ apps
+
+Call `hifi_capabilities` with `zone_id`. Each supported room lists `playback_settings`
+with separate `read` and `write` flags. Use `hifi_control` with the same `zone_id`:
+
+| Read action | Write action | Value | Result in `structuredContent.data` |
+|---|---|---|---|
+| `sleep_timer` | `set_sleep_timer` | `minutes`: 1–720, or 0 to cancel | `sleep.on`, `sleep.minutes`, `sleep.ends` (UTC or null) |
+| `crossfade` | `set_crossfade` | `seconds`: 1–`max_seconds`, or 0 to disable | `crossfade.on`, `crossfade.seconds` |
+
+Use whole numbers. Writes return `status: "confirmed"` only after readback. The player
+runs the timer even if the DJ app closes. Roon reports the saved duration; check `on`
+before displaying it. LMS reports remaining minutes rounded up.
+
+- **Direct Roon:** crossfade goes up to 30 seconds. A temporary playback session can
+  set a timer but needs write permission to change persistent crossfade settings.
+- **LMS:** crossfade uses the sync master's preference. The whole group must support
+  transitions (up to 10 seconds). Smart transitions and playback format can still
+  suppress a fade. Sleep targets the selected player; at expiry LMS stops playback
+  and powers it off, which can affect synced players. Writes list `affected_zone_ids`.
+
+### Finding music before paging
+
+For `hifi_library`, check the room's `library_filters` and `library_sorts` under
+`albums` or `tracks`. Combine fields with AND; alternatives in one list use OR.
+For example, on a direct Roon zone, use an ID from `hifi_profiles`:
+
+```json
+{"action":"albums","zone_id":"roon:af","profile_id":"listener","filters":{"genres":["Jazz","Soul"],"year_min":1960,"year_max":1979,"not_played_within_days":90},"sort":"added","limit":10}
+```
+
+Pass an `item_ref` to `hifi_play_ref` to play or queue a result. No playlist is created.
+Years and play counts are inclusive. Rates are in Hz. History is per Roon profile
+but shared across the LMS server.
+
+| Query | Supported filters |
+|---|---|
+| Roon albums | `genres`, `labels`, `year_min`, `year_max`, `formats`, `sample_rate_min`, `bit_depth_min`, `favorite: true`, history windows |
+| Roon tracks | `source` (local, tidal, qobuz), `play_count_min`, `play_count_max`, history windows |
+| LMS albums | `genres`, `year_min`, `year_max` |
+| LMS tracks | LMS album filters plus `formats`, `sample_rate_min`, `bit_depth_min`, `source` (local, remote), `play_count_min`, `play_count_max`, history windows |
+
+History windows are `played_within_days`, `not_played_within_days` and `added_within_days`.
+Roon albums sort by `artist`, `title`, `year`, `added` or `random`; Roon tracks keep
+native order. LMS supports those five sorts plus `play_count` and `last_played`.
+LMS random results may change between pages, and its album history views use server
+limits and played albums. If LMS statistics are disabled or unavailable, history
+queries are not advertised. If an LMS year range or text intersection needs more than
+250 candidates, narrow the query; the bridge refuses rather than filtering a partial page.
 
 ### Manage adapters through MCP (alpha)
 
@@ -350,6 +400,8 @@ For automation, read `GET /roon/status` (`direct`) or `hifi_status` (`roon.direc
 The standard Roon extension can read up to 50 queue items and move playback, including the queue, between rooms. Pause the destination first. In the Library room picker, choose **Transfer**, or use `hifi_queue` with `{"action":"transfer","zone_id":"roon:office","target_zone_id":"roon:kitchen"}`. Replace both IDs with distinct zones from `hifi_zones`. An accepted transfer is not confirmation: check both rooms with `hifi_now_playing`. Do not retry a timed-out transfer blindly.
 
 For direct Roon queue edits, request a page with `{"zone_id":"roon:office","action":"read","offset":0}`. Use its `queue_revision` with the matching `queue_ref`; `clear` keeps the current item. Refresh after a reconnect or concurrent edit.
+
+If `refusal.reason` is `outcome_unknown`, **do not repeat the write**. Roon may have applied all or part of it. The response includes `retry_safe: false` and `reconcile_with: "hifi_queue"`. Once the connection is ready, read again with `offset: 0`, paging as needed. Compare queue item IDs, order and current position, not titles or counts. Use only the new guards for any further edit.
 
 In the Library's room picker, **Move** takes the music to another room, **Copy** keeps the original queue, and **Swap** exchanges two queues. Use two separate, ungrouped LMS players on the same server. This does not join a sync group.
 

@@ -159,6 +159,11 @@ pub struct HiphiCompleteResponse {
     pub restart_required: bool,
 }
 
+#[derive(Serialize)]
+pub struct HiphiResetRequest {
+    pub installation_id: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct HiphiPairingStatus {
     pub paired: bool,
@@ -171,6 +176,19 @@ pub struct HiphiPairingStatus {
 }
 
 impl HiphiPairingStatus {
+    pub fn needs_pairing_attention(&self) -> bool {
+        matches!(
+            self.connector_state.as_str(),
+            "revoked" | "pairing_rejected"
+        )
+    }
+
+    pub fn reset_installation_id(&self) -> Option<&str> {
+        self.installation_id
+            .as_deref()
+            .filter(|id| self.paired && !id.trim().is_empty())
+    }
+
     pub fn display_state(&self) -> &'static str {
         match self.connector_state.as_str() {
             "online" => "Connected to HiPhi Cloud",
@@ -184,6 +202,7 @@ impl HiphiPairingStatus {
             }
             "paused" => "Cloud paused · safety state needs attention",
             "revoked" => "Cloud access revoked",
+            "pairing_rejected" => "HiPhi Cloud rejected this pairing",
             _ => "Not paired",
         }
     }
@@ -2503,6 +2522,7 @@ async fn response_error(resp: web_sys::Response) -> String {
         .ok()
         .and_then(|json| {
             json.get("error")
+                .or_else(|| json.get("message"))
                 .and_then(|value| value.as_str())
                 .map(ToOwned::to_owned)
         })

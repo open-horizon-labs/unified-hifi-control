@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import product
 from threading import Thread
 
 seen = []
@@ -56,8 +57,9 @@ class Bridge(BaseHTTPRequestHandler):
 with HTTPServer(('127.0.0.1', 0), Bridge) as server:
     Thread(target=server.serve_forever, daemon=True).start()
     origin = f'http://127.0.0.1:{server.server_port}'
-    for mode in ['interview', 'question', 'background', 'interactive']:
-        with subprocess.Popen([sys.argv[1], '--mcp-proxy', origin + '/mcp', 'roon:a', mode],
+    modes = ['interview', 'question', 'background', 'interactive']
+    for zone, mode in product(['roon:a', 'lms:a', 'spotify:a'], modes):
+        with subprocess.Popen([sys.argv[1], '--mcp-proxy', origin + '/mcp', zone, mode],
                               env=dict(os.environ, HIPHIDJ_UHC_MCP_TOKEN='uhc_controller=test:csrf'),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
             try:
@@ -76,14 +78,14 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                     before = len(seen)
                     reply = request('tools/call', {'name': tool, 'arguments': arguments,
                                                   '_meta': {'from_caller': 'must not forward'}})
-                    assert 'structuredContent' in reply['result'], (mode, tool, arguments, reply)
+                    assert 'structuredContent' in reply.get('result', {}), (zone, mode, tool, arguments, reply)
                     calls = seen[before:]
                     # Every call, playback writes included, goes straight to the bridge once.
                     assert len(calls) == 1, (mode, tool, len(calls))
                     headers, upstream = calls[0]
                     assert headers['Mcp-Name'] == upstream['params']['name'] == tool
                     assert upstream['params']['arguments'] == dict(
-                        arguments if expected is None else expected, zone_id='roon:a')
+                        arguments if expected is None else expected, zone_id=zone)
                     assert 'from_caller' not in upstream['params']['_meta']
 
                 assert request('initialize', {'protocolVersion': '2025-06-18'})['result']['protocolVersion'] == '2025-06-18'
@@ -100,6 +102,10 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                 if mode == 'interview':
                     assert not listed
                     denied('hifi_capabilities')
+                    denied('hifi_control', action='sleep_timer')
+                    denied('hifi_control', action='set_sleep_timer', minutes=30)
+                    denied('hifi_control', action='crossfade')
+                    denied('hifi_control', action='set_crossfade', seconds=5)
                     denied('hifi_zone_metadata', action='read')
                     denied('hifi_play_ref', action='queue', ref='opaque')
                     assert len(seen) == before
@@ -115,6 +121,27 @@ with HTTPServer(('127.0.0.1', 0), Bridge) as server:
                 denied('hifi_music', action='capabilities')
                 denied('hifi_devices', action='list')
                 denied('hifi_capabilities', zone_id='roon:b')
+                denied('hifi_control', action='sleep_timer', zone_id='roon:b')
+                denied('hifi_control', action='set_sleep_timer', minutes=30, zone_id='roon:b')
+                denied('hifi_control', action='crossfade', zone_id='roon:b')
+                denied('hifi_control', action='set_crossfade', seconds=5, zone_id='roon:b')
+                denied('hifi_library', action='tracks', filters={'target_zone_id': 'roon:b'})
+                supported = zone.startswith(('roon:', 'lms:'))
+                read_setting = forwarded if supported else denied
+                write_setting = forwarded if supported and mode == 'interactive' else denied
+                read_setting('hifi_control', action='sleep_timer')
+                read_setting('hifi_control', action='crossfade')
+                for minutes in [30, 0]:
+                    write_setting('hifi_control', action='set_sleep_timer', minutes=minutes)
+                for seconds in [5, 0]:
+                    write_setting('hifi_control', action='set_crossfade', seconds=seconds)
+                if not supported:
+                    continue
+                for action in ['albums', 'tracks']:
+                    forwarded('hifi_library', action=action, filters={'genres': ['Jazz', 'Blues'],
+                              'year_min': 1960}, sort='title', offset=5, limit=10)
+                if zone != 'roon:a':
+                    continue
                 denied('hifi_zone_metadata', action='read', zone_id='roon:b')
                 denied('hifi_zone_metadata', action='replace', metadata={'equipment': 'amp'})
                 denied('hifi_zone_metadata', action='replace', metadata={})

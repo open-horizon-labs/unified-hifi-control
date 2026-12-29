@@ -85,11 +85,42 @@ mirror!(
     HifiArtistTool,
     crate::music_actions::domains::handle_artist
 );
-mirror!(
-    library_handler,
-    HifiLibraryTool,
-    crate::music_actions::domains::handle_library
-);
+// Keep the existing HTTP contract closed: DJ filters and sorting are MCP-only.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryInput {
+    zone_id: String,
+    action: String,
+    profile_id: Option<String>,
+    r#ref: Option<String>,
+    terms: Option<String>,
+    title: Option<String>,
+    album: Option<String>,
+    album_artist: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+}
+
+pub async fn library_handler(
+    State(state): State<AppState>,
+    Json(input): Json<LibraryInput>,
+) -> (StatusCode, Json<Value>) {
+    let args = crate::mcp::tools::HifiLibraryTool {
+        zone_id: input.zone_id,
+        action: input.action,
+        profile_id: input.profile_id,
+        r#ref: input.r#ref,
+        terms: input.terms,
+        title: input.title,
+        album: input.album,
+        album_artist: input.album_artist,
+        offset: input.offset,
+        limit: input.limit,
+        filters: None,
+        sort: None,
+    };
+    envelope_response(crate::music_actions::domains::handle_library(&state, args).await)
+}
 mirror!(
     favorites_handler,
     HifiFavoritesTool,

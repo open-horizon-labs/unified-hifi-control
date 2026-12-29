@@ -359,7 +359,7 @@ impl<'a> Publisher<'a> {
         };
         tokio::pin!(history);
         loop {
-            let work = tokio::select! {
+            let mut work = tokio::select! {
                 _ = &mut history => unreachable!(),
                 result=session.idle()=>{
                     result?;
@@ -375,6 +375,7 @@ impl<'a> Publisher<'a> {
             if work.cancelled() {
                 continue;
             }
+            session.queue_dispatch = work.queue_dispatch.take();
             let result = if Instant::now() >= work.deadlines.dispatch_by {
                 Err(anyhow::anyhow!(
                     "native Roon request expired before dispatch"
@@ -397,6 +398,7 @@ impl<'a> Publisher<'a> {
                     }
                 }
             };
+            session.queue_dispatch = None;
             if let Some(rooms) = self.rooms.as_mut() {
                 rooms.update(self.bridge, &mut session).await?;
             }

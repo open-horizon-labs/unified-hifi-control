@@ -47,6 +47,9 @@ mod queue;
 mod recording;
 mod saved;
 
+pub(crate) use catalog::CatalogLimitation;
+pub(crate) use modes::CrossfadeLimit;
+
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
@@ -4124,8 +4127,17 @@ impl LibraryAdapter for LmsAdapter {
             | "queue_transfer" | "queue_copy" | "queue_swap" => {
                 self.queue_content(operation, params).await
             }
-            "zone_status" | "seek" | "set_repeat" | "set_shuffle" | "play_next_query"
-            | "play_next_ref" => self.modes_content(operation, params).await,
+            "zone_status"
+            | "seek"
+            | "set_repeat"
+            | "set_shuffle"
+            | "play_next_query"
+            | "play_next_ref"
+            | "sleep_timer"
+            | "set_sleep_timer"
+            | "crossfade"
+            | "set_crossfade"
+            | "playback_settings_probe" => self.modes_content(operation, params).await,
             "now_playing" => self.recording_content(operation, params).await,
             #[cfg(feature = "standalone")]
             "library_matches" => {
@@ -4147,11 +4159,17 @@ impl LibraryAdapter for LmsAdapter {
             "favorites_probe" | "marks" | "set_favorite" | "favorite_albums" => {
                 self.favorites_content(operation, params).await
             }
-            "library_albums" | "library_tracks" | "library_genres" | "library_status"
-            | "find_album" | "album_details" | "album_tracks" | "album_track_times"
-            | "artist_details" | "artist_appearances" => {
-                self.catalog_content(operation, params).await
-            }
+            "statistics_available"
+            | "library_albums"
+            | "library_tracks"
+            | "library_genres"
+            | "library_status"
+            | "find_album"
+            | "album_details"
+            | "album_tracks"
+            | "album_track_times"
+            | "artist_details"
+            | "artist_appearances" => self.catalog_content(operation, params).await,
             "saved_writes_available"
             | "list_playlists"
             | "get_playlist"

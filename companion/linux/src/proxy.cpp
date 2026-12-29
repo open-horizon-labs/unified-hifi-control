@@ -56,10 +56,10 @@ const QHash<QString, ToolPolicy> &toolPolicies()
         {"hifi_search", {{""}}},
         {"hifi_profiles", {{""}}},
         {"hifi_queue", {{"read"}, {"jump", "reorder", "remove", "clear"}, "read"}},
-        {"hifi_control", {{"status"}, {"play", "pause", "stop", "playpause", "play_pause", "previous",
-                                       "prev", "next", "seek", "repeat_off", "repeat_context",
-                                       "repeat_track", "shuffle_on", "shuffle_off", "set_repeat",
-                                       "set_shuffle", "set_auto_radio"}}},
+        {"hifi_control", {{"status", "sleep_timer", "crossfade"},
+                          {"play", "pause", "stop", "playpause", "play_pause", "previous", "prev", "next",
+                           "seek", "repeat_off", "repeat_context", "repeat_track", "shuffle_on", "shuffle_off",
+                           "set_repeat", "set_shuffle", "set_auto_radio", "set_sleep_timer", "set_crossfade"}}},
         {"hifi_play", {{}, {"play", "radio", "queue"}, "play"}},
         {"hifi_play_ref", {{}, {"play", "next", "shuffle", "radio", "queue"}, "play"}},
         {"hifi_collections", {{"browse", "playlists", "favorites", "streaming_services", "streaming_browse",
@@ -803,6 +803,13 @@ void Gate::callTool(const QJsonValue &id, const QJsonObject &params)
     const auto selector = arguments.value("action");
     const auto action = selector.isUndefined() ? policy->defaultAction : selector.toString();
     const bool read = policy->reads.contains(action);
+    if (name == u"hifi_control" && (action == u"sleep_timer" || action == u"set_sleep_timer" ||
+                                   action == u"crossfade" || action == u"set_crossfade")) {
+        if (!m_turn.zone.startsWith(u"roon:") && !m_turn.zone.startsWith(u"lms:"))
+            return deny(QStringLiteral("Sleep timers and crossfade require a Roon or LMS room."));
+        if (!read && mode != Mode::Interactive)
+            return deny(QStringLiteral("Only change sleep timers or crossfade on a listener's request."));
+    }
     // HQPlayer repeat/random are pipeline settings, not permission to change a
     // source player's repeat or shuffle through the ordinary transport tool.
     if (name == u"hifi_control" && m_turn.zone.startsWith(u"hqplayer:") &&

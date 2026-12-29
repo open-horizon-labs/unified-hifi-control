@@ -7,12 +7,14 @@ use serde_json::{json, Map, Value};
 use std::{borrow::Cow, collections::HashSet};
 
 mod devices;
+mod dispatch;
 mod lyrics;
 mod play;
 mod queue;
 mod status;
 
 pub use devices::{Output, OutputCommand};
+pub(crate) use dispatch::{QueueDispatch, QueueOutcomeUnknown};
 pub use play::{Media, PlayMode};
 pub use queue::{Placement, QueueEdit, QueueGuard};
 #[cfg(feature = "standalone")]

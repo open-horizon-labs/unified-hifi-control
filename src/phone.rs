@@ -696,6 +696,7 @@ pub async fn dispatch(engine: &StandaloneEngine, request: Request) -> Result<Val
                         action: action.into(),
                         value: None,
                         seconds,
+                        minutes: None,
                         mode: None,
                         enabled: None,
                     },

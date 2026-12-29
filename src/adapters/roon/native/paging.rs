@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod history;
+mod ownership;
+
+use ownership::Ownership;
 
 const PAGE_SIZE: u32 = 100;
 
@@ -51,6 +54,8 @@ struct Rows {
     ids: Vec<u64>,
     seen: HashSet<u64>,
     wrappers: Vec<u64>,
+    // Zero for history, which uses its own readiness and deduplication rules.
+    expected: usize,
 }
 impl Rows {
     fn next_page(&mut self) {
@@ -62,6 +67,7 @@ impl Rows {
 
     fn observe(&mut self, g: &Graph, kind: &str, want: usize) -> Option<()> {
         let pushes = g.pushed.as_ref()?;
+        let mut refresh = false;
         for &id in &pushes[self.consumed..] {
             let Some(o) = g.get(id) else {
                 continue;
@@ -71,6 +77,25 @@ impl Rows {
                 .strip_prefix("VirtualQueryElement<")
                 .and_then(|s| s.strip_suffix('>'))
                 .and_then(|s| s.rsplit('.').next());
+            if self.expected != 0 {
+                if row == Some(kind) {
+                    // Once we have wrappers, their order and Data refs are
+                    // authoritative. Direct pushes may be unrelated updates.
+                    if self.wrappers.is_empty() {
+                        self.seen.clear();
+                        self.ids.clear();
+                    }
+                    if self.seen.insert(id) {
+                        self.wrappers.push(id);
+                    } else {
+                        refresh = true;
+                    }
+                    continue;
+                }
+                if !self.wrappers.is_empty() {
+                    continue;
+                }
+            }
             let data = if row == Some(kind) {
                 self.wrappers.push(id);
                 o.reference("Data")
@@ -84,7 +109,26 @@ impl Rows {
             }
         }
         self.consumed = pushes.len();
-        (self.ids.len() >= want
+        if self.expected != 0 && !self.wrappers.is_empty() {
+            // A wrapper may be populated in a later patch. Never slide a
+            // subsequent row into its position, or coalesce distinct rows
+            // just because they reference the same object.
+            if refresh {
+                self.ids.clear();
+            }
+            self.ids.extend(
+                self.wrappers
+                    .iter()
+                    .take(PAGE_SIZE as usize)
+                    .skip(self.ids.len())
+                    .map_while(|&id| g.get(id)?.reference("Data")),
+            );
+        }
+        self.ready(g, kind, want).then_some(())
+    }
+
+    fn ready(&self, g: &Graph, kind: &str, want: usize) -> bool {
+        self.ids.len() >= want
             && self.ids.iter().take(want).all(|id| {
                 g.get(*id).is_some_and(|o| {
                     o.loaded
@@ -94,8 +138,7 @@ impl Rows {
                                 .and_then(|id| g.get(id))
                                 .is_some_and(|t| t.loaded))
                 })
-            }))
-        .then_some(())
+            })
     }
 }
 
@@ -114,9 +157,24 @@ impl Session {
             (1..=1000).contains(&limit) && offset <= i32::MAX as u32 - limit,
             "invalid native page"
         );
-        let oid = self.open_query(target, method, profile, &criteria).await?;
-        let result = self.read_pages(oid, &query, offset, limit).await;
-        self.close_query(oid, &query).await?;
+        self.graph.page_created = Some(HashSet::new());
+        let oid = match self.open_query(target, method, profile, &criteria).await {
+            Ok(oid) => oid,
+            Err(error) => {
+                self.graph.page_created = None;
+                return Err(error);
+            }
+        };
+        let mut ownership = Ownership::default();
+        let result = self
+            .read_pages(oid, &query, offset, limit, &mut ownership)
+            .await;
+        let created = self.graph.page_created.take().unwrap_or_default();
+        if !self.broken {
+            self.send(oid, query.dispose, Vec::new()).await?;
+            let unused = ownership.unused(&self.graph, created, oid, result.is_ok());
+            self.release_objects(&unused).await?;
+        }
         result
     }
 
@@ -158,30 +216,59 @@ impl Session {
     ) -> Result<()> {
         let arg = Writer::new().flex(page).finish();
         self.graph.pushed = Some(Vec::new());
-        if let Err(error) = self.call(oid, q.retain, arg.clone()).await {
-            self.graph.pushed = None;
-            return Err(error);
-        }
-        let observed = self
-            .wait_for(5000, |g| {
+        let retained = self.call(oid, q.retain, arg.clone()).await.map(drop);
+        let acquired = retained.is_ok();
+        // RetainPage may reply before the page. Only the requested rows
+        // justify the full observation deadline. Count is not a promise that
+        // the Core will push all remaining rows.
+        let observed = async {
+            retained?;
+            self.wait_for(5000, |g| {
                 rows.observe(g, q.kind, want)?;
                 ready(g, &rows.ids[..want]).then_some(())
             })
-            .await;
+            .await?;
+            if rows.expected != 0 {
+                // Coalesce the rest of this page, including trailing wrappers
+                // and metadata when direct data arrived first.
+                let goal = rows.expected;
+                self.settle_until(200, |g| rows.observe(g, q.kind, goal).is_some())
+                    .await?;
+                self.settle(40).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let complete = rows.observe(&self.graph, q.kind, want).is_some()
+            && ready(&self.graph, &rows.ids[..want]);
         self.graph.pushed = None;
-        if !self.broken {
+        if !self.broken && acquired {
             self.send(oid, q.release, arg).await?;
-            self.release_objects(&rows.wrappers).await?;
+            if rows.expected == 0 {
+                self.release_objects(&rows.wrappers).await?;
+            }
         }
         observed?;
         ensure!(
-            rows.ids.len() <= PAGE_SIZE as usize,
+            complete,
+            "Roon observation did not arrive before its deadline"
+        );
+        ensure!(
+            rows.ids.len() <= PAGE_SIZE as usize
+                && (rows.expected == 0 || rows.wrappers.len() <= PAGE_SIZE as usize),
             "ambiguous native page membership"
         );
         Ok(())
     }
 
-    async fn read_pages(&mut self, oid: u64, q: &Query, offset: u32, limit: u32) -> Result<Value> {
+    async fn read_pages(
+        &mut self,
+        oid: u64,
+        q: &Query,
+        offset: u32,
+        limit: u32,
+        ownership: &mut Ownership,
+    ) -> Result<Value> {
         self.loaded(oid).await?;
         // Zero counts are elided. Preserve the window for empty results,
         // but release the shared command lane as soon as Count arrives.
@@ -208,11 +295,23 @@ impl Session {
             let skip = (at % PAGE_SIZE) as usize;
             let next = end.min((page + 1) * PAGE_SIZE);
             let want = skip + (next - at) as usize;
-            let mut rows = Rows::default();
-            self.retained_page(oid, q, page, want, &mut rows, |_, _| true)
-                .await?;
+            let mut rows = Rows {
+                expected: (total - page * PAGE_SIZE).min(PAGE_SIZE) as usize,
+                ..Rows::default()
+            };
+            let retained = self
+                .retained_page(oid, q, page, want, &mut rows, |_, _| true)
+                .await;
+            // Even a refused retain can have sent wrappers. Never infer
+            // direct-only membership from traffic accompanying a failure.
+            if retained.is_ok() || !rows.wrappers.is_empty() {
+                ownership.record(&rows);
+            }
+            retained?;
             for &item in &rows.ids[skip..want] {
-                items.push(self.project_object(item, 2, &mut budget)?);
+                let projection = self.project_object(item, 2, &mut budget)?;
+                ownership.keep(&projection);
+                items.push(projection);
             }
             at = next;
         }

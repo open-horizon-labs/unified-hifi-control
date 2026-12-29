@@ -69,7 +69,10 @@ impl Request {
             self,
             Self::Playback(
                 Action::Control { .. } | Action::ControlOutput { .. } | Action::Play { .. }
-            )
+            ) | Self::Audio(audio::Action::SetZone {
+                setting: audio::ZoneSetting::SleepMinutes(_),
+                ..
+            })
         )
     }
 

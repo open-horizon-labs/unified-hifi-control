@@ -644,6 +644,9 @@ async fn handle_jsonrpc(
     // Handle read-only commands
     let state = state.read().await;
     let result = match command {
+        "pref" if commands.get(1).and_then(Value::as_str) == Some("disableStatistics") => {
+            json!({"_p2":0})
+        }
         "players" => {
             // Return list of players
             let players_loop: Vec<Value> = state

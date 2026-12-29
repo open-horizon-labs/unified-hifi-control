@@ -1,6 +1,7 @@
 //! Shared HTTP/MCP music operations. Capability lists describe currently routable
 //! commands, not every operation a provider protocol could support.
 mod catalog;
+pub mod discovery;
 pub mod domains;
 mod lists;
 mod lms_favorites;
@@ -12,7 +13,7 @@ mod transport;
 
 use crate::{
     adapters::roon::{
-        native::{Handle, Request},
+        native::{playback::QueueOutcomeUnknown, Handle, Request},
         supplemental::RoonSupplementalObservation,
     },
     api::AppState,
@@ -137,6 +138,8 @@ pub(crate) async fn native_at_epoch(
         Envelope::read(tool, operation)
     }
     .param("zone_id", zone)
+    .param_opt("minutes", args.get("minutes").and_then(Value::as_u64))
+    .param_opt("seconds", args.get("seconds").and_then(Value::as_u64))
     .param_opt(
         "action",
         crate::mcp::tools::declared_params(tool)
@@ -172,9 +175,7 @@ pub(crate) async fn native_at_epoch(
         .zip(zone.strip_prefix("roon:"))
         .zip(ready(state, zone).await)
         .filter(|(_, access)| {
-            !write
-                || access.writes
-                || (access.temporary && matches!(tool, "hifi_control" | "hifi_play_ref"))
+            !write || access.writes || (access.temporary && domains::temporary_write(tool, action))
         })
     else {
         let detail = "Action unavailable for this zone or disabled by its owner";
@@ -240,10 +241,39 @@ pub(crate) async fn native_at_epoch(
         )
         .await
         .and_then(|mut response| {
-            references::publish(&mut response.data, zone)?;
-            Ok(response.data)
+            // Expose only the requested setting, with the same shape on
+            // read and confirmed write.
+            let data = &mut response.data;
+            match action {
+                "sleep_timer" | "crossfade" => {
+                    let key = if action == "sleep_timer" {
+                        "sleep"
+                    } else {
+                        "crossfade"
+                    };
+                    Ok(serde_json::json!({(key): data[key]}))
+                }
+                "set_sleep_timer" | "set_crossfade" => {
+                    let key = if action == "set_sleep_timer" {
+                        "sleep"
+                    } else {
+                        "crossfade"
+                    };
+                    Ok(serde_json::json!({"status":data["status"], (key): data["settings"][key]}))
+                }
+                _ => {
+                    references::publish(data, zone)?;
+                    Ok(response.data)
+                }
+            }
         }) {
         Ok(data) => Ok(env.json_result(&data)),
+        Err(e) if e.is::<QueueOutcomeUnknown>() => env.refused(
+            &e,
+            Refusal::OutcomeUnknown {
+                detail: e.to_string(),
+            },
+        ),
         Err(e) => env.refused(&e, Refusal::backend_error(e.to_string())),
     }
 }

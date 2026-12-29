@@ -4,7 +4,7 @@
 //! never put the response in the command ledger or the public event stream.
 use super::{lock, CommandDeadlines, CommandGateway};
 use crate::adapters::roon::{
-    native::{Request, Response},
+    native::{playback::QueueDispatch, Request, Response},
     supplemental::RoonSupplementalObservation,
 };
 use crate::aggregator::ZoneAggregator;
@@ -26,6 +26,7 @@ pub(super) struct Route {
 pub(crate) struct NativeRoonWork {
     pub(crate) request: Request,
     pub(crate) deadlines: CommandDeadlines,
+    pub(crate) queue_dispatch: Option<Arc<QueueDispatch>>,
     write_grant: Option<CancellationToken>,
     reply: oneshot::Sender<Result<Response>>,
 }
@@ -205,15 +206,22 @@ impl CommandGateway {
             "native Roon write authorization was revoked"
         );
         let (reply, rx) = oneshot::channel();
+        let dispatch = QueueDispatch::for_request(&request);
         let () = permit.send(NativeRoonWork {
+            queue_dispatch: dispatch.clone(),
             request,
             deadlines,
             write_grant,
             reply,
         });
-        timeout_at(deadlines.confirm_by, rx)
+        let result = timeout_at(deadlines.confirm_by, rx)
             .await
-            .context("native Roon deadline elapsed; outcome unknown")?
-            .context("native Roon session ended; outcome unknown")?
+            .context("native Roon deadline elapsed; outcome unknown")
+            .and_then(|reply| reply.context("native Roon session ended; outcome unknown"))
+            .and_then(|reply| reply);
+        match (dispatch, result) {
+            (Some(dispatch), Err(error)) => Err(dispatch.failed(error)),
+            (_, result) => result,
+        }
     }
 }

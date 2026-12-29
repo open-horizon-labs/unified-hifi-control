@@ -1,3 +1,10 @@
+mod playback;
+
+/// Zero means at least one player cannot confirm crossfade support.
+#[derive(Debug, thiserror::Error)]
+#[error("LMS sync group crossfade limit: {0} seconds")]
+pub(crate) struct CrossfadeLimit(pub u64);
+
 use super::{lms_i64, lms_player_id, LmsAdapter, LmsDurableTarget, LmsPlayAction};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Deserialize;
@@ -9,6 +16,26 @@ impl LmsAdapter {
         let player_id = lms_player_id(zone_id, "zone_id")?;
         let player_id = player_id.as_str();
         match operation {
+            "sleep_timer" => self.sleep_timer(player_id, None).await,
+            "set_sleep_timer" => {
+                let minutes = params["minutes"]
+                    .as_u64()
+                    .filter(|m| *m <= 720)
+                    .context("LMS sleep timer requires 0 to 720 whole minutes")?;
+                self.sleep_timer(player_id, Some(minutes)).await
+            }
+            "playback_settings_probe" => {
+                let status = self.mode_status(player_id).await?;
+                let max = self.crossfade_limit(player_id, &status).await?;
+                Ok(json!({"max_seconds":max}))
+            }
+            "crossfade" => self.crossfade(player_id, None).await,
+            "set_crossfade" => {
+                let seconds = params["seconds"]
+                    .as_u64()
+                    .context("LMS crossfade requires non-negative whole seconds")?;
+                self.crossfade(player_id, Some(seconds)).await
+            }
             "zone_status" => {
                 let status = self.mode_status(player_id).await?;
                 let current_index = cursor(&status);

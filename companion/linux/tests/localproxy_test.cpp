@@ -296,6 +296,28 @@ private slots:
         }
     }
 
+    void playbackSettingsStayInTheSelectedRoonOrLmsRoom() {
+        const QList<QJsonObject> calls{
+            {{"action", "sleep_timer"}}, {{"action", "set_sleep_timer"}, {"minutes", 30}},
+            {{"action", "crossfade"}}, {{"action", "set_crossfade"}, {"seconds", 5}}};
+        for (const auto &zone : {QStringLiteral("roon:a"), QStringLiteral("lms:a")}) {
+            Turn turn(mcp::Mode::Interactive, {}, zone);
+            QVERIFY(turn.open());
+            for (auto args : calls) {
+                QVERIFY(exchange(turn.client, hqpCall("hifi_control", args)).contains("result"));
+                args.insert("zone_id", zone);
+                QCOMPARE(turn.room->calls.last().second, args);
+            }
+            QCOMPARE(turn.room->calls.size(), calls.size());
+        }
+
+        Turn other(mcp::Mode::Interactive, {}, QStringLiteral("upnp:a"));
+        QVERIFY(other.open());
+        for (const auto &args : calls)
+            QVERIFY(exchange(other.client, hqpCall("hifi_control", args)).contains("error"));
+        QVERIFY(other.room->calls.isEmpty());
+    }
+
     void hqplayerRepeatAndShuffleStayInTheHqpPanel() {
         Turn turn(mcp::Mode::Interactive, {}, QStringLiteral("hqplayer:a"));
         QVERIFY(turn.open());

@@ -44,6 +44,12 @@ struct PlayerSession {
     seek_ignored: bool,
     insert_ignored: bool,
     track_available: bool,
+    sleep_seconds: f64,
+    member_model: &'static str,
+    transition_type: u64,
+    transition_duration: u64,
+    settings_ignored: bool,
+    swap_master_after_write: bool,
     writes: Vec<Value>,
 }
 
@@ -68,9 +74,47 @@ async fn rpc(
                 "playlist_tracks": s.queue.len(), "playlist_cur_index": s.index.to_string(),
                 "playlist_timestamp": s.revision,
                 "playlist repeat": s.repeat, "playlist shuffle": s.shuffle.to_string(),
-                "sync_master": MASTER, "sync_slaves": MEMBER,
+                "sync_master": if s.swap_master_after_write && !s.writes.is_empty() { MEMBER } else { MASTER },
+                "sync_slaves": if s.swap_master_after_write && !s.writes.is_empty() { MASTER } else { MEMBER },
                 "randomplay": u32::from(s.shuffle_inhibited),
             })
+        }
+        "sleep" if player == MEMBER && command[1] == "?" => {
+            json!({"_sleep": s.sleep_seconds.to_string()})
+        }
+        "sleep" if player == MEMBER => {
+            s.writes.push(command.clone());
+            if !s.settings_ignored {
+                s.sleep_seconds = (command[1].as_u64().unwrap() as f64 - 0.25).max(0.0);
+            }
+            json!({})
+        }
+        "player" if player == "" && command[1] == "model" && command[3] == "?" => {
+            match command[2].as_str().unwrap() {
+                MASTER => json!({"_model":"squeezelite"}),
+                MEMBER => json!({"_model":s.member_model}),
+                other => panic!("unexpected player {other}"),
+            }
+        }
+        "playerpref" if player == MASTER => {
+            let ignored = s.settings_ignored;
+            let query = command[2] == "?";
+            if !query {
+                s.writes.push(command.clone());
+            }
+            let pref = match command[1].as_str().unwrap() {
+                "transitionType" => &mut s.transition_type,
+                "transitionDuration" => &mut s.transition_duration,
+                other => panic!("unexpected preference {other}"),
+            };
+            if query {
+                json!({"_p2":pref.to_string()})
+            } else {
+                if !ignored {
+                    *pref = command[2].as_u64().unwrap();
+                }
+                json!({})
+            }
         }
         "time" if player == MEMBER => {
             s.writes.push(command.clone());
@@ -160,6 +204,12 @@ impl Harness {
             seek_ignored: false,
             insert_ignored: false,
             track_available: true,
+            sleep_seconds: 0.0,
+            member_model: "boom",
+            transition_type: 0,
+            transition_duration: 4,
+            settings_ignored: false,
+            swap_master_after_write: false,
             writes: Vec::new(),
         }));
         let app = Router::new()
@@ -285,6 +335,128 @@ impl Drop for Harness {
 
 fn structured(result: CallToolResult) -> Value {
     result.structured_content.unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn sleep_timer_targets_the_member_and_confirms_remaining_time() {
+    let h = Harness::start().await;
+    let off = json!({"on":false,"minutes":0,"ends":null});
+    let initial = h.control("sleep_timer", json!({})).await;
+    assert_eq!(initial["outcome"], "ok", "{initial}");
+    assert_eq!(initial["data"]["sleep"], off);
+    let set = h.control("set_sleep_timer", json!({"minutes":720})).await;
+    assert_eq!(set["data"]["status"], "confirmed", "{set}");
+    assert_eq!(set["data"]["sleep"]["on"], true);
+    assert_eq!(set["data"]["sleep"]["minutes"], 720);
+    assert_eq!(
+        set["data"]["affected_zone_ids"],
+        json!([format!("lms:{MASTER}"), ZONE])
+    );
+    let end = chrono::DateTime::parse_from_rfc3339(set["data"]["sleep"]["ends"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(end.offset().local_minus_utc(), 0);
+    assert_eq!(h.session.lock().unwrap().writes, [json!(["sleep", 43200])]);
+
+    h.session.lock().unwrap().sleep_seconds = 61.5;
+    let read = h.control("sleep_timer", json!({})).await;
+    assert_eq!(read["data"]["sleep"]["minutes"], 2);
+    h.session.lock().unwrap().settings_ignored = true;
+    let failed = h.control("set_sleep_timer", json!({"minutes":0})).await;
+    assert_eq!(failed["outcome"], "error", "{failed}");
+    h.session.lock().unwrap().settings_ignored = false;
+    let cancel = h.control("set_sleep_timer", json!({"minutes":0})).await;
+    assert_eq!(cancel["data"]["status"], "confirmed", "{cancel}");
+    assert_eq!(cancel["data"]["sleep"], off);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn discovery_follows_the_current_sync_group_and_server_preferences() {
+    use unified_hifi_control::mcp::tools::capabilities::{
+        handle_capabilities, HifiCapabilitiesTool,
+    };
+    let h = Harness::start().await;
+    for (model, max) in [("boom", 10), ("softsqueeze", 0)] {
+        h.session.lock().unwrap().member_model = model;
+        let result = structured(
+            handle_capabilities(
+                &h.state,
+                HifiCapabilitiesTool {
+                    zone_id: Some(ZONE.into()),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let zone = &result["data"]["zones"][0];
+        assert_eq!(
+            zone["playback_settings"]["crossfade"],
+            json!({"read":max>0,"write":max>0,"max_seconds":max}),
+            "{result}"
+        );
+        assert_eq!(
+            zone["music_actions"]["hifi_control"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("set_crossfade")),
+            max > 0
+        );
+        assert!(!zone["library_sorts"]["albums"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("last_played")));
+        assert!(!zone["library_filters"]["tracks"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("play_count_min")));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn crossfade_uses_the_sync_master_and_the_limit_of_every_player() {
+    let h = Harness::start().await;
+    for model in ["softsqueeze", "unknown"] {
+        h.session.lock().unwrap().member_model = model;
+        let unsupported = h.control("set_crossfade", json!({"seconds":1})).await;
+        assert_eq!(unsupported["outcome"], "unsupported", "{unsupported}");
+    }
+    h.session.lock().unwrap().member_model = "squeezebox3";
+    let excessive = h.control("set_crossfade", json!({"seconds":11})).await;
+    assert_eq!(excessive["outcome"], "invalid", "{excessive}");
+    assert!(h.session.lock().unwrap().writes.is_empty());
+    let set = h.control("set_crossfade", json!({"seconds":10})).await;
+    assert_eq!(set["outcome"], "accepted", "{set}");
+    assert_eq!(set["data"]["status"], "confirmed");
+    assert_eq!(
+        set["data"]["affected_zone_ids"],
+        json!([format!("lms:{MASTER}"), ZONE])
+    );
+    let read = h.control("crossfade", json!({})).await;
+    assert_eq!(read["outcome"], "ok", "{read}");
+    assert_eq!(read["data"]["crossfade"], json!({"on":true,"seconds":10}));
+    h.session.lock().unwrap().settings_ignored = true;
+    let failed = h.control("set_crossfade", json!({"seconds":6})).await;
+    assert_eq!(failed["outcome"], "error", "{failed}");
+    h.session.lock().unwrap().settings_ignored = false;
+    let off = h.control("set_crossfade", json!({"seconds":0})).await;
+    assert_eq!(off["data"]["status"], "confirmed", "{off}");
+    assert_eq!(off["data"]["crossfade"], json!({"on":false,"seconds":0}));
+    assert_eq!(h.session.lock().unwrap().transition_type, 0);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn crossfade_does_not_confirm_after_master_change_with_same_members() {
+    let h = Harness::start().await;
+    h.session.lock().unwrap().swap_master_after_write = true;
+    let result = h.control("set_crossfade", json!({"seconds":7})).await;
+    assert_eq!(result["outcome"], "error", "{result}");
+    assert_eq!(
+        h.session.lock().unwrap().writes,
+        [json!(["playerpref", "transitionDuration", 7])]
+    );
 }
 
 #[tokio::test]

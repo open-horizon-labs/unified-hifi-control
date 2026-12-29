@@ -207,6 +207,8 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
             "title",
             "album",
             "album_artist",
+            "filters",
+            "sort",
             "offset",
             "limit",
         ],
@@ -259,7 +261,9 @@ pub fn declared_params(tool: &str) -> &'static [&'static str] {
             "limit",
         ],
         "hifi_capabilities" => &["zone_id"],
-        "hifi_control" => &["zone_id", "action", "value", "seconds", "mode", "enabled"],
+        "hifi_control" => &[
+            "zone_id", "action", "value", "seconds", "minutes", "mode", "enabled",
+        ],
         "hifi_devices" => &[
             "action",
             "device_id",

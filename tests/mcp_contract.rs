@@ -30,6 +30,10 @@
 //! A fixture diff on an "additive only" PR is a bug report, not a chore.
 
 mod mock_servers;
+#[path = "mock_servers/roon_native/queue.rs"]
+mod queue_peer;
+#[path = "mcp_contract/queue_simulation.rs"]
+mod queue_simulation;
 #[path = "mock_servers/roon_native.rs"]
 mod roon_native;
 
@@ -953,6 +957,8 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("title", false),
             ("album", false),
             ("album_artist", false),
+            ("filters", false),
+            ("sort", false),
             ("offset", false),
             ("limit", false),
         ],
@@ -1041,6 +1047,7 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
             ("action", true),
             ("value", false),
             ("seconds", false),
+            ("minutes", false),
             ("mode", false),
             ("enabled", false),
         ],
@@ -1217,6 +1224,17 @@ const EXPECTED_TOOL_PARAMS: &[(&str, &[(&str, bool)])] = &[
 #[test]
 fn tool_catalog_stays_within_the_discovery_budget() {
     let tools = mcp::tools::list_tools(true);
+    // Budget the nested DJ schema independently so adding its typed fields
+    // doesn't give unrelated tools more room to grow.
+    let library = tools.iter().find(|t| t.name == "hifi_library").unwrap();
+    let wire = serde_json::to_value(library).unwrap();
+    let filters = &wire["inputSchema"]["properties"]["filters"];
+    assert!(filters.is_object());
+    let filter_bytes = serde_json::to_vec(filters).unwrap().len();
+    assert!(
+        filter_bytes <= 1800,
+        "library filters: {filter_bytes} bytes exceeds 1800"
+    );
     // Keep the existing playback catalog's ceiling independent of server administration.
     let (admin, playback): (Vec<_>, Vec<_>) = tools.iter().partition(|t| t.name == "hifi_admin");
     let (domains, base): (Vec<_>, Vec<_>) = playback.into_iter().partition(|t| {
@@ -1233,7 +1251,7 @@ fn tool_catalog_stays_within_the_discovery_budget() {
     });
     for (group, tools, budget) in [
         ("base with room notes and Roon connection", base, 23_350),
-        ("new music domains", domains, 17_000),
+        ("new music domains", domains, 17_000 + filter_bytes),
         ("server administration", admin, 815),
     ] {
         let bytes = serde_json::to_vec(&tools).unwrap().len();
@@ -2969,6 +2987,122 @@ async fn zone_group_refuses_every_cross_provider_pairing() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn sleep_timer_requires_explicit_whole_minutes_and_a_known_zone() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    for minutes in [Value::Null, json!(-1), json!(1.5), json!(721)] {
+        let mut args = json!({"zone_id":"roon:af","action":"set_sleep_timer"});
+        if !minutes.is_null() {
+            args["minutes"] = minutes;
+        }
+        let result = app.call_tool("hifi_control", args).await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], "invalid",
+            "{result}"
+        );
+        assert_eq!(
+            result["structuredContent"]["refusal"]["parameter"], "minutes",
+            "{result}"
+        );
+    }
+    for zone in ["lms:af", "roon:af"] {
+        for action in ["sleep_timer", "set_sleep_timer"] {
+            let mut args = json!({"zone_id":zone,"action":action});
+            if action == "set_sleep_timer" {
+                args["minutes"] = json!(45);
+            }
+            let result = app.call_tool("hifi_control", args).await;
+            assert_eq!(result["isError"], true, "{result}");
+            assert_ne!(
+                result["structuredContent"]["refusal"]["reason"], "unknown_action",
+                "{result}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(uhc_config_dir)]
+async fn dj_discovery_refuses_unsupported_or_invalid_queries_before_browsing() {
+    let _settings = SettingsFixture::with_hqplayer(false);
+    let app = TestApp::new().await;
+    for (zone, action, mut args, outcome) in [
+        (
+            "roon:af",
+            "albums",
+            json!({"filters":{"year_min":1970,"year_max":1969}}),
+            "invalid",
+        ),
+        (
+            "roon:af",
+            "tracks",
+            json!({"filters":{"play_count_max":0,"play_count_min":1}}),
+            "invalid",
+        ),
+        (
+            "roon:af",
+            "albums",
+            json!({"filters":{"genres":[]}}),
+            "invalid",
+        ),
+        (
+            "roon:af",
+            "tracks",
+            json!({"filters":{"source":"unknown"}}),
+            "invalid",
+        ),
+        ("roon:af", "add", json!({"sort":"random"}), "invalid"),
+        (
+            "roon:af",
+            "albums",
+            json!({"filters":{"genre":["Jazz"]}}),
+            "invalid",
+        ),
+        (
+            "roon:af",
+            "tracks",
+            json!({"filters":{"genres":["Jazz"]}}),
+            "unsupported",
+        ),
+        (
+            "roon:af",
+            "albums",
+            json!({"filters":{"favorite":false}}),
+            "unsupported",
+        ),
+        (
+            "lms:af",
+            "tracks",
+            json!({"filters":{"labels":["Blue Note"]}}),
+            "unsupported",
+        ),
+        ("lms:af", "albums", json!({"sort":"invalid"}), "invalid"),
+    ] {
+        args["zone_id"] = json!(zone);
+        args["action"] = json!(action);
+        let result = app.call_tool("hifi_library", args.clone()).await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], outcome,
+            "{args}: {result}"
+        );
+        assert_eq!(result["isError"], true);
+    }
+    for seconds in [Value::Null, json!(31), json!(-1), json!(2.5)] {
+        let result = app
+            .call_tool(
+                "hifi_control",
+                json!({"action":"set_crossfade","zone_id":"roon:af","seconds":seconds}),
+            )
+            .await;
+        assert_eq!(
+            result["structuredContent"]["outcome"], "invalid",
+            "{result}"
+        );
+    }
+}
+
 /// Use different zone IDs on the two wire protocols so stale ownership is visible.
 #[tokio::test]
 #[serial_test::serial(uhc_config_dir)]
@@ -3089,6 +3223,84 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
         .as_array()
         .unwrap()
         .contains(&json!("add")));
+    for action in ["sleep_timer", "set_sleep_timer"] {
+        assert!(
+            actions["hifi_control"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(action)),
+            "{actions}"
+        );
+    }
+    let room = &caps["zones"][0];
+    assert_eq!(
+        room["playback_settings"]["sleep_timer"],
+        json!({"read":true,"write":true,"max_minutes":720})
+    );
+    assert_eq!(
+        room["playback_settings"]["crossfade"],
+        json!({"read":true,"write":false,"max_seconds":30})
+    );
+    for (key, action, field) in [
+        ("library_filters", "albums", "genres"),
+        ("library_filters", "tracks", "play_count_max"),
+        ("library_sorts", "albums", "random"),
+    ] {
+        assert!(
+            room[key][action]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field)),
+            "{room}"
+        );
+    }
+    let fade = app
+        .call_tool(
+            "hifi_control",
+            json!({"zone_id":"roon:af","action":"crossfade"}),
+        )
+        .await;
+    assert_eq!(
+        fade["structuredContent"]["data"]["crossfade"],
+        json!({"on":false,"seconds":0}),
+        "{fade}"
+    );
+    let denied = app
+        .call_tool(
+            "hifi_control",
+            json!({"zone_id":"roon:af","action":"set_crossfade","seconds":5}),
+        )
+        .await;
+    assert_eq!(
+        denied["structuredContent"]["outcome"], "unsupported",
+        "{denied}"
+    );
+    let timer = async |minutes: Option<u16>| {
+        let args = match minutes {
+            None => json!({"zone_id":"roon:af","action":"sleep_timer"}),
+            Some(n) => json!({"zone_id":"roon:af","action":"set_sleep_timer","minutes":n}),
+        };
+        let result = app.call_tool("hifi_control", args).await;
+        let env = &result["structuredContent"];
+        assert_eq!(env["scope"]["zone_id"], "roon:af", "{result}");
+        if let Some(n) = minutes {
+            assert_eq!(env["outcome"], "accepted", "{result}");
+            assert_eq!(env["params"]["minutes"], n, "{result}");
+            assert_eq!(env["data"]["status"], "confirmed", "{result}");
+        } else {
+            assert_eq!(env["outcome"], "ok", "{result}");
+        }
+        env["data"]["sleep"].clone()
+    };
+    assert_eq!(timer(None).await["on"], false);
+    for ends in ["2026-10-23T18:53:47.764Z", "2026-10-23T18:53:48.764Z"] {
+        let armed = timer(Some(45)).await;
+        assert_eq!(armed, json!({"on":true,"minutes":45,"ends":ends}));
+        assert_eq!(timer(None).await, armed);
+    }
+    let off = timer(Some(0)).await;
+    assert_eq!(off, json!({"on":false,"minutes":45,"ends":null}));
+    assert_eq!(timer(None).await, off);
     let pause = app
         .call_tool(
             "hifi_control",
@@ -3128,6 +3340,14 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
     })
     .await
     .unwrap();
+    let paired_caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":zone}))
+            .await,
+    );
+    assert_eq!(
+        paired_caps["zones"][0]["playback_settings"]["crossfade"]["write"],
+        true
+    );
     let profile = http("/api/profiles", Some(json!({"zone_id":zone}))).await;
     let profiles = profile["data"]["profiles"].as_array().unwrap();
     assert!(profiles.contains(&json!({"id":"1122","name":"Sam"})));
@@ -3180,6 +3400,31 @@ async fn roon_connection_hands_playback_to_the_extension_and_keeps_direct_librar
         set(json!({"action":"set","setting":"roon_native_writes","enabled":false,"confirm":true}))
             .await;
     assert_eq!(writes_off["structuredContent"]["outcome"], "accepted");
+    let caps = capability_payload(
+        &app.call_tool("hifi_capabilities", json!({"zone_id":zone}))
+            .await,
+    );
+    let controls = caps["zones"][0]["music_actions"]["hifi_control"]
+        .as_array()
+        .unwrap();
+    assert!(controls.contains(&json!("sleep_timer")));
+    assert!(!controls.contains(&json!("set_sleep_timer")));
+    assert!(controls.contains(&json!("crossfade")));
+    assert!(!controls.contains(&json!("set_crossfade")));
+    assert_eq!(
+        caps["zones"][0]["playback_settings"]["sleep_timer"]["write"],
+        false
+    );
+    let denied = app
+        .call_tool(
+            "hifi_control",
+            json!({"zone_id":zone,"action":"set_sleep_timer","minutes":10}),
+        )
+        .await;
+    assert_eq!(
+        denied["structuredContent"]["refusal"]["reason"], "provider_limitation",
+        "{denied}"
+    );
     let select = async |id: &str| {
         set(json!({"action":"set","setting":"roon_history","enabled":true,"profile_id":id,"confirm":true})).await
     };
@@ -4814,11 +5059,13 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         ),
     ),
     ("refusal", DisplayOnly("wrapper for why a call was refused")),
+    ("retry_safe", DisplayOnly("false when replaying a possibly applied write is unsafe")),
+    ("reconcile_with", DisplayOnly("names the read tool to call instead of repeating the write")),
     (
         "reason",
         DisplayOnly(
             "provider_limitation / not_implemented / invalid_parameter / unknown_target \
-         / backend_error. Each implies a different client action, which is the test \
+         / backend_error / outcome_unknown. Each implies a different client action, which is the test \
          for whether a distinction earns its place.",
         ),
     ),
@@ -4916,6 +5163,17 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         "music_actions",
         DisplayOnly("per-zone map of registered tool names to their available actions"),
     ),
+    ("playback_settings", DisplayOnly("live per-player capabilities and permitted writes")),
+    ("sleep_timer", Consumed("hifi_control.action")),
+    ("crossfade", Consumed("hifi_control.action")),
+    ("read", DisplayOnly("whether a setting can currently be observed")),
+    ("write", DisplayOnly("whether changes are permitted for this setting")),
+    ("max_minutes", Consumed("hifi_control.minutes")),
+    ("max_seconds", Consumed("hifi_control.seconds")),
+    ("library_filters", Consumed("hifi_library.filters")),
+    ("library_sorts", Consumed("hifi_library.sort")),
+    ("albums", Consumed("hifi_library.action")),
+    ("tracks", Consumed("hifi_library.action")),
     ("hifi_album", Consumed("hifi_album.action")),
     ("hifi_artist", Consumed("hifi_artist.action")),
     ("hifi_control", Consumed("hifi_control.action")),
@@ -5066,6 +5324,12 @@ async fn no_tool_returns_an_unclassified_field() {
             collect_keys(envelope, &mut returned);
         }
     }
+
+    // A disconnected adapter cannot lose a response after a wire write.
+    collect_keys(
+        &queue_simulation::simulate(queue_peer::Fault::RemoveNeighbour).await,
+        &mut returned,
+    );
 
     // Two response shapes cannot be reached over the wire here: hifi_search needs
     // a live music library, and McpPipelineStatus only serializes when HQPlayer is
@@ -5897,11 +6161,14 @@ async fn every_refusal_reason_is_actually_produced() {
             .unwrap()
             .to_string(),
     );
+    let uncertain = queue_simulation::simulate(queue_peer::Fault::RemoveNeighbour).await;
+    seen.insert(uncertain["refusal"]["reason"].as_str().unwrap().to_string());
     for reason in [
         "provider_limitation",
         "invalid_parameter",
         "unknown_target",
         "backend_error",
+        "outcome_unknown",
         "music_details",
     ] {
         assert!(
@@ -6778,6 +7045,8 @@ async fn music_actions_match_across_http_and_mcp_on_lyrion() {
     let actions = &report["zones"][0]["music_actions"];
     for (tool, action) in [
         ("hifi_control", "stop"),
+        ("hifi_control", "sleep_timer"),
+        ("hifi_control", "set_sleep_timer"),
         ("hifi_queue", "jump"),
         ("hifi_play_ref", "next"),
         ("hifi_album", "find"),
@@ -6791,6 +7060,51 @@ async fn music_actions_match_across_http_and_mcp_on_lyrion() {
         );
     }
     assert!(actions.get("hifi_listen_later").is_none());
+    let zone = &report["zones"][0];
+    assert_eq!(
+        zone["playback_settings"]["sleep_timer"],
+        json!({"read":true,"write":true,"max_minutes":720})
+    );
+    assert!(zone["library_filters"]["tracks"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("sample_rate_min")));
+    assert_eq!(
+        zone["library_filters"]["albums"],
+        json!(["genres", "year_min", "year_max"])
+    );
+    assert!(zone["library_sorts"]["albums"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("last_played")));
+    let all = capability_payload(&h.app.call_tool("hifi_capabilities", json!({})).await);
+    assert!(all["zones"].as_array().unwrap().contains(zone), "{all}");
+    for modifier in [
+        json!({"filters":{"genres":["Jazz"]}}),
+        json!({"sort":"year"}),
+    ] {
+        let mut args = modifier;
+        args["zone_id"] = json!(h.zone_id());
+        args["action"] = json!("albums");
+        let response = h
+            .app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/library")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(args.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
     for (domain, mut args) in [
         ("album", json!({"action":"versions","ref":"album"})),
         (

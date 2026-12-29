@@ -2,13 +2,20 @@
 
 use super::{flag, handle, number, text};
 use crate::adapters::roon::native::{
+    audio::{self, ZoneSetting},
     playback::{Action, Command, Media, Placement, PlayMode, QueueEdit, QueueGuard, Repeat},
     Request,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-pub(super) const READ: &[&str] = &["zone_status", "now_playing", "queue_read"];
+pub(super) const READ: &[&str] = &[
+    "zone_status",
+    "now_playing",
+    "queue_read",
+    "sleep_timer",
+    "crossfade",
+];
 pub(super) const WRITE: &[&str] = &[
     "play",
     "pause",
@@ -20,6 +27,8 @@ pub(super) const WRITE: &[&str] = &[
     "set_repeat",
     "set_shuffle",
     "set_auto_radio",
+    "set_sleep_timer",
+    "set_crossfade",
     "play_media",
     "queue_jump",
     "queue_reorder",
@@ -33,6 +42,8 @@ zone_status reads state and settings; now_playing reads the current track. \
 play, pause, play_pause (toggle), stop, next, previous take no fields. \
 seek requires seconds (absolute integer from track start). \
 set_repeat requires mode=off|all|one; set_shuffle and set_auto_radio require enabled (boolean). \
+sleep_timer reads the timer; set_sleep_timer takes minutes (1–720, or 0 to cancel). \
+crossfade reads the transition; set_crossfade takes seconds (0–30). \
 play_media requires profile_id, kind=album|album_version|track|playlist|artist, item_ref, \
 and mode=now|next|queue|shuffle|radio. album_version also requires album_ref \
 (the parent album; item_ref is the selected version). Tracks support now/next/queue only; \
@@ -46,6 +57,32 @@ queue_clear removes upcoming items only. Queue item IDs are integers or exact de
 
 pub(super) fn build(action: &str, zone: &str, args: &Value) -> Result<Request> {
     let playback = match action {
+        "sleep_timer" | "crossfade" => {
+            return Ok(Request::Audio(audio::Action::ZoneSettings {
+                zone_id: zone.into(),
+            }))
+        }
+        "set_sleep_timer" | "set_crossfade" => {
+            let setting = if action == "set_sleep_timer" {
+                ZoneSetting::SleepMinutes(
+                    args["minutes"]
+                        .as_u64()
+                        .and_then(|n| n.try_into().ok())
+                        .context("expected whole minutes")?,
+                )
+            } else {
+                ZoneSetting::CrossfadeSeconds(
+                    args["seconds"]
+                        .as_u64()
+                        .and_then(|n| n.try_into().ok())
+                        .context("expected whole seconds")?,
+                )
+            };
+            return Ok(Request::Audio(audio::Action::SetZone {
+                zone_id: zone.into(),
+                setting,
+            }));
+        }
         "zone_status" => Action::Zone {
             zone_id: zone.into(),
         },
