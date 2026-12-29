@@ -22,6 +22,8 @@ struct SavedRetry {
     last_ms: u64,
     next_ms: u64,
     step: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_installation: Option<String>,
 }
 
 pub(super) struct RetryPolicy {
@@ -60,6 +62,17 @@ impl RetryPolicy {
         }
         Ok(policy)
     }
+    /// Revocation is terminal only for the installation that received it.
+    /// A new enrollment still observes the device's traffic budget.
+    pub(super) fn was_revoked(&self, installation_id: &str) -> bool {
+        self.saved.revoked_installation.as_deref() == Some(installation_id)
+    }
+
+    pub(super) fn mark_revoked(&mut self, installation_id: &str) -> std::io::Result<()> {
+        self.saved.revoked_installation = Some(installation_id.to_owned());
+        self.save()
+    }
+
     #[cfg(test)]
     pub(super) fn next_ms(&self) -> u64 {
         self.saved.next_ms
@@ -89,6 +102,7 @@ impl RetryPolicy {
             _ => 900_000,
         };
         let jitter = rand::random::<u64>() % 30_001;
+        self.saved.revoked_installation = None;
         self.saved.step = self.saved.step.saturating_add(1).min(3);
         self.saved.last_ms = now;
         self.saved.next_ms = now.saturating_add(minimum + jitter);

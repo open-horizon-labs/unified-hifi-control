@@ -10,6 +10,21 @@ fn stopped_connector_does_not_promise_retries() {
 }
 
 #[test]
+fn rejected_proof_does_not_claim_access_was_revoked_or_lost() {
+    for (state, label) in [
+        ("revoked", "Cloud access revoked"),
+        ("pairing_rejected", "HiPhi Cloud rejected this pairing"),
+    ] {
+        let status: HiphiPairingStatus = serde_json::from_value(serde_json::json!({
+            "paired": true, "installation_id": "test", "connector_state": state,
+            "can_resume": false
+        }))
+        .unwrap();
+        assert_eq!(status.display_state(), label);
+    }
+}
+
+#[test]
 fn quarantined_connector_explains_pause() {
     let status: HiphiPairingStatus = serde_json::from_value(serde_json::json!({
         "paired": true, "installation_id": "test", "connector_state": "paused",

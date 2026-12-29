@@ -125,6 +125,7 @@ pub enum ConnectorPhase {
     Connecting,
     Online,
     Revoked,
+    PairingRejected,
     Paused,
     SafetyError,
 }
@@ -137,6 +138,7 @@ impl ConnectorPhase {
             Self::Connecting => "connecting",
             Self::Online => "online",
             Self::Revoked => "revoked",
+            Self::PairingRejected => "pairing_rejected",
             Self::Paused | Self::SafetyError => "paused",
         }
     }
@@ -158,9 +160,14 @@ pub enum ConnectorStart {
     AlreadyRunning,
 }
 
+struct ConnectorTask {
+    shutdown: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 #[derive(Default)]
 struct SupervisorState {
-    active: bool,
+    running: Option<ConnectorTask>,
     generation: u64,
     installation_id: Option<String>,
     phase: Option<ConnectorPhase>,
@@ -207,7 +214,7 @@ impl ConnectorSupervisor {
     ) -> anyhow::Result<ConnectorStart> {
         let _operation_guard = self.operation.lock().await;
         anyhow::ensure!(
-            !self.inner.lock().await.active,
+            self.inner.lock().await.running.is_none(),
             "Cloud connector is already running."
         );
         anyhow::ensure!(!state.shutdown.is_cancelled(), "UHC is shutting down.");
@@ -239,32 +246,71 @@ impl ConnectorSupervisor {
         self.start_config(state, config, identity).await
     }
 
+    /// Forget the local binding, never the installation key, replay ledger,
+    /// traffic limits, or provider configuration. A stale tab cannot reset a
+    /// replacement installation. Startup and resume share this operation lock.
+    pub async fn reset_from_runtime(
+        &self,
+        config_dir: impl Into<std::path::PathBuf>,
+        expected_id: &str,
+    ) -> anyhow::Result<()> {
+        let _operation_guard = self.operation.lock().await;
+        let dir = config_dir.into();
+        let mut inner = self.inner.lock().await;
+        anyhow::ensure!(
+            matches!(CloudConnectorConfig::from_env(&dir), Ok(None)),
+            "Cloud pairing is managed by the service environment. Remove its HiPhi settings and restart UHC."
+        );
+        let config = CloudConnectorConfig::for_recovery(dir.clone())
+            .map_err(|_| anyhow::anyhow!("Cannot read the saved Cloud pairing."))?
+            .ok_or_else(|| anyhow::anyhow!("This installation is no longer paired."))?;
+        anyhow::ensure!(
+            config.installation_id == expected_id
+                && (inner.running.is_none()
+                    || inner.installation_id.as_deref() == Some(expected_id)),
+            "The Cloud pairing has changed. Refresh Settings before resetting."
+        );
+        // Don't stop a working connector if the binding cannot be removed.
+        std::fs::remove_file(dir.join("hiphi.env")).map_err(|_| {
+            anyhow::anyhow!("Cannot remove the saved Cloud pairing. Check file permissions.")
+        })?;
+        if let Some(task) = inner.running.take() {
+            task.shutdown.cancel();
+            drop(inner);
+            // finish() takes inner. Wait for the old connection to drain before
+            // allowing a new one to use the same key and safety files.
+            if let Err(error) = task.handle.await {
+                tracing::warn!("HiPhi connector task exited unexpectedly during reset: {error}");
+            }
+        }
+        Ok(())
+    }
+
     async fn start_config(
         &self,
-        state: crate::api::AppState,
+        mut state: crate::api::AppState,
         config: CloudConnectorConfig,
         identity: InstallationIdentity,
     ) -> anyhow::Result<ConnectorStart> {
-        let generation = {
-            let mut inner = self.inner.lock().await;
-            if inner.active {
-                if inner.installation_id.as_deref() == Some(config.installation_id.as_str()) {
-                    return Ok(ConnectorStart::AlreadyRunning);
-                }
-                anyhow::bail!("a different HiPhi connector task is already active");
+        let mut inner = self.inner.lock().await;
+        if inner.running.is_some() {
+            if inner.installation_id.as_deref() == Some(config.installation_id.as_str()) {
+                return Ok(ConnectorStart::AlreadyRunning);
             }
-            inner.generation = inner.generation.saturating_add(1);
-            inner.active = true;
-            inner.installation_id = Some(config.installation_id.clone());
-            inner.phase = Some(ConnectorPhase::Connecting);
-            inner.generation
-        };
-
+            anyhow::bail!("a different HiPhi connector task is already active");
+        }
+        inner.generation = inner.generation.saturating_add(1);
+        inner.installation_id = Some(config.installation_id.clone());
+        inner.phase = Some(ConnectorPhase::Connecting);
+        let generation = inner.generation;
         let supervisor = self.clone();
-        tokio::spawn(async move {
+        state.shutdown = state.shutdown.child_token();
+        let shutdown = state.shutdown.clone();
+        let handle = tokio::spawn(async move {
             let final_phase = run(state, config, identity, supervisor.clone(), generation).await;
             supervisor.finish(generation, final_phase).await;
         });
+        inner.running = Some(ConnectorTask { shutdown, handle });
         Ok(ConnectorStart::Started)
     }
 
@@ -284,7 +330,7 @@ impl ConnectorSupervisor {
         let inner = self.inner.lock().await;
         let same_installation =
             inner.installation_id.as_deref() == Some(config.installation_id.as_str());
-        let active = inner.active && same_installation;
+        let active = inner.running.is_some() && same_installation;
         let mut phase = if same_installation {
             inner.phase.unwrap_or(ConnectorPhase::Offline)
         } else {
@@ -324,7 +370,7 @@ impl ConnectorSupervisor {
 
     async fn set_phase(&self, generation: u64, phase: ConnectorPhase) {
         let mut inner = self.inner.lock().await;
-        if inner.active && inner.generation == generation {
+        if inner.running.is_some() && inner.generation == generation {
             inner.phase = Some(phase);
         }
     }
@@ -332,7 +378,7 @@ impl ConnectorSupervisor {
     async fn finish(&self, generation: u64, phase: ConnectorPhase) {
         let mut inner = self.inner.lock().await;
         if inner.generation == generation {
-            inner.active = false;
+            inner.running = None;
             inner.phase = Some(phase);
         }
     }
@@ -357,6 +403,9 @@ async fn run(
             return ConnectorPhase::SafetyError;
         }
     };
+    if retry.was_revoked(&config.installation_id) {
+        return ConnectorPhase::Revoked;
+    }
     let shutdown = state.shutdown.clone();
     let mut store = StateStore::default();
     let mut epoch_guard = match SessionEpochGuard::load(&config.epoch_path) {
@@ -368,13 +417,12 @@ async fn run(
     };
     let mut ledger = CommandLedger::default();
     let mut final_phase = ConnectorPhase::Offline;
+    let mut waiting_phase = ConnectorPhase::Offline;
     loop {
         match retry.reserve(retry_now()) {
             Ok(super::retry::Admission::Attempt) => {}
             Ok(super::retry::Admission::Wait(delay)) => {
-                supervisor
-                    .set_phase(generation, ConnectorPhase::Offline)
-                    .await;
+                supervisor.set_phase(generation, waiting_phase).await;
                 tracing::info!(
                     event = "cloud_reconnect_cooldown",
                     retry_after_seconds = delay.as_secs(),
@@ -395,6 +443,7 @@ async fn run(
                 break;
             }
         }
+        waiting_phase = ConnectorPhase::Offline;
         supervisor
             .set_phase(generation, ConnectorPhase::Connecting)
             .await;
@@ -405,6 +454,11 @@ async fn run(
         } {
             Ok(grant) => grant,
             Err(error) => {
+                // Cloud also rejects proofs for clock skew or a mismatched key.
+                // Show recovery while retrying; only a relay revoke is terminal.
+                if error.is::<SessionProofRejected>() {
+                    waiting_phase = ConnectorPhase::PairingRejected;
+                }
                 tracing::warn!("HiPhi Cloud session grant unavailable: {error}");
                 continue;
             }
@@ -475,6 +529,9 @@ async fn run(
                             .await;
                     }
                     Ok(ConnectionExit::Revoked) => {
+                        if let Err(error) = retry.mark_revoked(&config.installation_id) {
+                            tracing::error!("Could not persist HiPhi Cloud revocation: {error}");
+                        }
                         final_phase = ConnectorPhase::Revoked;
                         break;
                     }
@@ -524,6 +581,18 @@ fn session_grant_client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
+// Cloud uses this refusal for revoked installations, but also bad signatures,
+// clock skew and replay. It is not evidence of installation revocation.
+#[derive(Debug, thiserror::Error)]
+#[error("Cloud rejected the installation proof")]
+struct SessionProofRejected;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantRefusal<'a> {
+    code: &'a str,
+}
+
 async fn request_session_grant_at(
     client: &reqwest::Client,
     url: url::Url,
@@ -538,8 +607,9 @@ async fn request_session_grant_at(
     if response.url() != &expected_response_url {
         anyhow::bail!("session grant response came from an unexpected endpoint");
     }
-    if !response.status().is_success() {
-        anyhow::bail!("session grant request returned {}", response.status());
+    let status = response.status();
+    if !status.is_success() && status != reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!("session grant request returned {status}");
     }
     let content_type = response
         .headers()
@@ -564,6 +634,16 @@ async fn request_session_grant_at(
             anyhow::bail!("session grant response exceeded its byte limit");
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        // Serde also accepts positional arrays for structs; Cloud sends an object.
+        if bytes.trim_ascii_start().starts_with(b"{")
+            && serde_json::from_slice::<GrantRefusal>(&bytes)
+                .is_ok_and(|refusal| refusal.code == "installation_proof_invalid")
+        {
+            anyhow::bail!(SessionProofRejected);
+        }
+        anyhow::bail!("session grant request returned {status}");
     }
     let response: GrantResponse = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("session grant response did not match its JSON schema"))?;
@@ -607,6 +687,7 @@ where
         {
             challenge
         }
+        Some(RelayMessage::Revoke { .. }) => return Ok(ConnectionExit::Revoked),
         _ => anyhow::bail!("relay did not begin with a valid challenge"),
     };
     validate_challenge(&challenge, config.endpoint.as_str(), now_ms())?;
@@ -625,6 +706,7 @@ where
     .map_err(|_| anyhow::anyhow!("relay proof response timed out"))??
     {
         Some(RelayMessage::SessionEstablished { epoch }) if epoch != 0 => epoch,
+        Some(RelayMessage::Revoke { .. }) => return Ok(ConnectionExit::Revoked),
         _ => anyhow::bail!("relay rejected installation proof"),
     };
     epoch_guard.accept_at(epoch, now_ms().try_into().unwrap_or_default())?;
@@ -869,6 +951,9 @@ where
             Message::Ping(bytes) => {
                 send_message(&mut socket, Message::Pong(bytes)).await?;
             }
+            Message::Close(Some(frame)) if installation_revoked(&frame) => {
+                return Ok(ConnectionExit::Revoked);
+            }
             Message::Close(Some(ref frame)) if u16::from(frame.code) == 4008 => {
                 quarantine_connection(&mut socket, &config.epoch_path).await?;
                 return Ok(ConnectionExit::Disconnected);
@@ -906,6 +991,12 @@ fn validate_challenge(
     Ok(())
 }
 
+// Cloud also uses 4003 for authority rotation, and 1008 "revoked during
+// session ..." can mean a concurrent rotation or session replacement.
+fn installation_revoked(frame: &CloseFrame) -> bool {
+    u16::from(frame.code) == 4003 && frame.reason.as_str() == "installation revoked"
+}
+
 async fn next_relay_message<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
 ) -> anyhow::Result<Option<RelayMessage>>
@@ -922,6 +1013,11 @@ where
             }
             Message::Ping(bytes) => {
                 send_message(socket, Message::Pong(bytes)).await?;
+            }
+            Message::Close(Some(frame)) if installation_revoked(&frame) => {
+                return Ok(Some(RelayMessage::Revoke {
+                    reason_code: "installation_revoked".into(),
+                }));
             }
             Message::Close(_) => return Ok(None),
             _ => {}
@@ -1663,7 +1759,7 @@ mod tests {
         state.shutdown.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
-                if !supervisor.inner.lock().await.active {
+                if supervisor.inner.lock().await.running.is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1671,6 +1767,102 @@ mod tests {
         })
         .await
         .expect("connector should stop on process shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn reset_stops_only_the_confirmed_connector_and_keeps_local_state() {
+        let (directory, id) = paired_directory();
+        let dir = directory.path();
+        let key = dir.join("hiphi-installation.key");
+        InstallationIdentity::generate(id.clone())
+            .unwrap()
+            .save(&key)
+            .unwrap();
+        let original_key = std::fs::read(&key).unwrap();
+        let epoch = dir.join("hiphi-relay-epoch");
+        let attempts = format!("[{},32]", super::now_ms());
+        std::fs::write(epoch.with_extension("attempts"), &attempts).unwrap();
+        std::fs::write(dir.join("device-links.json"), b"{}").unwrap();
+        let supervisor = ConnectorSupervisor::default();
+        let state = empty_app_state().await;
+        supervisor
+            .start_from_runtime(state.clone(), dir)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(supervisor
+            .reset_from_runtime(dir, &Uuid::new_v4().to_string())
+            .await
+            .is_err());
+        assert!(supervisor.inner.lock().await.running.is_some());
+        supervisor.reset_from_runtime(dir, &id).await.unwrap();
+        assert!(supervisor.inner.lock().await.running.is_none());
+        assert!(!state.shutdown.is_cancelled());
+        assert!(
+            !supervisor
+                .status_from_runtime(dir)
+                .await
+                .unwrap()
+                .configured
+        );
+        assert_eq!(std::fs::read(&key).unwrap(), original_key);
+        assert_eq!(
+            std::fs::read_to_string(epoch.with_extension("attempts")).unwrap(),
+            attempts
+        );
+        assert_eq!(std::fs::read(dir.join("device-links.json")).unwrap(), b"{}");
+        assert_eq!(
+            supervisor.start_from_runtime(state, dir).await.unwrap(),
+            super::ConnectorStart::NotConfigured
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoked_binding_does_not_retry_after_restart_or_block_a_new_pairing() {
+        let (directory, id) = paired_directory();
+        let dir = directory.path();
+        InstallationIdentity::generate(id.clone())
+            .unwrap()
+            .save(&dir.join("hiphi-installation.key"))
+            .unwrap();
+        let epoch = dir.join("hiphi-relay-epoch");
+        let mut retry = crate::cloud_connector::retry::RetryPolicy::load(&epoch, 1).unwrap();
+        retry.mark_revoked(&id).unwrap();
+        let supervisor = ConnectorSupervisor::default();
+        let state = empty_app_state().await;
+        supervisor
+            .start_from_runtime(state.clone(), dir)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        let status = supervisor.status_from_runtime(dir).await.unwrap();
+        assert_eq!(status.phase, super::ConnectorPhase::Revoked);
+        assert!(!status.can_resume);
+        assert!(!epoch.with_extension("attempts").exists());
+        let binding = std::fs::read_to_string(dir.join("hiphi.env")).unwrap();
+        supervisor.reset_from_runtime(dir, &id).await.unwrap();
+        let new_id = Uuid::new_v4().to_string();
+        std::fs::write(dir.join("hiphi.env"), binding.replace(&id, &new_id)).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            dir.join("hiphi.env"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(supervisor.reset_from_runtime(dir, &id).await.is_err());
+        supervisor
+            .start_from_runtime(state.clone(), dir)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(epoch.with_extension("attempts").exists());
+        assert_ne!(
+            supervisor.status_from_runtime(dir).await.unwrap().phase,
+            super::ConnectorPhase::Revoked
+        );
+        state.shutdown.cancel();
     }
 
     #[cfg(unix)]
@@ -1704,7 +1896,7 @@ mod tests {
         assert_eq!(status.pause_reason, None);
         assert!(!status.can_resume);
         assert!(
-            supervisor.inner.lock().await.active,
+            supervisor.inner.lock().await.running.is_some(),
             "cooldown must keep recovery alive"
         );
         assert!(!epoch.with_extension("quarantine").exists());
@@ -1713,7 +1905,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(
-            !supervisor.inner.lock().await.active,
+            supervisor.inner.lock().await.running.is_none(),
             "shutdown must not wait an hour"
         );
     }
@@ -1854,7 +2046,7 @@ mod tests {
                     .is_err(),
                 "{defect}"
             );
-            assert!(!supervisor.inner.lock().await.active);
+            assert!(supervisor.inner.lock().await.running.is_none());
             if defect == "symlink" || defect == "hardlink" {
                 assert_eq!(
                     std::fs::metadata(directory.path().join("unrelated"))
@@ -1903,7 +2095,7 @@ mod tests {
             std::fs::read_to_string(retry).unwrap(),
             r#"{"last_ms":1000,"next_ms":901000,"step":3}"#
         );
-        assert!(!supervisor.inner.lock().await.active);
+        assert!(supervisor.inner.lock().await.running.is_none());
         let status = supervisor
             .status_from_runtime(directory.path())
             .await
@@ -1943,7 +2135,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while supervisor.inner.lock().await.active {
+            while supervisor.inner.lock().await.running.is_some() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1970,7 +2162,7 @@ mod tests {
             !state.shutdown.is_cancelled(),
             "recovery must not stop local playback"
         );
-        assert!(supervisor.inner.lock().await.active);
+        assert!(supervisor.inner.lock().await.running.is_some());
         let mut replay = super::SessionEpochGuard::load(&epoch).unwrap();
         assert_eq!(replay.last(), now);
         assert!(
@@ -1999,7 +2191,7 @@ mod tests {
             .is_err());
         assert!(epoch.with_extension("quarantine").exists());
         assert!(!epoch.with_extension("resume").exists());
-        assert!(!supervisor.inner.lock().await.active);
+        assert!(supervisor.inner.lock().await.running.is_none());
         state.shutdown.cancel();
     }
 
@@ -2188,6 +2380,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_exact_cloud_proof_refusal_distinguishes_a_rejected_pairing() {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let client = session_grant_client().unwrap();
+        let request = grant_request();
+        let refusal = r#"{"code":"installation_proof_invalid"}"#;
+        let oversized = format!("{refusal}{}", " ".repeat(MAX_SESSION_GRANT_RESPONSE_BYTES));
+        for (status, content_type, body, rejected) in [
+            (401, "application/json; charset=utf-8", refusal, true),
+            (403, "application/json", refusal, false),
+            (503, "application/json", refusal, false),
+            (401, "text/plain", refusal, false),
+            (401, "application/json", oversized.as_str(), false),
+            (401, "application/json", r#"{"code":"forbidden"}"#, false),
+            (
+                401,
+                "application/json",
+                r#"["installation_proof_invalid"]"#,
+                false,
+            ),
+            (
+                401,
+                "application/json",
+                r#"{"code":"installation_proof_invalid","extra":"sensitive"}"#,
+                false,
+            ),
+            (
+                401,
+                "application/json",
+                r#"{"code":"forbidden","code":"installation_proof_invalid"}"#,
+                false,
+            ),
+        ] {
+            let body = body.to_owned();
+            let url = serve_grant_app(Router::new().route(
+                "/v1/relay/session-grant",
+                post(move || async move {
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        [("content-type", content_type)],
+                        body,
+                    )
+                }),
+            ))
+            .await;
+            let error = request_session_grant_at(&client, url, &request, &request.endpoint)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is::<super::SessionProofRejected>(), rejected);
+            assert!(!format!("{error:#}").contains("sensitive"));
+        }
+    }
+
+    #[tokio::test]
     async fn session_grant_http_boundary_accepts_only_bounded_exact_json() {
         use axum::{response::Redirect, routing::post, Json, Router};
 
@@ -2337,6 +2583,98 @@ mod tests {
     fn runtime_accepts_only_typed_relay_messages() {
         let raw = serde_json::json!({"type":"command","body":{}});
         assert!(serde_json::from_value::<RelayMessage>(raw).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_installation_revocation_stops_reconnect_during_handshake_and_online() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Stage {
+            Challenge,
+            Proof,
+            Online,
+        }
+        let state = empty_app_state().await;
+        for (stage, code, reason, revoked) in [
+            (Stage::Challenge, 4003_u16, "installation revoked", true),
+            (Stage::Proof, 4003, "installation revoked", true),
+            (Stage::Online, 4003, "installation revoked", true),
+            (Stage::Online, 4003, "authority rotated", false),
+            (Stage::Online, 4000, "heartbeat timeout", false),
+            (Stage::Online, 1008, "installation revoked", false),
+            (
+                Stage::Proof,
+                1008,
+                "revoked during session verification",
+                false,
+            ),
+            (
+                Stage::Proof,
+                1008,
+                "revoked during session establishment",
+                false,
+            ),
+        ] {
+            let (dir, id) = paired_directory();
+            let config = CloudConnectorConfig::from_runtime(dir.path())
+                .unwrap()
+                .unwrap();
+            let identity = InstallationIdentity::generate(id).unwrap();
+            let (client, server) = tokio::io::duplex(128 * 1024);
+            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let now = super::now_ms();
+            if !matches!(stage, Stage::Challenge) {
+                let message =
+                    RelayMessage::Challenge(challenge(config.endpoint.as_str(), now + 30_000));
+                server
+                    .send(Message::Text(
+                        serde_json::to_string(&message).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            if matches!(stage, Stage::Online) {
+                let message = RelayMessage::SessionEstablished { epoch: now as u64 };
+                server
+                    .send(Message::Text(
+                        serde_json::to_string(&message).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            server
+                .close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: reason.into(),
+                }))
+                .await
+                .unwrap();
+            let result = run_connection(
+                &state,
+                &config,
+                &identity,
+                "test.session.grant",
+                0,
+                &mut StateStore::default(),
+                &mut SessionEpochGuard::load(&config.epoch_path).unwrap(),
+                &mut CommandLedger::default(),
+                ConnectionLifecycle {
+                    online_since: &tokio::sync::Mutex::new(None),
+                    supervisor: &ConnectorSupervisor::default(),
+                    generation: 1,
+                },
+                client,
+            )
+            .await;
+            assert_eq!(
+                matches!(result, Ok(ConnectionExit::Revoked)),
+                revoked,
+                "{stage:?} {code} {reason}: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

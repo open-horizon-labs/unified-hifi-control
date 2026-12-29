@@ -80,7 +80,7 @@ fn copy_to_clipboard(value: String, state: Signal<CopyState>) {
         if let Some(clipboard) = clipboard {
             state.set(CopyState::Copying);
             let promise = clipboard.write_text(&value);
-            wasm_bindgen_futures::spawn_local(async move {
+            spawn(async move {
                 let next = if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok() {
                     CopyState::Copied
                 } else {
@@ -106,8 +106,76 @@ fn copy_to_clipboard(value: String, state: Signal<CopyState>) {
     }
 }
 
+const RESET_PAIRING_EFFECT: &str = "UHC forgets only this installation’s local Cloud pairing. Remote control stops until you pair again. Your HiPhi Cloud account, installation identity, settings, music and players stay unchanged.";
+
 #[component]
 fn HiphiCloudPairing() -> Element {
+    let connection = crate::app::cloud_connection::use_cloud_connection();
+    let status_failed = matches!(&*connection.status.read(), Some(Err(_)));
+    let status = (connection.last_confirmed)();
+    let resetting = (connection.resetting)();
+
+    rsx! {
+        section { class: "mb-8", aria_labelledby: "hiphi-cloud-heading",
+            div { class: "mb-4",
+                h2 { id: "hiphi-cloud-heading", class: "text-xl font-semibold", "Connect HiPhi Cloud" }
+                p { class: "text-muted text-sm",
+                    "HiPhi Cloud adds secure remote and Garmin control while local listening stays local. "
+                    a { href: "https://hiphi.audio/#cloud", target: "_blank", rel: "noopener noreferrer", "Why sign up?" }
+                }
+            }
+            div { class: "card p-5 sm:p-6 space-y-6",
+                if status_failed {
+                    p { role: "alert", "UHC couldn’t check its Cloud connection. Try again shortly; you don’t need to start pairing again." }
+                } else if let Some(status) = status {
+                    if status.paired {
+                        div {
+                            if !status.needs_pairing_attention() {
+                                div { class: if status.connector_state == "online" { "status-ok" } else { "text-secondary" }, role: "status",
+                                    p { class: "font-medium", "This UHC installation is paired." }
+                                    if status.pause_reason.is_none() {
+                                        p { class: "mt-1", "{status.display_state()}" }
+                                    }
+                                    if status.connector_state == "offline" && status.pause_reason.is_none() {
+                                        p { class: "mt-2 text-sm", "UHC retries automatically. During an outage, retries slow to about once every 15 minutes to limit Cloud usage." }
+                                    }
+                                }
+                            }
+                            crate::app::cloud_connection::CloudConnectionNotice {}
+                            if let Some(installation_id) = status.reset_installation_id().map(str::to_owned) {
+                                p { class: "mt-2 text-xs text-muted break-all", "Installation ID: {installation_id}" }
+                                p { class: "mt-3 text-sm text-secondary", "{RESET_PAIRING_EFFECT}" }
+                                button {
+                                    r#type: "button",
+                                    class: if status.needs_pairing_attention() { "btn btn-primary mt-3" } else { "btn btn-outline mt-3" },
+                                    disabled: resetting || (connection.busy)(),
+                                    onclick: move |_| {
+                                        if browser_confirm(&format!("Reset pairing for installation {installation_id}?\n\n{RESET_PAIRING_EFFECT}")) {
+                                            connection.reset(installation_id.clone());
+                                        }
+                                    },
+                                    if resetting { "Resetting pairing…" } else { "Reset Cloud pairing…" }
+                                }
+                            }
+                        }
+                    } else {
+                        HiphiEnrollment {}
+                    }
+                } else {
+                    p { class: "text-sm text-secondary", "Checking this installation’s HiPhi Cloud connection…" }
+                }
+                if let Some(message) = (connection.reset_error)() {
+                    p { class: "status-err break-all", role: "alert", "UHC couldn’t confirm the pairing reset. {message}" }
+                }
+            }
+        }
+    }
+}
+
+// Keep one-use credentials and completion feedback scoped to a single enrollment.
+// Once paired, unmounting this form also cancels any pending enrollment work.
+#[component]
+fn HiphiEnrollment() -> Element {
     let mut action = use_signal(ProviderActionState::default);
     let mut error = use_signal(|| None::<String>);
     let mut prepared = use_signal(|| None::<HiphiPrepareResponse>);
@@ -208,42 +276,14 @@ fn HiphiCloudPairing() -> Element {
         });
     };
 
-    let status_snapshot = pairing_status.read().as_ref().cloned();
-    let status_pending = status_snapshot.is_none();
-    let status_failed = matches!(status_snapshot, Some(Err(_)));
-    let paired_status = status_snapshot
-        .and_then(Result::ok)
-        .filter(|status| status.paired);
-
     rsx! {
-        section { class: "mb-8", aria_labelledby: "hiphi-cloud-heading",
-            div { class: "mb-4",
-                h2 { id: "hiphi-cloud-heading", class: "text-xl font-semibold", "Connect HiPhi Cloud" }
-                p { class: "text-muted text-sm",
-                    "HiPhi Cloud adds secure remote and Garmin control while local listening stays local. "
-                    a { href: "https://hiphi.audio/#cloud", target: "_blank", rel: "noopener noreferrer", "Why sign up?" }
-                }
+        if let Some(result) = completed() {
+            div { class: "mt-4 status-ok", role: "status",
+                p { class: "font-medium", "This UHC installation is paired." }
+                if result.restart_required { p { class: "mt-1", "The connector could not start automatically. Restart Unified Hi-Fi Control using this installation’s normal restart control." } }
             }
-            div { class: "card p-5 sm:p-6 space-y-6",
-                if status_pending {
-                    p { class: "text-sm text-secondary", "Checking this installation’s HiPhi Cloud connection…" }
-                } else if status_failed {
-                    p { role: "alert", "UHC couldn’t check its Cloud connection. Try again shortly; you don’t need to start pairing again." }
-                } else if let Some(status) = paired_status {
-                    div { class: if status.connector_state == "online" { "status-ok" } else { "text-secondary" }, role: "status",
-                        p { class: "font-medium", "This UHC installation is paired." }
-                        if status.pause_reason.is_none() {
-                            p { class: "mt-1", "{status.display_state()}" }
-                        }
-                        if status.connector_state == "offline" && status.pause_reason.is_none() {
-                            p { class: "mt-2 text-sm", "UHC retries automatically. During an outage, retries slow to about once every 15 minutes to limit Cloud usage." }
-                        }
-                        crate::app::cloud_connection::CloudConnectionNotice {}
-                        if let Some(installation_id) = status.installation_id {
-                            p { class: "mt-2 text-xs text-muted break-all", "Installation ID: {installation_id}" }
-                        }
-                    }
-                } else {
+        } else {
+            div { class: "space-y-6",
                 div {
                     h3 { class: "font-semibold", "1. Prepare this UHC installation" }
                     p { class: "mt-1 text-sm text-secondary", "The private installation key stays with this UHC installation. Only its public key is shown." }
@@ -329,14 +369,6 @@ fn HiphiCloudPairing() -> Element {
                     label { class: "mt-3 block text-sm font-medium", r#for: "hiphi-account-id", "HiPhi account ID" }
                     input { id: "hiphi-account-id", class: "input mt-2 w-full", value: "{account_id}", oninput: move |event| account_id.set(event.value()) }
                     button { r#type: "button", class: "btn btn-primary mt-3", disabled: initiated().is_none() || matches!(action(), ProviderActionState::Loading), onclick: complete_pairing, "Complete pairing" }
-                    if let Some(result) = completed() {
-                        div { class: "mt-4 status-ok", role: "status",
-                            p { class: "font-medium", "This UHC installation is paired." }
-                            if result.restart_required { p { class: "mt-1", "The connector could not start automatically. Restart Unified Hi-Fi Control using this installation’s normal restart control." } }
-                        }
-                    }
-                }
-
                 }
                 if let Some(message) = error() { p { class: "status-err", role: "alert", "{message}" } }
             }
@@ -3956,6 +3988,59 @@ mod tests {
     use crate::app::api::{
         AdapterSettings, AppSettings, AppleBridgeCompanionStatus, AppleBridgeStatus,
     };
+
+    #[cfg(feature = "server")]
+    mod hiphi {
+        use super::super::HiphiCloudPairing;
+        use crate::app::api::HiphiPairingStatus;
+        use crate::app::cloud_connection::{use_cloud_connection, use_cloud_connection_provider};
+        use dioxus::prelude::*;
+
+        fn preview(status: HiphiPairingStatus) -> Element {
+            use_cloud_connection_provider();
+            use_cloud_connection().last_confirmed.set(Some(status));
+            rsx! { HiphiCloudPairing {} }
+        }
+
+        fn render(state: &str, id: Option<&str>) -> String {
+            let mut dom = VirtualDom::new_with_props(
+                preview,
+                HiphiPairingStatus {
+                    paired: state != "unconfigured",
+                    connector_state: state.into(),
+                    installation_id: id.map(str::to_owned),
+                    ..Default::default()
+                },
+            );
+            dom.rebuild_in_place();
+            dioxus::ssr::render(&dom)
+        }
+
+        #[test]
+        fn paired_installations_can_reset_locally_even_when_cloud_is_unreachable() {
+            for state in ["offline", "online", "revoked", "pairing_rejected"] {
+                let html = render(state, Some("example-installation"));
+                assert!(html.contains("Reset Cloud pairing"), "{state}: {html}");
+                assert!(html.contains("Cloud account") && html.contains("players"));
+                assert!(!html.contains("Prepare installation identity"));
+                if matches!(state, "revoked" | "pairing_rejected") {
+                    assert!(!html.contains("This UHC installation is paired."));
+                }
+            }
+            for missing_id in [None, Some(" ")] {
+                assert!(!render("offline", missing_id).contains("Reset Cloud pairing"));
+            }
+        }
+
+        #[test]
+        fn unpaired_installation_starts_with_a_fresh_enrollment() {
+            let html = render("unconfigured", None);
+            assert!(html.contains("Prepare installation identity"));
+            assert!(!html.contains("Reset Cloud pairing"));
+            assert!(!html.contains("One-time pairing secret"));
+            assert!(!html.contains("This UHC installation is paired."));
+        }
+    }
 
     fn settings_fixture() -> AppSettings {
         AppSettings {
