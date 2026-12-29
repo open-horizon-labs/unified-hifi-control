@@ -2,13 +2,13 @@
 <extensions>
   <plugins>
     <plugin name="UnifiedHiFi"
-  version="4.1.2"
+  version="4.2.0"
   minTarget="8.0"
   maxTarget="*">
       <title lang="EN">Unified Hi-Fi Control</title>
       <desc lang="EN">Source-agnostic hi-fi control bridge for Roon, LMS, HQPlayer, and hardware knobs. Provides HTTP APIs, MQTT integration, and web UI for controlling your audio system from anywhere.</desc>
-      <url>https://github.com/open-horizon-labs/unified-hifi-control/releases/download/v4.1.2/lms-unified-hifi-control-4.1.2.zip</url>
-      <sha>dd9971da30126b3e02eee6ee5022906d76f50a0a</sha>
+      <url>https://github.com/open-horizon-labs/unified-hifi-control/releases/download/v4.2.0/lms-unified-hifi-control-4.2.0.zip</url>
+      <sha>0656febd9f059126f570dabdfbd9af50222f93b2</sha>
       <creator>Open Horizon Labs</creator>
       <link>https://forums.lyrion.org/forum/user-forums/3rd-party-hardware/1804977-roon-knob-includes-lms-support</link>
     </plugin>
