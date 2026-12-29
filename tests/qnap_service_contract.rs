@@ -93,7 +93,7 @@ fn qnap_service_keeps_credentials_private_and_stops_only_its_recorded_process() 
 }
 
 #[test]
-fn qnap_package_persists_and_loads_the_complete_hiphi_connector_configuration() {
+fn qnap_installer_keeps_the_hiphi_binding_private() {
     assert!(
         INSTALL.contains("touch \"${QPKG_ROOT}/config/hiphi.env\""),
         "the package must create a stable connector configuration file"
@@ -105,32 +105,6 @@ fn qnap_package_persists_and_loads_the_complete_hiphi_connector_configuration() 
     assert!(
         INSTALL.contains("[ -L \"${QPKG_ROOT}/config/hiphi.env\" ]"),
         "install must not chmod through a connector-config symlink"
-    );
-    for setting in [
-        "UHC_HIPHI_RELAY_URL",
-        "UHC_HIPHI_INSTALLATION_ID",
-        "UHC_HIPHI_SESSION_ISSUER_KEYS",
-        "UHC_HIPHI_COMMAND_ISSUER_KEYS",
-    ] {
-        assert!(
-            SERVICE.contains(setting),
-            "the service wrapper must load {setting} before starting UHC"
-        );
-    }
-    assert!(
-        !SERVICE.contains(". \"$HIPHI_ENV_FILE\"")
-            && !SERVICE.contains("source \"$HIPHI_ENV_FILE\""),
-        "the privileged service wrapper must parse known keys rather than execute the config file as shell"
-    );
-    let symlink_check = SERVICE
-        .find("[ -L \"$HIPHI_ENV_FILE\" ]")
-        .expect("service rejects connector-config symlinks");
-    let missing_check = SERVICE
-        .find("[ -e \"$HIPHI_ENV_FILE\" ] || return 0")
-        .expect("service permits a fresh unpaired install");
-    assert!(
-        symlink_check < missing_check,
-        "a dangling config symlink must not bypass the safety check"
     );
 }
 

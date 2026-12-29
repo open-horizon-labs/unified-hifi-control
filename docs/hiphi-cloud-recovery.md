@@ -38,8 +38,13 @@ Local players, settings, installation key, replay protection and usage limits
 stay intact. Follow the setup steps in Settings with a fresh enrollment file.
 Once the new bridge is online, pair your watch to it again.
 
-If the service supplies Cloud settings through environment variables, change
-them in the service configuration and restart UHC instead.
+On QNAP, a pairing created in Settings stays resettable after restarting or
+upgrading UHC. If an older package reports that the service manages this
+pairing, update UHC in place through App Center, reload Settings, and try
+**Reset Cloud pairing…** again. Do not uninstall UHC or delete its config folder.
+
+If an administrator explicitly supplies Cloud settings through environment
+variables, change them in the service configuration and restart UHC instead.
 
 ## Local API
 

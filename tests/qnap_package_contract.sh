@@ -48,12 +48,51 @@ assert_contains "${QNAP_DIR}/shared/install.sh" 'touch .*QPKG_ROOT.*/config/hiph
     "QNAP install must create the persistent HiPhi connector environment"
 assert_contains "${QNAP_DIR}/shared/install.sh" 'chmod 600 .*QPKG_ROOT.*/config/hiphi.env' \
     "QNAP HiPhi connector environment must be owner-only"
-assert_contains "${QNAP_DIR}/shared/unified-hifi-control.sh" 'HIPHI_ENV_FILE=.*UHC_CONFIG_DIR.*/hiphi.env' \
-    "QNAP service must load persistent HiPhi connector settings"
-assert_contains "${QNAP_DIR}/shared/unified-hifi-control.sh" 'UHC_HIPHI_SESSION_ISSUER_KEYS' \
-    "QNAP service must load the dedicated session verifier ring"
-assert_contains "${QNAP_DIR}/shared/unified-hifi-control.sh" 'UHC_HIPHI_COMMAND_ISSUER_KEYS' \
-    "QNAP service must load the dedicated command verifier ring"
+
+# Reproduce an upgrade with an existing Settings pairing. Run the actual
+# launcher with a temporary package root instead of the NAS package database.
+check_pairing_source() (
+    set -e
+    root=$(mktemp -d)
+    trap 'rm -rf "$root"' EXIT
+    mkdir "$root/config"
+    cat > "$root/config/hiphi.env" <<'EOF'
+UHC_HIPHI_RELAY_URL=wss://cloud.invalid/relay
+UHC_HIPHI_INSTALLATION_ID=11111111-1111-4111-8111-111111111111
+UHC_HIPHI_SESSION_ISSUER_KEYS=session-ring
+UHC_HIPHI_COMMAND_ISSUER_KEYS=command-ring
+EOF
+    chmod 600 "$root/config/hiphi.env"
+    cat > "$root/getcfg" <<'EOF'
+#!/bin/sh
+case "$2" in
+    Install_Path) echo "$PWD" ;;
+    Enable) echo TRUE ;;
+    *) exit 1 ;;
+esac
+EOF
+    cat > "$root/unified-hifi-control" <<'EOF'
+#!/bin/sh
+test -r "$UHC_CONFIG_DIR/hiphi.env" || exit 1
+printf '%s\n' "${UHC_HIPHI_RELAY_URL-unset}" > "$QPKG_ROOT/source"
+EOF
+    chmod +x "$root/getcfg" "$root/unified-hifi-control"
+    cd "$root"
+    # Wait for the launcher’s background child before inspecting its result.
+    sed 's|/sbin/getcfg|./getcfg|g' "$QNAP_DIR/shared/unified-hifi-control.sh" > service.sh
+    env -i PATH="$PATH" sh -c 'trap "wait" EXIT; . ./service.sh' sh start
+    test "$(cat source)" = unset
+    rm source
+    env -i PATH="$PATH" UHC_HIPHI_RELAY_URL=wss://admin.invalid/relay \
+        sh -c 'trap "wait" EXIT; . ./service.sh' sh start
+    test "$(cat source)" = wss://admin.invalid/relay
+)
+# Run outside a conditional so that errexit applies inside the isolated fixture.
+check_pairing_source
+pairing_status=$?
+if (( pairing_status != 0 )); then
+    fail "Settings pairing must remain resettable after QNAP restart; only administrator settings belong in the process environment"
+fi
 
 for script in "${QNAP_DIR}/shared"/*.sh; do
     [[ -f "$script" ]] || continue
