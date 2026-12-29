@@ -209,13 +209,15 @@ pub(super) fn validate(target: ZoneTarget, action: &str, args: &Value) -> Result
         }
         match key.as_str() {
             "genres" | "labels" | "formats" => {
-                let names = value.as_array().expect("typed string list");
-                if !(1..=100).contains(&names.len())
-                    || names.iter().any(|name| {
-                        let s = name.as_str().expect("typed string");
-                        s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control)
-                    })
-                {
+                let valid_name = |s: &str| {
+                    !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+                };
+                if !value.as_array().is_some_and(|names| {
+                    (1..=100).contains(&names.len())
+                        && names
+                            .iter()
+                            .all(|name| name.as_str().is_some_and(valid_name))
+                }) {
                     return Err(invalid(
                         "Supply 1–100 nonempty names of at most 256 bytes per list.",
                     ));
