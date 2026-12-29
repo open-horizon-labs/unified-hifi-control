@@ -77,27 +77,41 @@ use serde_json::json;
 /// Control playback across the shared adapters, including direct HQPlayer zones.
 #[mcp_tool(
     name = "hifi_control",
-    description = "Read native zone state and playback settings (status), or control transport and volume. Linked zones adjust device volume."
+    description = "Read status or control playback. Linked zones adjust device volume."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct HifiControlTool {
     /// Zone ID from hifi_zones.
     pub zone_id: String,
-    /// play, pause, playpause (alias play_pause), next, previous (alias prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon and LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. HQPlayer also: stop, mute.
+    /// play, pause, playpause (play_pause), next, previous (prev), repeat_off, repeat_context, repeat_track, shuffle_on, shuffle_off, volume_set, volume_up, volume_down, seek. Roon/LMS: status, stop, set_repeat, set_shuffle. Roon: set_auto_radio. Direct Roon/LMS: sleep_timer, set_sleep_timer, crossfade, set_crossfade. HQPlayer: stop, mute.
     pub action: String,
     /// Seek: finite, non-negative seconds (legacy form; omit when using seconds). Volume_set: required; provider scale (0-100 or HQPlayer dB); linked devices use dB. Up/down default: 5, or linked-device step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
-    /// Seek: absolute whole seconds from the track start. Supply either seconds or value.
+    /// Seek: whole seconds from track start instead of value. set_crossfade: whole seconds up to playback_settings.crossfade.max_seconds; 0 disables.
     #[json_schema(minimum = 0, maximum = 4294967295)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<u32>,
+    /// Required for set_sleep_timer: 1–720 whole minutes to start or restart, 0 to cancel.
+    #[json_schema(minimum = 0, maximum = 720)]
+    #[serde(
+        default,
+        deserialize_with = "sleep_minutes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub minutes: Option<u16>,
     /// Required for set_repeat: off, all (repeat queue), or one (repeat current track).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Required for set_shuffle and set_auto_radio: true to turn on, false to turn off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+}
+
+// Name the field in the SDK's parse error so the refusal points at minutes.
+fn sleep_minutes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    Option::<u16>::deserialize(d)
+        .map_err(|_| serde::de::Error::custom("minutes must be a whole number from 0 to 720"))
 }
 
 /// Default step for `volume_up` / `volume_down` when no value is supplied.
@@ -119,6 +133,12 @@ pub async fn handle_control(
         return result;
     }
     let target = ZoneTarget::classify(&args.zone_id);
+    if matches!(
+        args.action.as_str(),
+        "sleep_timer" | "set_sleep_timer" | "crossfade" | "set_crossfade"
+    ) {
+        return playback_setting(state, target, &args).await;
+    }
     if args.action == "seek" && args.seconds.is_some() && args.value.is_some() {
         return Envelope::write("hifi_control", "seek")
             .param("zone_id", args.zone_id.as_str())
@@ -352,6 +372,93 @@ pub async fn handle_control(
             }
         }
         Err(e) => env.failed(format!("Control error: {}", e)),
+    }
+}
+
+/// These settings belong to the player, never a bridge-side scheduler. Roon
+/// needs the direct session even when its extension owns ordinary transport.
+async fn playback_setting(
+    state: &AppState,
+    target: ZoneTarget,
+    args: &HifiControlTool,
+) -> Result<CallToolResult, CallToolError> {
+    let action = args.action.as_str();
+    let zone = args.zone_id.as_str();
+    let envelope = || async {
+        let env = if action.starts_with("set_") {
+            Envelope::write("hifi_control", action)
+        } else {
+            Envelope::read("hifi_control", action)
+        };
+        env.param("zone_id", zone)
+            .param("action", action)
+            .scope(Scope::for_zone(state, zone, target.provider()).await)
+    };
+    let invalid = |key, detail: &str| Refusal::invalid_parameter(key, &[], detail);
+    let mut params = match action {
+        "set_sleep_timer" => {
+            let Some(minutes @ 0..=720) = args.minutes else {
+                let detail =
+                    "Pass 1–720 whole minutes to start or restart the timer, or 0 to cancel.";
+                return envelope().await.refused(detail, invalid("minutes", detail));
+            };
+            json!({"minutes":minutes})
+        }
+        "set_crossfade" => {
+            let Some(seconds) = args
+                .seconds
+                .filter(|s| target != ZoneTarget::Roon || *s <= 30)
+            else {
+                let detail = "Pass whole seconds up to the room's max_seconds (30 on Roon), or 0 to disable.";
+                return envelope().await.refused(detail, invalid("seconds", detail));
+            };
+            json!({"seconds":seconds})
+        }
+        _ => json!({}),
+    };
+    if target == ZoneTarget::Roon {
+        return crate::music_actions::native(state, "hifi_control", action, zone, action, params)
+            .await;
+    }
+    let env = envelope()
+        .await
+        .param_opt("seconds", params["seconds"].as_u64())
+        .param_opt("minutes", params["minutes"].as_u64());
+    let unavailable = |detail: &str| Refusal::ProviderLimitation {
+        operation: action.into(),
+        alternatives: vec!["hifi_capabilities".into()],
+        detail: detail.into(),
+    };
+    if target != ZoneTarget::Lms {
+        let detail = "Playback settings require a direct Roon or LMS zone.";
+        return env.refused(detail, unavailable(detail));
+    }
+    if state.aggregator.get_zone(zone).await.is_none() {
+        let detail = "Unknown LMS zone; call hifi_zones.";
+        return env.refused(
+            detail,
+            Refusal::UnknownTarget {
+                parameter: "zone_id",
+                discover_with: "hifi_zones",
+                detail: detail.into(),
+            },
+        );
+    }
+    params["zone_id"] = json!(zone);
+    match state
+        .adapter_registry
+        .library_content("lms", action, &params)
+        .await
+    {
+        Ok(data) => Ok(env.json_result(&data)),
+        Err(e) => match e.downcast_ref::<crate::adapters::lms::CrossfadeLimit>() {
+            Some(limit) if limit.0 == 0 => {
+                let detail = "Crossfade is unavailable on this player or sync group.";
+                env.refused(detail, unavailable(detail))
+            }
+            Some(_) => env.refused(&e, invalid("seconds", &e.to_string())),
+            None => env.failed(format!("Control error: {e}")),
+        },
     }
 }
 

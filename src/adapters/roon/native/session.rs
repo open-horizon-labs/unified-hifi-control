@@ -133,7 +133,7 @@ impl Session {
     pub(super) async fn settle_until(
         &mut self,
         ms: u64,
-        done: impl Fn(&Graph) -> bool,
+        mut done: impl FnMut(&Graph) -> bool,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_millis(ms);
         while !done(&self.graph) && Instant::now() < deadline && self.pump(deadline).await? {}

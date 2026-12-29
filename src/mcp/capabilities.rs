@@ -843,6 +843,30 @@ pub struct McpCapabilityZone {
     /// Live extensions to the provider baseline, keyed by public tool.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub music_actions: crate::music_actions::domains::MusicActions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_settings: Option<PlaybackSettings>,
+    #[serde(flatten)]
+    pub library_options: Option<&'static crate::music_actions::discovery::LibraryOptions>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaybackSettings {
+    pub sleep_timer: SleepTimerSupport,
+    pub crossfade: CrossfadeSupport,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SleepTimerSupport {
+    pub read: bool,
+    pub write: bool,
+    pub max_minutes: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CrossfadeSupport {
+    pub read: bool,
+    pub write: bool,
+    pub max_seconds: u32,
 }
 
 /// A linked device as `hifi_capabilities` reports it.

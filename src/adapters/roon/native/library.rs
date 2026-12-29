@@ -155,7 +155,18 @@ impl Action {
                 prefix,
             } => query::focus(s, profile, query, query::Info::Labels(prefix)).await,
             Formats { profile, query } => {
-                query::focus(s, profile, query, query::Info::Formats).await
+                query::focus(
+                    s,
+                    profile,
+                    query,
+                    query::Info::Formats(&[
+                        "FileFormat",
+                        "SampleRate",
+                        "BitsPerSample",
+                        "ChannelLayout",
+                    ]),
+                )
+                .await
             }
             AlbumEditInfo { albums, languages } => details::album_edits(s, albums, languages).await,
             TrackEditInfo { album } => details::track_edits(s, *album).await,

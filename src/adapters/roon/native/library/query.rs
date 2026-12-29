@@ -22,8 +22,9 @@ pub struct Tracks {
     pub album: Option<String>,
     pub album_artist: Option<String>,
     pub title: Option<String>,
-    pub history: Option<History>,
-    pub play_count: Option<(u32, u32)>,
+    pub history: Vec<History>,
+    pub play_count_min: Option<u32>,
+    pub play_count_max: Option<u32>,
     pub include_hidden: bool,
 }
 
@@ -33,7 +34,7 @@ pub enum AlbumOrder {
     Added,
     Year,
     Title,
-    Random(i32),
+    Random,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Direction {
@@ -48,7 +49,7 @@ pub enum PerformerRole {
     Composer,
 }
 
-/// Format values come from the Core's histogram (not a hardcoded codec table).
+/// Exact Focus values. Minimum rates and depths are expanded from the Core's histogram.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Format {
     FileFormats(Vec<u32>),
@@ -63,6 +64,9 @@ pub enum AlbumFilter {
     Locations(Vec<Handle>),
     Performers(PerformerRole, Vec<Handle>),
     Genres { exclude: bool, genres: Vec<Handle> },
+    GenreNames(Vec<String>),
+    SampleRateMin(u32),
+    BitDepthMin(u32),
     Labels { exclude: bool, labels: Vec<String> },
     Types { exclude: bool, types: Vec<u32> },
     Formats { exclude: bool, formats: Format },
@@ -112,6 +116,19 @@ pub(super) async fn tracks(
     page.check()?;
     let (_, pid) = s.profile(profile)?;
     let library = s.root("Library")?;
+    let criteria = s.inline(Schema::TrackQueryCriteria, &track_fields(query)?)?;
+    s.page(
+        library,
+        Method::TrackQuery,
+        &pid,
+        criteria,
+        page.offset,
+        page.limit,
+    )
+    .await
+}
+
+fn track_fields(query: &Tracks) -> Result<Fields> {
     let mut fields = base(query.include_hidden);
     if let Some(src) = query.source {
         let key = match src {
@@ -121,12 +138,16 @@ pub(super) async fn tracks(
         };
         fields.push((key, Writer::new().bool(true).finish()));
     }
-    if let Some(h) = query.history {
+    for &h in &query.history {
         fields.push(history(h)?);
     }
-    if let Some((min, max)) = query.play_count {
+    if let (Some(min), Some(max)) = (query.play_count_min, query.play_count_max) {
         ensure!(min <= max, "invalid play count range");
+    }
+    if let Some(min) = query.play_count_min {
         fields.push(("MinPlayCount", optional(min)?));
+    }
+    if let Some(max) = query.play_count_max {
         fields.push(("MaxPlayCount", optional(max)?));
     }
     for (key, value) in [
@@ -139,16 +160,7 @@ pub(super) async fn tracks(
             fields.push((key, Writer::new().string(value).finish()));
         }
     }
-    let criteria = s.inline(Schema::TrackQueryCriteria, &fields)?;
-    s.page(
-        library,
-        Method::TrackQuery,
-        &pid,
-        criteria,
-        page.offset,
-        page.limit,
-    )
-    .await
+    Ok(fields)
 }
 
 fn refs(s: &Session, values: &[Handle], kind: &str) -> Result<Vec<u8>> {
@@ -202,9 +214,94 @@ fn facet(formats: &Format, exclude: bool) -> Result<(&'static str, Vec<u8>)> {
     })
 }
 
-fn criteria(s: &mut Session, query: &Albums) -> Result<Vec<u8>> {
+fn genre_ids(graph: &Graph, names: &[String]) -> Result<Vec<u64>> {
+    ensure!((1..=100).contains(&names.len()), "invalid number of genres");
+    // Scan the session graph once, not once per alternative. Zero is the
+    // protocol's null object reference, never a loaded object.
+    let mut ids = vec![0; names.len()];
+    for genre in graph.of_type("GenreLite").filter(|g| g.loaded) {
+        let Some(display) = genre.field("Name").as_str() else {
+            continue;
+        };
+        for (name, id) in names.iter().zip(&mut ids) {
+            if display.eq_ignore_ascii_case(name) {
+                ensure!(*id == 0, "ambiguous Roon genre: {name}");
+                *id = genre.oid;
+            }
+        }
+    }
+    for (name, id) in names.iter().zip(&ids) {
+        ensure!(*id != 0, "unknown Roon genre: {name}");
+    }
+    Ok(ids)
+}
+
+fn at_least(bins: &Value, min: u32) -> Result<Vec<u32>> {
+    let mut values = Vec::new();
+    for bin in bins.as_array().context("missing format histogram")? {
+        let value = u32::try_from(bin["value"].as_u64().context("invalid format histogram")?)?;
+        if value >= min {
+            values.push(value);
+        }
+    }
+    Ok(values)
+}
+
+fn order_fields(order: AlbumOrder, dir: Direction, epoch: u64) -> Fields {
+    let n = match order {
+        AlbumOrder::Artist => 0,
+        AlbumOrder::Added => 1,
+        AlbumOrder::Year => 2,
+        AlbumOrder::Title => 4,
+        AlbumOrder::Random => 7,
+    };
+    let mut sort = vec![
+        ("Ordering", Writer::new().int(n).finish()),
+        (
+            "Direction",
+            Writer::new()
+                .int(if dir == Direction::Ascending { 1 } else { 2 })
+                .finish(),
+        ),
+    ];
+    if order == AlbumOrder::Random {
+        // A new virtual query is opened for every page; the session owns the seed.
+        let seed = (epoch % i32::MAX as u64) as i32 + 1;
+        sort.push(("RandomSeed", Writer::new().int(seed).finish()));
+    }
+    sort
+}
+
+// None means no observed bin can satisfy a threshold. Never send an empty
+// Require* list: to the Core that would mean "no filter".
+async fn criteria(s: &mut Session, profile: &str, query: &Albums) -> Result<Option<Vec<u8>>> {
     ensure!(query.filters.len() <= 32, "too many album filters");
     let mut fields = base(query.include_hidden);
+    let mut histograms = Vec::new();
+    let mut resolved_genres = Ok(Vec::new());
+    for filter in &query.filters {
+        match filter {
+            AlbumFilter::GenreNames(names) => {
+                load_genres(s, query.include_hidden).await?;
+                // GenreLite objects can arrive separately from ToplevelGenres.
+                s.settle_until(500, |g| {
+                    resolved_genres = genre_ids(g, names);
+                    resolved_genres.is_ok()
+                })
+                .await?;
+            }
+            AlbumFilter::SampleRateMin(_) => histograms.push("SampleRate"),
+            AlbumFilter::BitDepthMin(_) => histograms.push("BitsPerSample"),
+            _ => {}
+        }
+    }
+    let resolved_genres = resolved_genres?;
+    let bins = if histograms.is_empty() {
+        Value::Null
+    } else {
+        let all = s.inline(Schema::AlbumQueryCriteria, &fields)?;
+        query_info(s, profile, all, Info::Formats(&histograms)).await?
+    };
     for filter in &query.filters {
         let f = match filter {
             AlbumFilter::Text(v) => {
@@ -220,6 +317,25 @@ fn criteria(s: &mut Session, query: &Albums) -> Result<Vec<u8>> {
                     PerformerRole::Composer => "RequireComposers",
                 };
                 (key, refs(s, v, "PerformerLite")?)
+            }
+            AlbumFilter::GenreNames(_) => {
+                fields.push(("GenresMode", Writer::new().int(1).finish()));
+                (
+                    "RequireGenreObjects",
+                    Writer::new().refs(&resolved_genres).finish(),
+                )
+            }
+            AlbumFilter::SampleRateMin(min) | AlbumFilter::BitDepthMin(min) => {
+                let (name, key) = if matches!(filter, AlbumFilter::SampleRateMin(_)) {
+                    ("SampleRate", "RequireSampleRates")
+                } else {
+                    ("BitsPerSample", "RequireBitsPerSample")
+                };
+                let values = at_least(&bins[name], *min)?;
+                if values.is_empty() {
+                    return Ok(None);
+                }
+                (key, numbers(&values, false)?)
             }
             AlbumFilter::Genres { exclude, genres } => {
                 if !exclude {
@@ -276,29 +392,10 @@ fn criteria(s: &mut Session, query: &Albums) -> Result<Vec<u8>> {
         fields.push(f);
     }
     if let Some((order, dir)) = query.order {
-        let n = match order {
-            AlbumOrder::Artist => 0,
-            AlbumOrder::Added => 1,
-            AlbumOrder::Year => 2,
-            AlbumOrder::Title => 4,
-            AlbumOrder::Random(_) => 7,
-        };
-        let mut sort = vec![
-            ("Ordering", Writer::new().int(n).finish()),
-            (
-                "Direction",
-                Writer::new()
-                    .int(if dir == Direction::Ascending { 1 } else { 2 })
-                    .finish(),
-            ),
-        ];
-        if let AlbumOrder::Random(seed) = order {
-            ensure!(seed > 0, "invalid random seed");
-            sort.push(("RandomSeed", Writer::new().int(seed).finish()));
-        }
+        let sort = order_fields(order, dir, s.epoch);
         fields.push(("Ordering", s.inline(Schema::AlbumQueryOrdering, &sort)?));
     }
-    s.inline(Schema::AlbumQueryCriteria, &fields)
+    Ok(Some(s.inline(Schema::AlbumQueryCriteria, &fields)?))
 }
 
 pub(super) async fn albums(
@@ -310,7 +407,9 @@ pub(super) async fn albums(
     page.check()?;
     let (_, pid) = s.profile(profile)?;
     let library = s.root("Library")?;
-    let criteria = criteria(s, query)?;
+    let Some(criteria) = criteria(s, profile, query).await? else {
+        return Ok(json!({"items":[], "offset":page.offset, "total":0}));
+    };
     s.page(
         library,
         Method::AlbumQuery,
@@ -400,7 +499,7 @@ pub(super) fn locations(s: &Session) -> Result<Value> {
     Ok(Value::Array(items))
 }
 
-pub(super) async fn genres(s: &mut Session, hidden: bool) -> Result<Value> {
+async fn load_genres(s: &mut Session, hidden: bool) -> Result<Value> {
     let library = s.root("Library")?;
     let args = if hidden {
         s.inline(
@@ -413,6 +512,11 @@ pub(super) async fn genres(s: &mut Session, hidden: bool) -> Result<Value> {
     let payload = s.call(library, Method::ToplevelGenres, args).await?;
     let root = read_object(&s.graph, &payload)?;
     load(s, &root).await?;
+    Ok(root)
+}
+
+pub(super) async fn genres(s: &mut Session, hidden: bool) -> Result<Value> {
+    let root = load_genres(s, hidden).await?;
     s.view(&root, 4)
 }
 
@@ -434,7 +538,7 @@ pub(super) async fn tags(s: &mut Session, profile: &str) -> Result<Value> {
 pub(super) enum Info<'a> {
     All,
     Labels(&'a str),
-    Formats,
+    Formats(&'a [&'a str]),
 }
 
 async fn histogram(s: &mut Session, rows: Vec<Value>, name: &str) -> Result<Value> {
@@ -480,12 +584,21 @@ pub(super) async fn focus(
             text(prefix)?;
         }
     }
+    let criteria = criteria(s, profile, query)
+        .await?
+        .context("no matching format bins")?;
+    query_info(s, profile, criteria, info).await
+}
+
+async fn query_info(
+    s: &mut Session,
+    profile: &str,
+    criteria: Vec<u8>,
+    info: Info<'_>,
+) -> Result<Value> {
     let (_, pid) = s.profile(profile)?;
     let library = s.root("Library")?;
-    let args = Writer::new()
-        .sooid(&pid)
-        .bytes(&criteria(s, query)?)
-        .finish();
+    let args = Writer::new().sooid(&pid).bytes(&criteria).finish();
     let payload = s.call(library, Method::AlbumQueryInfo, args).await?;
     let id = oid(&read_object(&s.graph, &payload)?).context("expected album query info")?;
     let root = reference(id);
@@ -508,8 +621,8 @@ pub(super) async fn focus(
                     .await?;
                 out["labels"] = histogram(s, rows, "Labels").await?;
             }
-            Info::Formats => {
-                for name in ["FileFormat", "SampleRate", "BitsPerSample", "ChannelLayout"] {
+            Info::Formats(names) => {
+                for &name in names {
                     ensure!(
                         !field(&s.graph, &root, name).is_null(),
                         "missing format histogram"
@@ -530,6 +643,75 @@ pub(super) async fn focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn track_fields_keep_zero_upper_bound_and_independent_history_predicates() {
+        let fields = track_fields(&Tracks {
+            source: Some(Source::Local),
+            history: vec![
+                History::PlayedWithin(90),
+                History::NotPlayedWithin(7),
+                History::ImportedWithin(30),
+            ],
+            play_count_max: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(fields.contains(&("RequireIsLocal", vec![1])));
+        assert!(fields.contains(&("RequirePlayedInLastNDays", optional(90).unwrap())));
+        assert!(fields.contains(&("ExcludePlayedInLastNDays", optional(7).unwrap())));
+        assert!(fields.contains(&("RequireImportedInLastNDays", optional(30).unwrap())));
+        assert!(fields.contains(&("MaxPlayCount", vec![1, 0])));
+        assert!(!fields.iter().any(|(key, _)| *key == "MinPlayCount"));
+    }
+
+    #[test]
+    fn genre_names_require_unique_loaded_native_objects_for_every_alternative() {
+        use crate::adapters::roon::native::Object;
+        let mut graph = Graph::default();
+        for (oid, kind, name, loaded) in [
+            (2, "GenreLite", "Jazz", true),
+            (3, "GenreLite", "Soul", true),
+            (4, "GenreLite", "Jazz", false),
+            (5, "PerformerLite", "Jazz", true),
+        ] {
+            graph.objects.insert(
+                oid,
+                Object {
+                    oid,
+                    kind: kind.into(),
+                    loaded,
+                    type_id: 1,
+                    fields: json!({"Name":name}).as_object().unwrap().clone(),
+                },
+            );
+        }
+        assert_eq!(
+            genre_ids(&graph, &["jazz".into(), "Soul".into()]).unwrap(),
+            [2, 3]
+        );
+        assert!(genre_ids(&graph, &["Jazz".into(), "Rock".into()]).is_err());
+        graph.objects.get_mut(&4).unwrap().loaded = true;
+        assert!(genre_ids(&graph, &["Jazz".into()]).is_err());
+    }
+
+    #[test]
+    fn minimum_selects_real_histogram_values_or_an_empty_page_not_an_open_query() {
+        let bins = json!([{"value":44100},{"value":88200},{"value":176400}]);
+        assert_eq!(at_least(&bins, 88200).unwrap(), [88200, 176400]);
+        assert!(at_least(&bins, 192000).unwrap().is_empty());
+        assert!(at_least(&Value::Null, 1).is_err());
+    }
+
+    #[test]
+    fn random_order_uses_one_positive_seed_per_session() {
+        let sort = |epoch| order_fields(AlbumOrder::Random, Direction::Ascending, epoch);
+        assert!(sort(9).contains(&("RandomSeed", vec![10])));
+        assert_ne!(sort(9), sort(10));
+        assert!(sort(u64::MAX)
+            .iter()
+            .any(|(key, bytes)| *key == "RandomSeed" && bytes != &[0]));
+    }
+
     #[test]
     fn windows_are_nullable_and_rates_are_length_prefixed() {
         assert_eq!(history(History::NotPlayedWithin(30)).unwrap().1, [1, 30]);

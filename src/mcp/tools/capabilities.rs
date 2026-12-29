@@ -25,10 +25,13 @@
 
 use crate::api::AppState;
 use crate::mcp::capabilities::{
-    provider_capabilities, McpCapabilityReport, McpCapabilityZone, McpProviderCapabilities,
+    provider_capabilities, CrossfadeSupport, McpCapabilityReport, McpCapabilityZone,
+    McpProviderCapabilities, PlaybackSettings, SleepTimerSupport,
 };
 use crate::mcp::envelope::{Envelope, Scope};
 use crate::mcp::routing::{unplaceable_zone_refusal, unplaceable_zone_text, ZoneTarget};
+use crate::music_actions::domains::{extensions, MusicActions};
+use futures::{stream, StreamExt};
 use rust_mcp_sdk::{
     macros::{mcp_tool, JsonSchema},
     schema::{schema_utils::CallToolError, CallToolResult},
@@ -38,7 +41,7 @@ use serde::{Deserialize, Serialize};
 /// Discover what each zone's provider can and cannot do
 #[mcp_tool(
     name = "hifi_capabilities",
-    description = "Provider baseline plus per-zone music_actions (live extensions take precedence) and has_volume_control.",
+    description = "Provider baseline and per-zone music_actions, playback_settings, library_filters, library_sorts and has_volume_control.",
     read_only_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -85,23 +88,73 @@ async fn one_zone(
 
     let zone = state.aggregator.get_zone(zone_id).await;
     let has_volume_control = state.aggregator.has_volume_control(zone_id).await;
+    let (mut music_actions, library_options) = if zone.is_some() {
+        extensions(state, zone_id).await
+    } else {
+        Default::default()
+    };
+    let playback_settings = playback_settings(state, zone_id, &mut music_actions).await;
     let report = McpCapabilityReport {
         zones: vec![McpCapabilityZone {
             zone_id: zone_id.to_string(),
             zone_name: zone.as_ref().map(|z| z.zone_name.clone()),
             provider: target.provider(),
             has_volume_control,
-            music_actions: if zone.is_some() {
-                crate::music_actions::domains::extensions(state, zone_id).await
-            } else {
-                Default::default()
-            },
+            playback_settings,
+            library_options,
+            music_actions,
             linked_device: crate::mcp::capabilities::McpLinkedDevice::for_zone(state, zone_id)
                 .await,
         }],
         providers: vec![provider_capabilities(target)],
     };
     Ok(env.json_result(&report))
+}
+
+/// Server-wide plugin discovery can be shared, but a different player or
+/// sync group can have a different transition limit on the very same server.
+async fn playback_settings(
+    state: &AppState,
+    zone: &str,
+    actions: &mut MusicActions,
+) -> Option<PlaybackSettings> {
+    let controls = actions.get_mut("hifi_control")?;
+    if !controls.contains(&"sleep_timer") {
+        return None;
+    }
+    let max_seconds = if zone.starts_with("lms:") {
+        let params = serde_json::json!({"zone_id":zone});
+        let limit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state
+                .adapter_registry
+                .library_content("lms", "playback_settings_probe", &params),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|data| data["max_seconds"].as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+        if limit > 0 {
+            controls.extend(["crossfade", "set_crossfade"]);
+        }
+        limit
+    } else {
+        30
+    };
+    Some(PlaybackSettings {
+        sleep_timer: SleepTimerSupport {
+            read: true,
+            write: controls.contains(&"set_sleep_timer"),
+            max_minutes: 720,
+        },
+        crossfade: CrossfadeSupport {
+            read: controls.contains(&"crossfade"),
+            write: controls.contains(&"set_crossfade"),
+            max_seconds,
+        },
+    })
 }
 
 /// The report for everything.
@@ -113,29 +166,40 @@ async fn every_zone(state: &AppState, env: Envelope) -> CallToolResult {
     // Same visibility policy as `hifi_zones`. This report is how a client discovers what it can do
     // with each zone, so listing a hidden zone here would put it back in front of the assistant
     // that `hifi_zones` just withheld it from.
-    let mut zones = Vec::new();
-    // One server, potentially many rooms. Discover plugins just once per report.
-    let lms_actions = tokio::sync::OnceCell::new();
-    for zone in crate::zone_list::visible_zones(state).await {
-        let extensions = || crate::music_actions::domains::extensions(state, &zone.zone_id);
-        let music_actions = if zone.zone_id.starts_with("lms:") {
-            lms_actions.get_or_init(extensions).await.clone()
-        } else {
-            extensions().await
-        };
-        zones.push(McpCapabilityZone {
-            provider: ZoneTarget::classify(&zone.zone_id).provider(),
-            has_volume_control: state.aggregator.has_volume_control(&zone.zone_id).await,
-            linked_device: crate::mcp::capabilities::McpLinkedDevice::for_zone(
-                state,
-                &zone.zone_id,
-            )
-            .await,
-            music_actions,
-            zone_id: zone.zone_id,
-            zone_name: Some(zone.zone_name),
-        });
-    }
+    // Discover server plugins once; bound concurrent per-player probes and
+    // preserve the visible zone order.
+    let lms_actions = &tokio::sync::OnceCell::new();
+    let zones = stream::iter(crate::zone_list::visible_zones(state).await)
+        .map(|zone| async move {
+            let target = ZoneTarget::classify(&zone.zone_id);
+            let (mut music_actions, library_options) = if target == ZoneTarget::Lms {
+                lms_actions
+                    .get_or_init(|| extensions(state, &zone.zone_id))
+                    .await
+                    .clone()
+            } else {
+                extensions(state, &zone.zone_id).await
+            };
+            let playback_settings =
+                playback_settings(state, &zone.zone_id, &mut music_actions).await;
+            McpCapabilityZone {
+                provider: target.provider(),
+                playback_settings,
+                library_options,
+                has_volume_control: state.aggregator.has_volume_control(&zone.zone_id).await,
+                linked_device: crate::mcp::capabilities::McpLinkedDevice::for_zone(
+                    state,
+                    &zone.zone_id,
+                )
+                .await,
+                music_actions,
+                zone_id: zone.zone_id,
+                zone_name: Some(zone.zone_name),
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
 
     let providers: Vec<McpProviderCapabilities> = ZoneTarget::PROVIDERS
         .iter()

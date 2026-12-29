@@ -110,6 +110,31 @@ async fn direct_requires_current_consent_and_yields_to_the_extension() {
         dispatch(&engine, Request::RefreshRoon).await.unwrap(),
         "authorizing"
     );
+    // This pinned engine opted into direct writes. Crossfade has no success
+    // callback; require the independent peer's zone delta before reporting it.
+    for seconds in [30, 5, 0] {
+        let settings = json!({"crossfade":{"on":seconds != 0,"seconds":seconds}});
+        for action in ["set_crossfade", "crossfade"] {
+            let mut args = json!({"zone_id":"roon:af","action":action});
+            if action == "set_crossfade" {
+                args["seconds"] = json!(seconds);
+            }
+            let result = engine
+                .call_tool(
+                    "hifi_control".into(),
+                    Some(args.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            let env = &result["structuredContent"];
+            assert_eq!(env["data"]["crossfade"], settings["crossfade"], "{result}");
+            if action == "set_crossfade" {
+                assert_eq!(env["data"]["status"], "confirmed");
+            } else {
+                assert_eq!(env["outcome"], "ok");
+            }
+        }
+    }
     let pause = json!({"op":"control", "room":"roon:af", "action":"pause"});
     companion_request(&engine, pause.clone()).await.unwrap();
     observe(&engine, "rooms", |v| v[0]["state"] == "paused").await;

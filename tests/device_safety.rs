@@ -513,6 +513,7 @@ async fn critical_ceiling_enforced_via_knob_and_mcp() {
         &h.state,
         HifiControlTool {
             seconds: None,
+            minutes: None,
             mode: None,
             enabled: None,
             zone_id: "roon:living".to_string(),
@@ -778,6 +779,7 @@ async fn hifi_control_volume_on_a_linked_zone_steps_by_the_device_step() {
         &h.state,
         HifiControlTool {
             seconds: None,
+            minutes: None,
             mode: None,
             enabled: None,
             zone_id: "roon:living".to_string(),

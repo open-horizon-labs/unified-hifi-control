@@ -1,5 +1,8 @@
 //! Public music vocabulary. The second name of each pair stays inside UHC.
-use super::{native, playlist, ready, FAMILIES};
+use super::{
+    discovery::{self, LibraryFilters},
+    native, playlist, ready, FAMILIES,
+};
 use crate::api::AppState;
 use rust_mcp_sdk::{
     macros::{mcp_tool, JsonSchema},
@@ -107,6 +110,10 @@ const EXTENSIONS: &[(&str, Routes)] = &[
             ("set_repeat", "set_repeat"),
             ("set_shuffle", "set_shuffle"),
             ("set_auto_radio", "set_auto_radio"),
+            ("sleep_timer", "sleep_timer"),
+            ("set_sleep_timer", "set_sleep_timer"),
+            ("crossfade", "crossfade"),
+            ("set_crossfade", "set_crossfade"),
         ],
     ),
     (
@@ -121,13 +128,19 @@ const EXTENSIONS: &[(&str, Routes)] = &[
     ),
 ];
 pub type MusicActions = BTreeMap<&'static str, Vec<&'static str>>;
+
+// A playback-only lease covers a timer, not persistent crossfade preferences.
+pub(super) fn temporary_write(tool: &str, op: &str) -> bool {
+    matches!(tool, "hifi_control" | "hifi_play_ref") && op != "set_crossfade"
+}
+
 fn actions(writes: bool, temporary: bool) -> MusicActions {
     let mut map = MusicActions::new();
     for &(tool, routes) in EXTENSIONS {
         for &(name, op) in routes {
-            // Transport is always available through the extension or a
-            // temporary playback session. Neither grants library edits.
-            let writable = writes || tool == "hifi_control" || temporary && tool == "hifi_play_ref";
+            let extension =
+                tool == "hifi_control" && !matches!(op, "set_sleep_timer" | "set_crossfade");
+            let writable = writes || extension || (temporary && temporary_write(tool, op));
             if FAMILIES
                 .iter()
                 .any(|f| f.read.contains(&op) || writable && f.write.contains(&op))
@@ -138,15 +151,23 @@ fn actions(writes: bool, temporary: bool) -> MusicActions {
     }
     map
 }
-pub(crate) async fn extensions(state: &AppState, zone: &str) -> MusicActions {
+pub(crate) async fn extensions(
+    state: &AppState,
+    zone: &str,
+) -> (MusicActions, Option<&'static discovery::LibraryOptions>) {
     if !zone.starts_with("lms:") {
         return ready(state, zone)
             .await
-            .map(|access| actions(access.writes, access.temporary))
+            .map(|access| {
+                (
+                    actions(access.writes, access.temporary),
+                    discovery::options(crate::mcp::routing::ZoneTarget::Roon),
+                )
+            })
             .unwrap_or_default();
     }
 
-    // Both facilities belong to the shared Lyrion server. A disabled plugin
+    // These facilities belong to the shared Lyrion server. A disabled plugin
     // or a slow server must not hide the player's independent transport.
     let params = json!({"zone_id": zone});
     let probe = |operation| {
@@ -157,8 +178,12 @@ pub(crate) async fn extensions(state: &AppState, zone: &str) -> MusicActions {
                 .library_content("lms", operation, &params),
         )
     };
-    let (favorites, saved) =
-        tokio::join!(probe("favorites_probe"), probe("saved_writes_available"));
+    let (favorites, saved, statistics) = tokio::join!(
+        probe("favorites_probe"),
+        probe("saved_writes_available"),
+        probe("statistics_available")
+    );
+    let statistics = matches!(statistics, Ok(Ok(Value::Bool(true))));
     let saved_writes = matches!(saved, Ok(Ok(ref data)) if data["writes_enabled"] == true);
     let mut map = MusicActions::new();
     for &(tool, routes) in EXTENSIONS {
@@ -166,7 +191,8 @@ pub(crate) async fn extensions(state: &AppState, zone: &str) -> MusicActions {
             let available = match tool {
                 "hifi_profiles" | "hifi_now_playing" | "hifi_queue" => true,
                 "hifi_favorites" => matches!(favorites, Ok(Ok(_))),
-                "hifi_control" => op != "set_auto_radio",
+                // The per-player probe adds crossfade after server-wide discovery.
+                "hifi_control" => !matches!(op, "set_auto_radio" | "crossfade" | "set_crossfade"),
                 "hifi_playlist" => {
                     playlist::lyrion::READ.contains(&op)
                         || saved_writes && playlist::lyrion::WRITE.contains(&op)
@@ -180,7 +206,7 @@ pub(crate) async fn extensions(state: &AppState, zone: &str) -> MusicActions {
         }
     }
     map.insert("hifi_play", vec!["play", "queue", "next", "insert"]);
-    map
+    (map, Some(discovery::lyrion(statistics)))
 }
 
 #[mcp_tool(
@@ -231,7 +257,7 @@ pub struct HifiArtistTool {
 }
 #[mcp_tool(
     name = "hifi_library",
-    description = "Browse a library or add an album. Supply profile_id except for genres."
+    description = "Browse or add albums. Roon needs profile_id except for genres. LMS statistics are server-wide."
 )]
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -253,6 +279,12 @@ pub struct HifiLibraryTool {
     pub album: Option<String>,
     /// Track album artist.
     pub album_artist: Option<String>,
+    /// Albums/tracks: AND between filters, OR within lists. Use hifi_capabilities for supported fields. Sample rates in Hz; favorite accepts true only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filters: Option<LibraryFilters>,
+    /// Albums/tracks: artist, title, year, added, random, play_count or last_played. Check library_sorts per room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
     /// First row, zero based.
     pub offset: Option<u32>,
     /// Page size.
@@ -372,6 +404,25 @@ async fn dispatch(
     op: &str,
     value: Value,
 ) -> Reply {
+    if tool == "hifi_library" {
+        use crate::mcp::{
+            envelope::{Envelope, Refusal, Scope},
+            routing::ZoneTarget,
+        };
+        let target = ZoneTarget::classify(zone);
+        if let Err(reason) = discovery::validate(target, action, &value) {
+            let message = match &reason {
+                Refusal::InvalidParameter { detail, .. }
+                | Refusal::ProviderLimitation { detail, .. } => detail.clone(),
+                _ => "Invalid library query".to_owned(),
+            };
+            return Envelope::read(tool, action)
+                .param("zone_id", zone)
+                .param("action", action)
+                .scope(Scope::for_zone(state, zone, target.provider()).await)
+                .refused(message, reason);
+        }
+    }
     if zone.starts_with("lms:") {
         match tool {
             "hifi_album" | "hifi_artist" | "hifi_library" => {
@@ -439,7 +490,9 @@ mod tests {
                             assert!(on[tool].contains(&name));
                             assert_eq!(
                                 off.get(tool).is_some_and(|v| v.contains(&name)),
-                                f.read.contains(op) || tool == "hifi_control",
+                                f.read.contains(op)
+                                    || (tool == "hifi_control"
+                                        && !matches!(name, "set_sleep_timer" | "set_crossfade")),
                                 "{tool}.{name}"
                             );
                         }

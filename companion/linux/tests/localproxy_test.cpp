@@ -296,6 +296,15 @@ private slots:
         }
     }
 
+    void sleepTimersStayInRoonRooms() {
+        Turn turn(mcp::Mode::Interactive, {}, QStringLiteral("lms:a"));
+        QVERIFY(turn.open());
+        QVERIFY(exchange(turn.client, hqpCall("hifi_control", {{"action", "sleep_timer"}})).contains("error"));
+        QVERIFY(exchange(turn.client, hqpCall("hifi_control", {{"action", "set_sleep_timer"}, {"minutes", 30}}))
+                    .contains("error"));
+        QVERIFY(turn.room->calls.isEmpty());
+    }
+
     void hqplayerRepeatAndShuffleStayInTheHqpPanel() {
         Turn turn(mcp::Mode::Interactive, {}, QStringLiteral("hqplayer:a"));
         QVERIFY(turn.open());

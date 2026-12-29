@@ -22,6 +22,7 @@ pub(super) async fn adjust(state: &AppState, zone: &Zone, steps: i32) -> Result<
                 action: action.into(),
                 value: Some(value),
                 seconds: None,
+                minutes: None,
                 mode: None,
                 enabled: None,
             },

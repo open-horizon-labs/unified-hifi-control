@@ -9,6 +9,12 @@ use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod discovery;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CatalogLimitation(String);
+
 const PAGE_SIZE: u64 = 50;
 const MAX_ROWS: u64 = 250;
 const MAX_ARTIST_MATCHES: u64 = 5;
@@ -53,19 +59,17 @@ impl Page {
 }
 
 impl LmsAdapter {
+    pub(crate) fn is_catalog_limitation(error: &anyhow::Error) -> bool {
+        error.is::<CatalogLimitation>()
+    }
+
     pub(super) async fn catalog_content(&self, operation: &str, params: &Value) -> Result<Value> {
         lms_player_id(params["zone_id"].as_str().unwrap_or_default(), "zone_id")?;
         let offset = params["offset"].as_u64().unwrap_or(0);
         let limit = params["limit"].as_u64().unwrap_or(25).clamp(1, PAGE_SIZE);
         match operation {
-            "library_albums" => {
-                let terms = search(params["terms"].as_str());
-                let mut options = vec![ALBUM_TAGS];
-                options.extend(terms.as_deref());
-                self.catalog_page(Entity::Albums, offset, limit, &options)
-                    .await?
-                    .output(offset, album)
-            }
+            "statistics_available" => Ok(Value::Bool(self.statistics_available().await?)),
+            "library_albums" => self.catalog_library_albums(params, offset, limit).await,
             "library_tracks" => self.catalog_library_tracks(params, offset, limit).await,
             "library_genres" => self
                 .catalog_page(Entity::Genres, offset, limit, &[])
@@ -162,7 +166,9 @@ impl LmsAdapter {
             .await?;
         ensure!(
             allow_truncation || total <= cap,
-            "Lyrion catalog result exceeds the read limit; narrow the lookup or use a paged action"
+            CatalogLimitation(format!(
+                "Lyrion lookup exceeds the {cap}-row read limit; narrow the search"
+            ))
         );
         let end = total.min(cap);
         while (rows.len() as u64) < end {
@@ -227,47 +233,6 @@ impl LmsAdapter {
             "selected":found.then_some(0),"items":items}))
     }
 
-    async fn catalog_library_tracks(
-        &self,
-        params: &Value,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Value> {
-        let title = params["title"].as_str();
-        // `titles search:` reserves this prefix for a raw expression. A DJ
-        // catalog request must only ever carry text, even through internal callers.
-        ensure!(
-            !title.is_some_and(|s| s.trim_start().starts_with("sql=")),
-            "Use a plain track title"
-        );
-        let title = search(title);
-        let album_name = params["album"].as_str();
-        let artist_name = params["album_artist"].as_str();
-        let mut options = vec![TRACK_TAGS];
-        options.extend(title.as_deref());
-        let album_filter;
-        if album_name.is_some() || artist_name.is_some() {
-            let albums = self
-                .catalog_track_album_ids(album_name, artist_name)
-                .await?;
-            if albums.is_empty() {
-                return Ok(json!({"offset":offset,"total":0,"items":[]}));
-            }
-            album_filter = format!(
-                "album_id:{}",
-                albums
-                    .into_iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            options.push(&album_filter);
-        }
-        self.catalog_page(Entity::Tracks, offset, limit, &options)
-            .await?
-            .output(offset, track)
-    }
-
     /// Resolve text filters to a bounded set of real album IDs first. Applying
     /// them after paging titles would give the client false totals and gaps.
     async fn catalog_track_album_ids(
@@ -310,7 +275,7 @@ impl LmsAdapter {
                         albums.insert(row_id(&row, "album")?);
                         ensure!(
                             albums.len() as u64 <= MAX_ROWS,
-                            "Too many Lyrion album matches; supply an album title"
+                            CatalogLimitation(format!("More than {MAX_ROWS} matching Lyrion albums; supply an album title"))
                         );
                     }
                 }
@@ -521,6 +486,9 @@ fn track(row: &Value) -> Result<Value> {
     add_text(row, &mut out, "albumartist", "AlbumArtist");
     add_text(row, &mut out, "album", "AlbumTitle");
     add_text(row, &mut out, "type", "Format");
+    if let Some(count) = lms_i64(row.get("playcount")).filter(|&n| n >= 0) {
+        out["PlayCount"] = count.into();
+    }
     for (raw, field) in [
         ("year", "Year"),
         ("bpm", "Bpm"),

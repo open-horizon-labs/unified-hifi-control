@@ -77,6 +77,10 @@ fn inventory(out: &mut Vec<u8>, delayed: bool) {
             ("string Zone::Name", 20),
             ("bool Zone::IsPauseAllowed", 2),
             ("int Zone::State", 0),
+            ("bool Zone::IsSleepTimerEnabled", 2),
+            ("int Zone::SleepTimerDurationMinutes", 0),
+            ("System.DateTime Zone::SleepTimerExpiration", 8),
+            ("int Zone::CrossFade", 0),
         ],
     );
     define(
@@ -131,6 +135,9 @@ async fn native_peer(
     assert_eq!(cmd, 7);
     peer.write_all(&[0xc0, rid, 0]).await?;
     let mut pause_method = None;
+    let mut sleep_method = None;
+    let mut fade_method = None;
+    let mut expiry = 5_250_969_802_705_036_672;
     loop {
         let (cmd, id, body) = read_frame(&mut peer).await?;
         match cmd {
@@ -153,9 +160,39 @@ async fn native_peer(
                     peer.write_all(ENDPOINT).await?;
                 }
             }
+            6 if &body[2..] == b"Sooloos.Broker.Api.Zone::SetCrossFade(int)" => {
+                fade_method = Some(body[0]);
+            }
+            3 if Some(body[1]) == fade_method => {
+                assert!(matches!(body.as_slice(), [4, _, 0..=30]));
+                peer.write_all(&[5, 5, 4, 4, 8, body[2], 0]).await?;
+            }
+            6 if &body[2..]
+                == b"Sooloos.Broker.Api.Zone::SetSleepTimer(bool?, int?, Base.ResultCallback)" =>
+            {
+                sleep_method = Some(body[0]);
+            }
             6 => {
                 assert_eq!(&body[2..], b"Sooloos.Broker.Api.Zone::Pause()");
                 pause_method = Some(body[0]);
+            }
+            3 if Some(body[1]) == sleep_method => {
+                assert_eq!(body[0], 4);
+                // A callback alone is not confirmation: follow it with the zone delta.
+                peer.write_all(&[0xc0, id, 1, 0]).await?;
+                let mut update = vec![4, 4, 5];
+                match &body[2..] {
+                    [0, 0] => update.push(0), // preserve the last duration
+                    [1, 1, minutes @ 1..=127] => {
+                        update.extend([1, 6, *minutes, 7]);
+                        number(&mut update, expiry);
+                        expiry += 10_000_000;
+                    }
+                    args => panic!("unexpected timer arguments: {args:?}"),
+                }
+                update.push(0);
+                peer.write_all(&[5, update.len() as u8]).await?;
+                peer.write_all(&update).await?;
             }
             3 => {
                 assert_eq!(body, [4, pause_method.expect("undeclared Zone::Pause")]);

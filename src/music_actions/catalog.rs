@@ -1,6 +1,7 @@
-use super::{flag, handle, number, text};
+use super::{discovery::LibraryFilters, flag, handle, number, text};
 use crate::adapters::roon::native::{
     library,
+    playlists::FileFormat,
     streaming::{self, Level, Service},
     Request,
 };
@@ -37,7 +38,7 @@ pub(super) const WRITE: &[&str] = &[];
 pub(super) const HELP: &str = "\
 Read-only catalog actions; fields are required unless marked ?. Use returned opaque references as item_ref. Results carry artwork metadata where available.
 catalog_search(profile_id, terms, count?=20 [1..50], include_hidden?=false): search the library and connected catalogs.
-favorite_albums(profile_id), library_albums(profile_id, terms?), library_tracks(profile_id, title?, album?, album_artist?) accept offset and limit. library_tags(profile_id), library_genres() list metadata.
+favorite_albums(profile_id), library_albums(profile_id, terms?, filters?, sort?), library_tracks(profile_id, title?, album?, album_artist?, filters?) accept offset and limit. library_tags(profile_id), library_genres() list metadata.
 find_album(profile_id, title, service, artist?): find matching editions; prefer a library copy, then the named service.
 album_details(item_ref): album metadata, release dates, discs and tracks.
 album_versions(item_ref): library and streaming editions of an album.
@@ -60,6 +61,96 @@ streaming_playlist(profile_id, item_ref, offset?=0, limit?=20): open a playlist 
 streaming_artist_albums(service, item_ref): list albums for an artist from that service's browse results.
 streaming_search_artist_albums(profile_id, item_ref, offset?=0, limit?=20): list albums for an artist from streaming search.";
 
+fn history(filters: &LibraryFilters) -> impl Iterator<Item = library::History> {
+    use library::History;
+    [
+        filters.played_within_days.map(History::PlayedWithin),
+        filters.not_played_within_days.map(History::NotPlayedWithin),
+        filters.added_within_days.map(History::ImportedWithin),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn format_code(name: &str) -> Result<u32> {
+    let format = match name.to_ascii_lowercase().as_str() {
+        "flac" => FileFormat::Flac,
+        "aac" => FileFormat::Aac,
+        "alac" => FileFormat::Alac,
+        "mpeg" | "mp3" => FileFormat::Mpeg,
+        "wave" | "wav" => FileFormat::Wave,
+        "ogg" => FileFormat::Ogg,
+        "aiff" => FileFormat::Aiff,
+        "wma" => FileFormat::Wma,
+        "tidal" => FileFormat::Tidal,
+        "dsf" => FileFormat::Dsf,
+        "dsdiff" => FileFormat::Dsdiff,
+        "qobuz" => FileFormat::Qobuz,
+        "kkbox" => FileFormat::Kkbox,
+        _ => bail!("unsupported Roon album format: {name}"),
+    };
+    Ok(format as u32)
+}
+
+fn album_query(args: &Value, favorite: bool) -> Result<library::Albums> {
+    use library::{AlbumFilter as Filter, AlbumOrder, Direction, Format};
+    let filters = LibraryFilters::from_params(args)?;
+    let mut query = library::Albums::default();
+    if let Some(sort) = args.get("sort").filter(|v| !v.is_null()) {
+        query.order = Some(match sort.as_str() {
+            Some("artist") => (AlbumOrder::Artist, Direction::Ascending),
+            Some("title") => (AlbumOrder::Title, Direction::Ascending),
+            Some("year") => (AlbumOrder::Year, Direction::Ascending),
+            Some("added") => (AlbumOrder::Added, Direction::Descending),
+            Some("random") => (AlbumOrder::Random, Direction::Ascending),
+            _ => bail!("unsupported Roon album sort"),
+        });
+    }
+    ensure!(
+        filters.favorite != Some(false),
+        "Roon supports only favorite:true"
+    );
+    if favorite || filters.favorite == Some(true) {
+        query.filters.push(Filter::Favorite);
+    }
+    if args.get("terms").is_some() {
+        query.filters.push(Filter::Text(text(args, "terms")?));
+    }
+    query.filters.extend(history(&filters).map(Filter::History));
+    if let Some(genres) = filters.genres {
+        query.filters.push(Filter::GenreNames(genres));
+    }
+    if let Some(labels) = filters.labels {
+        query.filters.push(Filter::Labels {
+            exclude: false,
+            labels,
+        });
+    }
+    if let Some(formats) = filters.formats {
+        let codes = formats
+            .iter()
+            .map(|name| format_code(name))
+            .collect::<Result<_>>()?;
+        query.filters.push(Filter::Formats {
+            exclude: false,
+            formats: Format::FileFormats(codes),
+        });
+    }
+    if let Some(min) = filters.bit_depth_min {
+        query.filters.push(Filter::BitDepthMin(min));
+    }
+    if let Some(min) = filters.sample_rate_min {
+        query.filters.push(Filter::SampleRateMin(min));
+    }
+    if filters.year_min.is_some() || filters.year_max.is_some() {
+        query.filters.push(Filter::Years {
+            first: filters.year_min.unwrap_or(1).try_into()?,
+            last: filters.year_max.unwrap_or(9999).try_into()?,
+        });
+    }
+    Ok(query)
+}
+
 pub(super) fn build(action: &str, _zone: &str, args: &Value) -> Result<Request> {
     use library::Action as Library;
     use streaming::Action as Streaming;
@@ -74,30 +165,34 @@ pub(super) fn build(action: &str, _zone: &str, args: &Value) -> Result<Request> 
     let optional = |key: &str| args.get(key).map(|_| text(args, key)).transpose();
     match action {
         "favorite_albums" | "library_albums" => {
-            let mut query = library::Albums::default();
-            if action == "favorite_albums" {
-                query.filters.push(library::AlbumFilter::Favorite);
-            }
-            if let Some(terms) = optional("terms")? {
-                query.filters.push(library::AlbumFilter::Text(terms));
-            }
             return Ok(Request::Library(Library::Albums {
                 profile: profile()?,
-                query,
+                query: album_query(args, action == "favorite_albums")?,
                 page: page()?,
             }));
         }
         "library_tracks" => {
+            let filters = LibraryFilters::from_params(args)?;
             return Ok(Request::Library(Library::Tracks {
                 profile: profile()?,
                 query: library::Tracks {
                     title: optional("title")?,
                     album: optional("album")?,
                     album_artist: optional("album_artist")?,
-                    ..Default::default()
+                    source: match filters.source.as_deref() {
+                        None => None,
+                        Some("local") => Some(library::Source::Local),
+                        Some("tidal") => Some(library::Source::Tidal),
+                        Some("qobuz") => Some(library::Source::Qobuz),
+                        _ => bail!("unsupported Roon track source"),
+                    },
+                    history: history(&filters).collect(),
+                    play_count_min: filters.play_count_min,
+                    play_count_max: filters.play_count_max,
+                    include_hidden: false,
                 },
                 page: page()?,
-            }))
+            }));
         }
         "library_tags" => {
             return Ok(Request::Library(Library::Tags {
@@ -297,6 +392,128 @@ mod tests {
     use super::*;
     use crate::adapters::roon::native::Handle;
     use serde_json::json;
+
+    #[test]
+    fn album_discovery_keeps_terms_facets_and_order_on_the_requested_page() {
+        use library::{AlbumFilter as Filter, AlbumOrder, Direction, Format, History};
+        let args = json!({
+            "profile_id":"abcd", "terms":"Blue", "offset":7, "limit":3, "sort":"added",
+            "filters":{
+                "genres":["Jazz","Soul"], "labels":["Blue Note","ECM"],
+                "formats":["FLAC","Alac","DSF"], "bit_depth_min":24, "sample_rate_min":48000,
+                "year_min":1970, "year_max":1984, "favorite":true,
+                "played_within_days":90, "not_played_within_days":7, "added_within_days":180
+            }
+        });
+        let Request::Library(library::Action::Albums {
+            profile,
+            query,
+            page,
+        }) = build("library_albums", "zone", &args).unwrap()
+        else {
+            panic!("expected native album query")
+        };
+        assert_eq!(profile, "abcd");
+        assert_eq!(
+            page,
+            library::Page {
+                offset: 7,
+                limit: 3
+            }
+        );
+        assert_eq!(
+            query.order,
+            Some((AlbumOrder::Added, Direction::Descending))
+        );
+        for expected in [
+            Filter::Text("Blue".into()),
+            Filter::Favorite,
+            Filter::GenreNames(vec!["Jazz".into(), "Soul".into()]),
+            Filter::Labels {
+                exclude: false,
+                labels: vec!["Blue Note".into(), "ECM".into()],
+            },
+            Filter::Formats {
+                exclude: false,
+                formats: Format::FileFormats(vec![1, 3, 13]),
+            },
+            Filter::BitDepthMin(24),
+            Filter::SampleRateMin(48000),
+            Filter::Years {
+                first: 1970,
+                last: 1984,
+            },
+            Filter::History(History::PlayedWithin(90)),
+            Filter::History(History::NotPlayedWithin(7)),
+            Filter::History(History::ImportedWithin(180)),
+        ] {
+            assert!(query.filters.contains(&expected), "missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn album_order_and_one_sided_year_filters_reach_native_queries() {
+        use library::{AlbumFilter, AlbumOrder, Direction};
+        for (name, order) in [
+            ("artist", AlbumOrder::Artist),
+            ("title", AlbumOrder::Title),
+            ("year", AlbumOrder::Year),
+            ("random", AlbumOrder::Random),
+        ] {
+            let args = json!({"sort":name, "filters":{"year_max":1999}});
+            let query = album_query(&args, false).unwrap();
+            assert_eq!(query.order, Some((order, Direction::Ascending)));
+            assert_eq!(
+                query.filters,
+                [AlbumFilter::Years {
+                    first: 1,
+                    last: 1999
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn album_discovery_rejects_unknown_formats_and_genre_handles() {
+        for filters in [
+            json!({"formats":["Flac","Unknown"]}),
+            json!({"genres":[{"handle":{"epoch":1,"oid":2}}]}),
+        ] {
+            let args = json!({"profile_id":"abcd", "filters": filters});
+            assert!(build("library_albums", "zone", &args).is_err());
+        }
+    }
+
+    #[test]
+    fn track_discovery_keeps_text_source_open_counts_and_all_history_clauses() {
+        use library::{History, Source};
+        let args = json!({
+            "profile_id":"abcd", "title":"Blue", "album":"Sky", "album_artist":"A",
+            "filters":{
+                "source":"qobuz", "play_count_min":3, "played_within_days":60,
+                "not_played_within_days":5, "added_within_days":90
+            }
+        });
+        let Request::Library(library::Action::Tracks { query, .. }) =
+            build("library_tracks", "zone", &args).unwrap()
+        else {
+            panic!("expected native track query")
+        };
+        assert_eq!(query.title.as_deref(), Some("Blue"));
+        assert_eq!(query.album.as_deref(), Some("Sky"));
+        assert_eq!(query.album_artist.as_deref(), Some("A"));
+        assert_eq!(query.source, Some(Source::Qobuz));
+        assert_eq!(query.play_count_min, Some(3));
+        assert_eq!(query.play_count_max, None);
+        assert_eq!(
+            query.history,
+            [
+                History::PlayedWithin(60),
+                History::NotPlayedWithin(5),
+                History::ImportedWithin(90)
+            ]
+        );
+    }
 
     #[test]
     fn catalog_search_keeps_options_and_rejects_counts_that_would_wrap() {
