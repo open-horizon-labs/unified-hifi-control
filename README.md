@@ -401,6 +401,8 @@ The standard Roon extension can read up to 50 queue items and move playback, inc
 
 For direct Roon queue edits, request a page with `{"zone_id":"roon:office","action":"read","offset":0}`. Use its `queue_revision` with the matching `queue_ref`; `clear` keeps the current item. Refresh after a reconnect or concurrent edit.
 
+If `refusal.reason` is `outcome_unknown`, **do not repeat the write**. Roon may have applied all or part of it. The response includes `retry_safe: false` and `reconcile_with: "hifi_queue"`. Once the connection is ready, read again with `offset: 0`, paging as needed. Compare queue item IDs, order and current position, not titles or counts. Use only the new guards for any further edit.
+
 In the Library's room picker, **Move** takes the music to another room, **Copy** keeps the original queue, and **Swap** exchanges two queues. Use two separate, ungrouped LMS players on the same server. This does not join a sync group.
 
 For LMS, use `hifi_queue` or `POST /api/queue` with `zone_id`, `target_zone_id` and `action` (`transfer`, `copy` or `swap`). Read the **destination** with `action: "read"` before replacing music. If it isn't empty, confirm the replacement with the listener, then pass that read's `queue_ref` and `queue_revision`. A changed queue needs fresh confirmation. If a handoff is interrupted, inspect both rooms before taking further action.

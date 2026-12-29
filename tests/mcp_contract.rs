@@ -30,6 +30,10 @@
 //! A fixture diff on an "additive only" PR is a bug report, not a chore.
 
 mod mock_servers;
+#[path = "mock_servers/roon_native/queue.rs"]
+mod queue_peer;
+#[path = "mcp_contract/queue_simulation.rs"]
+mod queue_simulation;
 #[path = "mock_servers/roon_native.rs"]
 mod roon_native;
 
@@ -5055,11 +5059,13 @@ const FIELD_ROLES: &[(&str, FieldRole)] = &[
         ),
     ),
     ("refusal", DisplayOnly("wrapper for why a call was refused")),
+    ("retry_safe", DisplayOnly("false when replaying a possibly applied write is unsafe")),
+    ("reconcile_with", DisplayOnly("names the read tool to call instead of repeating the write")),
     (
         "reason",
         DisplayOnly(
             "provider_limitation / not_implemented / invalid_parameter / unknown_target \
-         / backend_error. Each implies a different client action, which is the test \
+         / backend_error / outcome_unknown. Each implies a different client action, which is the test \
          for whether a distinction earns its place.",
         ),
     ),
@@ -5318,6 +5324,12 @@ async fn no_tool_returns_an_unclassified_field() {
             collect_keys(envelope, &mut returned);
         }
     }
+
+    // A disconnected adapter cannot lose a response after a wire write.
+    collect_keys(
+        &queue_simulation::simulate(queue_peer::Fault::RemoveNeighbour).await,
+        &mut returned,
+    );
 
     // Two response shapes cannot be reached over the wire here: hifi_search needs
     // a live music library, and McpPipelineStatus only serializes when HQPlayer is
@@ -6149,11 +6161,14 @@ async fn every_refusal_reason_is_actually_produced() {
             .unwrap()
             .to_string(),
     );
+    let uncertain = queue_simulation::simulate(queue_peer::Fault::RemoveNeighbour).await;
+    seen.insert(uncertain["refusal"]["reason"].as_str().unwrap().to_string());
     for reason in [
         "provider_limitation",
         "invalid_parameter",
         "unknown_target",
         "backend_error",
+        "outcome_unknown",
         "music_details",
     ] {
         assert!(

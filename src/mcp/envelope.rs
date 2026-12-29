@@ -73,6 +73,7 @@
 //! | #397 RESOURCES | projects `data` verbatim as resource contents; nothing else of the envelope |
 //! | #398 CAPABILITIES | reclassifies [`Refusal::ProviderLimitation`] vs [`Refusal::NotImplemented`], and closes `operation` for `hifi_control` |
 //! | #399 BROWSE / #400 QUEUE | `data` for their payloads; `observed` with a new [`ReadFrom`] variant for adapter-sourced reads |
+//! | #1007 QUEUE | `outcome_unknown` means an edit may have applied. Never replay it. Use `hifi_queue` with `action=read` and explicit paging to obtain fresh guards; compare item IDs, order and current position, not just the count. |
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -112,7 +113,7 @@ pub enum Outcome {
     Unsupported,
     /// Refused because the request was wrong. `refusal` names the parameter.
     Invalid,
-    /// Attempted, and it failed.
+    /// The operation failed or its effect could not be determined. Check `refusal`.
     Error,
 }
 
@@ -272,6 +273,7 @@ impl Observed {
 /// | [`Self::RateLimited`]        | `error`       | retry after the stated delay |
 /// | [`Self::QuotaExceeded`]      | `error`       | wait for provider quota recovery |
 /// | [`Self::BackendError`]       | `error`       | retrying may work |
+/// | [`Self::OutcomeUnknown`]     | `error`       | never retry; refresh via `reconcile_with` |
 /// | [`Self::MusicDetails`]       | `invalid` / `error` | use the shared context refusal code |
 ///
 /// The variant determines the [`Outcome`] — see [`Self::outcome`] and
@@ -334,6 +336,8 @@ pub enum Refusal {
     QuotaExceeded { code: &'static str, detail: String },
     /// The operation was attempted and the backend failed.
     BackendError { detail: String },
+    /// A native queue mutation may have reached Roon. No automatic replay.
+    OutcomeUnknown { detail: String },
     /// Sanitized optional Cloud-context failure, shared with the HTTP contract.
     MusicDetails { code: &'static str, detail: String },
 }
@@ -348,9 +352,10 @@ impl Refusal {
             },
             Self::ProviderLimitation { .. } | Self::NotImplemented { .. } => Outcome::Unsupported,
             Self::InvalidParameter { .. } | Self::UnknownTarget { .. } => Outcome::Invalid,
-            Self::RateLimited { .. } | Self::QuotaExceeded { .. } | Self::BackendError { .. } => {
-                Outcome::Error
-            }
+            Self::RateLimited { .. }
+            | Self::QuotaExceeded { .. }
+            | Self::BackendError { .. }
+            | Self::OutcomeUnknown { .. } => Outcome::Error,
         }
     }
 
@@ -393,9 +398,8 @@ pub struct Envelope {
     pub tool: &'static str,
     /// The server's normalized name for **what the call asked for**.
     ///
-    /// Not "what it did": on a refusal nothing was done, and `volume_set` with no
-    /// `value` still reports `volume_absolute` because that is what was requested
-    /// and rejected. Pair it with `outcome` to know whether it happened.
+    /// Not "what it did": a rejected `volume_set` still reports `volume_absolute`.
+    /// An `outcome_unknown` refusal does not establish whether a write took effect.
     ///
     /// **Not a capability name** — #398 owns capability vocabulary and may map
     /// operations onto it. **Not a closed set:** `hifi_control` ends its action
@@ -423,6 +427,11 @@ pub struct Envelope {
     /// Present exactly when `outcome` is `unsupported`, `invalid` or `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    /// Only present for ambiguous writes. Absence does not imply retry safety.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_safe: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconcile_with: Option<&'static str>,
     /// The tool's own payload — the same JSON the human text carries, for the
     /// tools whose text is JSON. #397 projects this verbatim as resource
     /// contents; #396/#399/#400 extend it.
@@ -441,6 +450,8 @@ impl Envelope {
             scope: None,
             observed: None,
             refusal: None,
+            retry_safe: None,
+            reconcile_with: None,
             data: None,
         }
     }
@@ -486,6 +497,9 @@ impl Envelope {
     /// because there is only one place either is decided.
     pub fn refuse(mut self, refusal: Refusal) -> Self {
         self.outcome = refusal.outcome();
+        let uncertain = matches!(refusal, Refusal::OutcomeUnknown { .. });
+        self.retry_safe = uncertain.then_some(false);
+        self.reconcile_with = uncertain.then_some("hifi_queue");
         self.refusal = Some(refusal);
         self
     }
@@ -614,6 +628,10 @@ mod tests {
                 Outcome::Invalid,
             ),
             (Refusal::backend_error("d"), Outcome::Error),
+            (
+                Refusal::OutcomeUnknown { detail: "d".into() },
+                Outcome::Error,
+            ),
         ];
 
         for (refusal, expected) in cases {

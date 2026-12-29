@@ -13,7 +13,7 @@ mod transport;
 
 use crate::{
     adapters::roon::{
-        native::{Handle, Request},
+        native::{playback::QueueOutcomeUnknown, Handle, Request},
         supplemental::RoonSupplementalObservation,
     },
     api::AppState,
@@ -268,6 +268,12 @@ pub(crate) async fn native_at_epoch(
             }
         }) {
         Ok(data) => Ok(env.json_result(&data)),
+        Err(e) if e.is::<QueueOutcomeUnknown>() => env.refused(
+            &e,
+            Refusal::OutcomeUnknown {
+                detail: e.to_string(),
+            },
+        ),
         Err(e) => env.refused(&e, Refusal::backend_error(e.to_string())),
     }
 }

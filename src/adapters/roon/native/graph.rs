@@ -48,6 +48,12 @@ impl Object {
     pub(super) fn reference(&self, name: &str) -> Option<u64> {
         self.field(name).get("$ref")?.as_u64()
     }
+
+    pub(super) fn references(&self, mut visit: impl FnMut(u64)) {
+        for value in self.fields.values() {
+            visit_refs(value, &mut visit);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -57,7 +63,36 @@ pub(super) struct Graph {
     pub(super) objects: HashMap<u64, Object>,
     /// Only enabled around a page request. Repeated pushes matter; stubs do not.
     pub(super) pushed: Option<Vec<u64>>,
+    /// New identities, including stubs, during one ordinary virtual query.
+    pub(super) page_created: Option<HashSet<u64>>,
+    // Count edges, not owners: a list can contain the same target many times.
+    // Include unresolved targets so their first push cannot make them private.
+    incoming: HashMap<u64, usize>,
     retained: usize,
+}
+
+// Inline containers are depth-limited by Decoder. Never recurse across objects.
+fn visit_refs(value: &Value, visit: &mut impl FnMut(u64)) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|v| visit_refs(v, visit)),
+        Value::Object(fields) => {
+            if let Some(id) = fields.get("$ref").and_then(Value::as_u64) {
+                visit(id);
+            } else {
+                fields.values().for_each(|v| visit_refs(v, visit));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unlink(incoming: &mut HashMap<u64, usize>, id: u64) {
+    if let Some(n) = incoming.get_mut(&id) {
+        *n -= 1;
+        if *n == 0 {
+            incoming.remove(&id);
+        }
+    }
 }
 
 // Strip the namespace of the outer type, not dots inside a generic argument.
@@ -153,8 +188,13 @@ impl Graph {
         let Some(obj) = self.objects.remove(&oid) else {
             return false;
         };
+        obj.references(|id| unlink(&mut self.incoming, id));
         self.retained -= 1024 + obj.kind.len() + fields_cost(&obj.fields);
         true
+    }
+
+    pub(super) fn incoming(&self, oid: u64) -> usize {
+        self.incoming.get(&oid).copied().unwrap_or_default()
     }
 
     pub(super) fn get(&self, oid: u64) -> Option<&Object> {
@@ -292,7 +332,11 @@ impl Graph {
             _ => (Fields::new(), false),
         };
         let whole = complete && kind.is_some_and(|k| snapshot(k, &fields));
-        let update_kind = old.is_none_or(|o| kind.is_some_and(|k| k != o.kind));
+        // Charge the same name that replacement and release will credit,
+        // including the temporary "#id" of an undeclared type.
+        let new_kind = old
+            .is_none_or(|o| kind.is_some_and(|k| k != o.kind))
+            .then(|| kind.map_or_else(|| format!("#{type_id}"), str::to_owned));
         let mut retained = self.retained + fields_cost(&fields);
         if let Some(obj) = old {
             let replaced = if whole {
@@ -304,19 +348,37 @@ impl Graph {
                     .sum()
             };
             retained = retained.saturating_sub(replaced);
-            if update_kind {
+            if new_kind.is_some() {
                 retained = retained.saturating_sub(obj.kind.len());
             }
         } else {
             retained += 1024;
         }
-        if update_kind {
-            retained += kind.map_or(11, str::len);
+        if let Some(name) = &new_kind {
+            retained += name.len();
         }
         ensure!(
             retained <= MAX_RETAINED,
             "native graph memory limit exceeded"
         );
+
+        // Only commit edge changes after the entire push passes validation.
+        // Sparse updates must not lose links in untouched fields.
+        if let Some(obj) = self.objects.get(&oid) {
+            let mut remove = |id| unlink(&mut self.incoming, id);
+            if whole {
+                obj.references(remove);
+            } else {
+                for value in fields.keys().filter_map(|k| obj.fields.get(k)) {
+                    visit_refs(value, &mut remove);
+                }
+            }
+        } else if let Some(created) = &mut self.page_created {
+            created.insert(oid);
+        }
+        for value in fields.values() {
+            visit_refs(value, &mut |id| *self.incoming.entry(id).or_default() += 1);
+        }
 
         let obj = self.objects.entry(oid).or_insert_with(|| Object {
             oid,
@@ -325,8 +387,8 @@ impl Graph {
             loaded: false,
             fields: Fields::new(),
         });
-        if update_kind {
-            obj.kind = kind.map_or_else(|| format!("#{type_id}"), str::to_owned);
+        if let Some(name) = new_kind {
+            obj.kind = name;
         }
         if whole || obj.fields.is_empty() {
             obj.fields = fields;
@@ -660,6 +722,17 @@ mod tests {
             g.ingest(5, &[10, 1, 1, 22, 0])?;
             assert_eq!(g.objects[&10].field("Enabled").is_null(), resets, "{kind}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn released_undeclared_stubs_leave_room_for_the_next_page() -> Result<()> {
+        let mut g = Graph::default();
+        g.ingest(PUSHSTUB, &[10, 1])?;
+        // Replacing the last stub at the limit must not require extra space.
+        g.retained = MAX_RETAINED;
+        assert!(g.release(10));
+        g.ingest(PUSHSTUB, &[11, 1])?;
         Ok(())
     }
 

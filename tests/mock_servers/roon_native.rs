@@ -19,7 +19,7 @@ async fn read_number(peer: &mut TcpStream) -> std::io::Result<u32> {
     }
 }
 
-async fn read_frame(peer: &mut TcpStream) -> std::io::Result<(u8, u8, Vec<u8>)> {
+pub(super) async fn read_frame(peer: &mut TcpStream) -> std::io::Result<(u8, u8, Vec<u8>)> {
     let header = peer.read_u8().await?;
     let id = if header & 0xc0 != 0 {
         read_number(peer).await? as u8
@@ -27,13 +27,15 @@ async fn read_frame(peer: &mut TcpStream) -> std::io::Result<(u8, u8, Vec<u8>)> 
         0
     };
     let len = read_number(peer).await? as usize;
-    assert!(len <= 8192);
+    // TrackQueryCriteria's inline type declaration is larger than a typical call.
+    let limit = if header & 63 == 5 { 64 * 1024 } else { 8192 };
+    assert!(len <= limit, "oversized frame {header}: {len} bytes");
     let mut body = vec![0; len];
     peer.read_exact(&mut body).await?;
     Ok((header & 63, id, body))
 }
 
-fn number(out: &mut Vec<u8>, n: u64) {
+pub(super) fn number(out: &mut Vec<u8>, n: u64) {
     let mut shift = n.max(1).ilog2() / 7 * 7;
     while shift > 0 {
         out.push((n >> shift) as u8 | 0x80);
@@ -42,7 +44,7 @@ fn number(out: &mut Vec<u8>, n: u64) {
     out.push(n as u8 & 0x7f);
 }
 
-fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
+pub(super) fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
     let mut body = vec![id, name.len() as u8];
     body.extend_from_slice(name.as_bytes());
     body.push(fields.len() as u8);
@@ -56,7 +58,7 @@ fn define(out: &mut Vec<u8>, id: u8, name: &str, fields: &[(&str, u8)]) {
     out.extend(body);
 }
 
-fn inventory(out: &mut Vec<u8>, delayed: bool) {
+pub(super) fn inventory(out: &mut Vec<u8>, delayed: bool) {
     define(out, 2, "Library", &[]);
     define(
         out,
@@ -81,6 +83,8 @@ fn inventory(out: &mut Vec<u8>, delayed: bool) {
             ("int Zone::SleepTimerDurationMinutes", 0),
             ("System.DateTime Zone::SleepTimerExpiration", 8),
             ("int Zone::CrossFade", 0),
+            ("Zone::Queue", 23),
+            ("Zone::NowPlaying", 23),
         ],
     );
     define(
@@ -116,12 +120,7 @@ fn inventory(out: &mut Vec<u8>, delayed: bool) {
 
 const ENDPOINT: &[u8] = b"\x03\x10\x08\x08\x01\x01\xbe\x02\x04\x03\x01\x04\x04Desk\x00";
 
-async fn native_peer(
-    mut peer: TcpStream,
-    pauses: &mut usize,
-    delayed: bool,
-    history: Option<&mut history::History>,
-) -> std::io::Result<()> {
+pub(super) async fn handshake(peer: &mut TcpStream) -> std::io::Result<()> {
     let mut hello = [0; 38];
     peer.read_exact(&mut hello).await?;
     assert_eq!(&hello[..6], b"ROON\x01\x04");
@@ -131,9 +130,18 @@ async fn native_peer(
     assert_eq!(&hello[..6], b"ROON\x01\x02");
     peer.write_all(b"ROON\x01\x82").await?;
     peer.write_all(&[5; 16]).await?;
-    let (cmd, rid, _) = read_frame(&mut peer).await?;
+    let (cmd, rid, _) = read_frame(peer).await?;
     assert_eq!(cmd, 7);
-    peer.write_all(&[0xc0, rid, 0]).await?;
+    peer.write_all(&[0xc0, rid, 0]).await
+}
+
+async fn native_peer(
+    mut peer: TcpStream,
+    pauses: &mut usize,
+    delayed: bool,
+    history: Option<&mut history::History>,
+) -> std::io::Result<()> {
+    handshake(&mut peer).await?;
     let mut pause_method = None;
     let mut sleep_method = None;
     let mut fade_method = None;

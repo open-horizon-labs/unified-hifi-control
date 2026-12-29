@@ -1,7 +1,7 @@
-use super::{transport::Transport, Graph, Method, Reader, Schema, Writer};
+use super::{playback::QueueDispatch, transport::Transport, Graph, Method, Reader, Schema, Writer};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 const ROOT_SERVICE: [u8; 16] = [
@@ -33,6 +33,7 @@ pub(in crate::adapters::roon) struct Session {
     // A lost response is not a refusal. Discard this socket and graph rather
     // than consume a late response as the result of a later command.
     pub(in crate::adapters::roon) broken: bool,
+    pub(in crate::adapters::roon) queue_dispatch: Option<Arc<QueueDispatch>>,
 }
 
 impl Session {
@@ -49,6 +50,7 @@ impl Session {
             types: HashMap::new(),
             declarations: Vec::new(),
             broken: false,
+            queue_dispatch: None,
             address,
             broker_id,
             searches: Default::default(),
@@ -248,11 +250,22 @@ impl Session {
             self.methods.insert(method, id);
             id
         };
+        // Method/type declarations and preflight reads cannot mutate a queue.
+        // From here on, even a failed socket write may have reached the Core.
+        if let Some(dispatch) = self.queue_mutation(method) {
+            dispatch.begin()?;
+        }
         Ok(Writer::new()
             .long(target)
             .flex(method_id)
             .bytes(args)
             .finish())
+    }
+
+    fn queue_mutation(&self, method: Method) -> Option<&QueueDispatch> {
+        self.queue_dispatch
+            .as_deref()
+            .filter(|_| QueueDispatch::mutation(method))
     }
 
     pub(super) async fn call(
@@ -264,9 +277,16 @@ impl Session {
         let body = self.prepare(target, method, &args).await?;
         let bytes = self.transport.request(CALL, &body, &mut self.graph).await?;
         self.broken = false;
-        Ok(success(&bytes)
-            .with_context(|| format!("Roon {method:?} refused"))?
-            .to_vec())
+        let payload = success(&bytes)
+            .inspect_err(|error| {
+                if error.is::<CoreRefused>() {
+                    if let Some(dispatch) = self.queue_mutation(method) {
+                        dispatch.refused();
+                    }
+                }
+            })
+            .with_context(|| format!("Roon {method:?} refused"))?;
+        Ok(payload.to_vec())
     }
 
     pub(super) async fn send(&mut self, target: u64, method: Method, args: Vec<u8>) -> Result<()> {
@@ -324,11 +344,15 @@ impl Session {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Core refused native request")]
+struct CoreRefused;
+
 fn success(bytes: &[u8]) -> Result<&[u8]> {
     let mut reader = Reader::new(bytes);
     ensure!(
         matches!(reader.string()?, None | Some("" | "Success")),
-        "Core refused native request"
+        CoreRefused
     );
     reader.bytes(reader.remaining())
 }

@@ -200,6 +200,10 @@ fn args(
     Ok((method, w.finish()))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct PlaybackRefused(&'static str);
+
 fn feedback(g: &Graph, bytes: &[u8], swim: bool) -> Result<()> {
     if !swim && bytes.is_empty() {
         return Ok(());
@@ -211,8 +215,8 @@ fn feedback(g: &Graph, bytes: &[u8], swim: bool) -> Result<()> {
         "invalid native PlayFeedback"
     );
     match value["Action"].as_i64().unwrap_or_default() {
-        0 => bail!("Core did not start playback"),
-        6 => bail!("Core is measuring a zone"),
+        0 => bail!(PlaybackRefused("Core did not start playback")),
+        6 => bail!(PlaybackRefused("Core is measuring a zone")),
         1 | 5 => Ok(()),
         2..=4 if !swim => Ok(()), // Placement still needs queue readback.
         _ => bail!("unexpected native playback action"),
@@ -259,7 +263,13 @@ pub(super) async fn start(
     let transport = s.root("Transport")?;
     let (method, bytes) = args(s, zone_oid, &pid, media, oid, mode)?;
     let reply = s.call(transport, method, bytes).await?;
-    feedback(&s.graph, &reply, swim)?;
+    feedback(&s.graph, &reply, swim).inspect_err(|error| {
+        if error.is::<PlaybackRefused>() {
+            if let Some(dispatch) = &s.queue_dispatch {
+                dispatch.refused();
+            }
+        }
+    })?;
     if queued {
         let placed = match mark {
             Some(mark) => queue::placement(s, id, &mark, mode == PlayMode::Next).await?,
