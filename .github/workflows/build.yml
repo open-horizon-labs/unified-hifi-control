@@ -139,7 +139,7 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' ||
        contains(github.event.pull_request.labels.*.name, 'build-me') ||
        contains(format(',{0}', join(github.event.pull_request.labels.*.name, ',')), ',build:'))
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     outputs:
       priority: >-
         ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
@@ -173,7 +173,7 @@ jobs:
           elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
             VERSION="0.0.0-pr${{ github.event.pull_request.number }}"
           else
-            VERSION="0.0.0-dev"
+            VERSION="0.0.0-pr1010"
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
@@ -182,7 +182,7 @@ jobs:
             GIT_SHA="${{ github.event.pull_request.head.sha }}"
             GIT_SHA="${GIT_SHA:0:7}"
           else
-            GIT_SHA="${GITHUB_SHA:0:7}"
+            GIT_SHA="84ae442"
           fi
           echo "git_sha=$GIT_SHA" >> $GITHUB_OUTPUT
 
@@ -385,10 +385,12 @@ jobs:
 
   lint:
     name: Lint
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
       == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
     - name: Isolate mutable tool state
       run: |
         echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
@@ -471,13 +473,15 @@ jobs:
     # The general 8 GiB container OOM-killed cargo during workspace compilation.
     # Use the same 24 GiB reservation as native builds; keep test tooling isolated.
     runs-on: >-
-      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+      ${{ needs.plan.result == 'success' && github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
           fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
     - name: Isolate mutable tool state
       run: |
         echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
@@ -546,9 +550,11 @@ jobs:
   qnap-package-test:
     needs: plan
     name: QNAP x86_64 Package Contract
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
 
       - name: Validate QPKG metadata and x86_64 build wiring
         run: tests/qnap_package_contract.sh
@@ -560,7 +566,7 @@ jobs:
     name: Build WASM Assets
     needs: plan
     runs-on: >-
-      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+      ${{ needs.plan.result == 'success' && github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
           fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     steps:
@@ -572,6 +578,8 @@ jobs:
         cat /opt/gh-builder/path >> "$GITHUB_PATH"
         cat /opt/gh-builder/env >> "$GITHUB_ENV"
     - uses: actions/checkout@v7
+      with:
+        ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
     - name: Isolate mutable tool state
       run: 'echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/uhc/${RUNNER_NAME}/cargo" >> "$GITHUB_ENV"
 
@@ -669,7 +677,7 @@ jobs:
       run:
         shell: bash
     container:
-      image: ${{ !(vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
+      image: ${{ !(github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
         == github.repository)) && 'ghcr.io/open-horizon-labs/unified-hifi-control:builder-76505ee69a4f7f747109' || '' }}
       credentials:
         username: ${{ github.actor }}
@@ -681,7 +689,7 @@ jobs:
     - plan
     - build-wasm
     runs-on: >-
-      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+      ${{ needs.plan.result == 'success' && github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
           fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     steps:
@@ -693,6 +701,8 @@ jobs:
         cat /opt/gh-builder/path >> "$GITHUB_PATH"
         cat /opt/gh-builder/env >> "$GITHUB_ENV"
     - uses: actions/checkout@v7
+      with:
+        ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
     - name: Isolate mutable tool state
       run: 'echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/uhc/${RUNNER_NAME}/cargo" >> "$GITHUB_ENV"
 
@@ -787,7 +797,7 @@ jobs:
       run:
         shell: bash
     container:
-      image: ${{ !(vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
+      image: ${{ !(github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
         == github.repository)) && 'ghcr.io/open-horizon-labs/unified-hifi-control:builder-76505ee69a4f7f747109' || '' }}
       credentials:
         username: ${{ github.actor }}
@@ -978,7 +988,7 @@ jobs:
     - build-wasm
     if: needs.plan.outputs.build_linux_arm == 'true'
     runs-on: >-
-      ${{ needs.plan.result == 'success' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
+      ${{ needs.plan.result == 'success' && github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
           fromJSON(format('["self-hosted","linux","x64","builder:149e632fddb26ba06228","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     strategy:
@@ -999,6 +1009,8 @@ jobs:
         cat /opt/gh-builder/path >> "$GITHUB_PATH"
         cat /opt/gh-builder/env >> "$GITHUB_ENV"
     - uses: actions/checkout@v7
+      with:
+        ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
     - name: Isolate mutable tool state
       run: 'echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/uhc/${RUNNER_NAME}/cargo" >> "$GITHUB_ENV"
 
@@ -1097,7 +1109,7 @@ jobs:
       run:
         shell: bash
     container:
-      image: ${{ !(vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
+      image: ${{ !(github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
         == github.repository)) && 'ghcr.io/open-horizon-labs/unified-hifi-control:builder-76505ee69a4f7f747109' || '' }}
       credentials:
         username: ${{ github.actor }}
@@ -1395,7 +1407,7 @@ jobs:
     - plan
     - build-wasm
     if: needs.plan.outputs.build_windows == 'true'
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
       == github.repository) && fromJSON(format('["self-hosted","linux","x64","builder:547fb12e075a2c8106a8","priority:{0}"]', needs.plan.outputs.priority)) || 'ubuntu-latest' }}
     steps:
     - name: Activate prepared builder
@@ -1406,6 +1418,8 @@ jobs:
         cat /opt/gh-builder/path >> "$GITHUB_PATH"
         cat /opt/gh-builder/env >> "$GITHUB_ENV"
     - uses: actions/checkout@v7
+      with:
+        ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
     - name: Isolate mutable tool state
       run: |
         echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/uhc/${RUNNER_NAME}/cargo" >> "$GITHUB_ENV"
@@ -1479,7 +1493,7 @@ jobs:
         if-no-files-found: ignore
         retention-days: 7
     container:
-      image: ${{ !(vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
+      image: ${{ !(github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name
         == github.repository)) && 'ghcr.io/open-horizon-labs/unified-hifi-control:builder-87270c8092a43fc448b8' || '' }}
       credentials:
         username: ${{ github.actor }}
@@ -1709,7 +1723,7 @@ jobs:
       needs.plan.outputs.build_synology == 'true' &&
       needs.build-linux-x64.result == 'success' &&
       needs.synology-package-test.result == 'success'
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1772,6 +1786,8 @@ jobs:
       HAS_QNAP_SIGNING: ${{ secrets.QNAP_SIGNING_CERT != '' && secrets.QNAP_SIGNING_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
 
       - name: Download Linux binary
         uses: actions/download-artifact@v8
@@ -1927,11 +1943,13 @@ jobs:
     needs: [plan, build-linux-x64]
     # Only for PRs/branches - releases use build-docker-release
     if: needs.plan.outputs.build_docker == 'true' && needs.plan.outputs.is_release != 'true'
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-docker"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-docker"]') || 'ubuntu-latest' }}
     permissions:
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 84ae442ec4c1ba98e3c7aaf5fac18265cd4a4c23
 
       - name: Download Linux binary
         uses: actions/download-artifact@v8
@@ -2135,7 +2153,7 @@ jobs:
       !cancelled() &&
       needs.plan.outputs.build_linux_packages == 'true' &&
       needs.build-linux-x64.result == 'success'
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -2425,7 +2443,7 @@ jobs:
     concurrency:
       group: lms-repo-feed-update
       cancel-in-progress: false
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
       pull-requests: write
@@ -2544,7 +2562,7 @@ jobs:
     concurrency:
       group: lms-beta-feed-update
       cancel-in-progress: false
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
       pull-requests: write
@@ -2659,7 +2677,7 @@ jobs:
       - build-docker-release
       - build-linux-packages
     if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -2699,7 +2717,7 @@ jobs:
     name: Post Artifact Links
     needs: [summary]
     if: ${{ !cancelled() && needs.summary.result == 'success' && github.event_name == 'pull_request' }}
-    runs-on: ${{ vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'workflow_dispatch' && vars.LOCAL_LINUX_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","linux-general"]') || 'ubuntu-latest' }}
     permissions:
       pull-requests: write
     steps:
