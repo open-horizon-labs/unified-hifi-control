@@ -1,5 +1,6 @@
 //! One live connection status for Settings and the app-wide recovery notice.
 use super::api::{self, HiphiPairingStatus};
+use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 
 const HIPHI_STATUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -7,24 +8,38 @@ const HIPHI_STATUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 #[derive(Clone, Copy)]
 pub struct CloudConnection {
     pub status: Resource<Result<HiphiPairingStatus, String>>,
-    last_confirmed: Signal<Option<HiphiPairingStatus>>,
-    busy: Signal<bool>,
+    pub(super) last_confirmed: Signal<Option<HiphiPairingStatus>>,
+    pub(super) busy: Signal<bool>,
+    pub(super) resetting: Signal<bool>,
+    pub(super) reset_error: Signal<Option<String>>,
     error: Signal<Option<String>>,
     attempted: Signal<bool>,
 }
 
 pub fn use_cloud_connection_provider() {
     let mut last_confirmed = use_signal(|| None);
+    let mut attempted = use_signal(|| false);
+    let mut error = use_signal(|| None);
+    let mut reset_error = use_signal(|| None);
     let mut status = use_resource(move || async move {
         let result = api::fetch_json::<HiphiPairingStatus>("/api/hiphi/pairing/status").await;
         if let Ok(confirmed) = &result {
+            if !confirmed.paired {
+                reset_error.set(None);
+            }
+            if !confirmed.paired
+                || confirmed.connector_state == "online"
+                || confirmed.needs_pairing_attention()
+            {
+                attempted.set(false);
+                error.set(None);
+            }
             last_confirmed.set(Some(confirmed.clone()));
         }
         result
     });
     let busy = use_signal(|| false);
-    let error = use_signal(|| None);
-    let attempted = use_signal(|| false);
+    let resetting = use_signal(|| false);
     use_future(move || async move {
         loop {
             dioxus_sdk_time::sleep(HIPHI_STATUS_POLL_INTERVAL).await;
@@ -35,6 +50,8 @@ pub fn use_cloud_connection_provider() {
         status,
         last_confirmed,
         busy,
+        resetting,
+        reset_error,
         error,
         attempted,
     });
@@ -45,13 +62,51 @@ pub fn use_cloud_connection() -> CloudConnection {
 }
 
 impl CloudConnection {
+    pub(super) fn reset(mut self, installation_id: String) {
+        if (self.busy)()
+            || (self.resetting)()
+            || self
+                .last_confirmed
+                .peek()
+                .as_ref()
+                .and_then(HiphiPairingStatus::reset_installation_id)
+                != Some(installation_id.as_str())
+        {
+            return;
+        }
+        self.resetting.set(true);
+        self.error.set(None);
+        self.reset_error.set(None);
+        // The shared connection must finish the request even if Settings unmounts.
+        spawn_forever(async move {
+            let result = api::post_json::<_, HiphiPairingStatus>(
+                "/api/hiphi/pairing/reset",
+                &api::HiphiResetRequest { installation_id },
+            )
+            .await;
+            // Cancel any poll started before reset, including on a stale-ID conflict.
+            self.status.restart();
+            match result {
+                Ok(status) => {
+                    self.last_confirmed.set(Some(status));
+                    self.attempted.set(false);
+                }
+                Err(message) => self
+                    .reset_error
+                    .set(api::suppress_controller_unauthorized(message)),
+            }
+            self.resetting.set(false);
+        });
+    }
+
     fn reconnect(mut self) {
-        if (self.busy)() {
+        if (self.busy)() || (self.resetting)() {
             return;
         }
         self.busy.set(true);
         self.error.set(None);
-        spawn(async move {
+        self.reset_error.set(None);
+        spawn_forever(async move {
             match api::post_json::<serde_json::Value, HiphiPairingStatus>(
                 "/api/hiphi/connection/resume",
                 &serde_json::json!({}),
@@ -83,7 +138,11 @@ pub fn CloudConnectionNotice(#[props(default = false)] standalone: bool) -> Elem
         return rsx! {};
     };
     let waiting = (connection.attempted)() && status.connector_state != "online";
-    if !status.paired || (status.pause_reason.is_none() && !waiting) {
+    let needs_pairing = status.needs_pairing_attention();
+    if !status.paired
+        || (connection.resetting)()
+        || (status.pause_reason.is_none() && !waiting && !needs_pairing)
+    {
         return rsx! {};
     }
     rsx! {
@@ -91,6 +150,9 @@ pub fn CloudConnectionNotice(#[props(default = false)] standalone: bool) -> Elem
             CloudRecoveryView {
                 status, busy: (connection.busy)(), error: (connection.error)(),
                 on_reconnect: move |_| connection.reconnect(),
+            }
+            if standalone && needs_pairing {
+                Link { class: "btn btn-primary mt-3", to: super::Route::Settings {}, "Open Settings to pair again" }
             }
             if refresh_failed {
                 p { class: "mt-2 text-sm", role: "status", "UHC couldn’t refresh the connection status. Showing the last confirmed status; checking again automatically." }
@@ -106,6 +168,7 @@ pub fn CloudRecoveryView(
     error: Option<String>,
     on_reconnect: EventHandler<()>,
 ) -> Element {
+    let needs_pairing = status.needs_pairing_attention();
     let permissions_changed = status.pause_reason.as_deref() == Some("permissions_changed");
     let cost_limit = status.pause_reason.as_deref() == Some("cost_limit");
     let waiting = status.pause_reason.is_none()
@@ -113,10 +176,16 @@ pub fn CloudRecoveryView(
     rsx! {
         div { role: "status", aria_live: "polite",
             p { class: "font-semibold",
-                if waiting { "Reconnecting to HiPhi Cloud…" }
+                if needs_pairing { "{status.display_state()}" }
+                else if waiting { "Reconnecting to HiPhi Cloud…" }
                 else { "Remote control is disconnected" }
             }
-            if permissions_changed {
+            if status.connector_state == "revoked" {
+                p { class: "mt-2 text-sm", "HiPhi Cloud removed this installation’s access. Reset the local pairing and pair again to restore remote control. Local playback still works." }
+            } else if status.connector_state == "pairing_rejected" {
+                p { class: "mt-2 text-sm", "Check this device’s system time. HiPhi Cloud may no longer list this installation, or its key may not match. UHC will retry automatically. Local playback still works." }
+                p { class: "mt-2 text-sm", "If the time is correct and Cloud keeps rejecting the connection, reset the local pairing and pair again." }
+            } else if permissions_changed {
                 p { class: "mt-2 text-sm",
                     "Access to UHC’s saved connection files changed, so UHC stopped its Cloud connection. Garmin and other remote controls won’t work until you reconnect."
                 }
@@ -127,8 +196,6 @@ pub fn CloudRecoveryView(
                 p { class: "mt-2 text-sm",
                     "Cloud activity reached a usage limit. Once the Cloud issue is resolved, you can resume the connection. Local playback is unaffected."
                 }
-            } else if status.connector_state == "revoked" {
-                p { class: "mt-2 text-sm", "This installation’s Cloud access was removed. Open HiPhi Cloud to check its access. Local playback is unaffected." }
             } else if waiting {
                 p { class: "mt-2 text-sm",
                     "UHC is trying to connect. Remote control will be available once HiPhi Cloud responds. If Cloud is unavailable, UHC will keep trying automatically."
@@ -139,7 +206,7 @@ pub fn CloudRecoveryView(
                 }
             }
         }
-        if permissions_changed || cost_limit {
+        if !needs_pairing && (permissions_changed || cost_limit) {
             button {
                 r#type: "button", class: "btn btn-primary mt-3",
                 disabled: busy || !status.can_resume,
@@ -198,6 +265,67 @@ mod tests {
         );
         dom.rebuild_in_place();
         dioxus::ssr::render(&dom)
+    }
+
+    fn notice_preview(props: PreviewProps) -> Element {
+        use_cloud_connection_provider();
+        let mut connection = use_cloud_connection();
+        connection.last_confirmed.set(Some(props.status));
+        rsx! { CloudConnectionNotice {} }
+    }
+
+    fn render_notice(state: &str) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            notice_preview,
+            PreviewProps {
+                status: HiphiPairingStatus {
+                    paired: true,
+                    installation_id: Some("example-installation".into()),
+                    connector_state: state.into(),
+                    ..Default::default()
+                },
+                busy: false,
+                error: None,
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus::ssr::render(&dom)
+    }
+
+    #[test]
+    fn cloud_notice_distinguishes_revocation_from_rejected_proof_and_outages() {
+        let revoked = render_notice("revoked");
+        assert!(revoked.contains("Cloud access revoked"));
+        assert!(revoked.contains("pair again"));
+        assert!(!revoked.contains("retry") && !revoked.contains("Reconnect"));
+
+        let rejected = render_notice("pairing_rejected");
+        assert!(rejected.contains("HiPhi Cloud rejected this pairing"));
+        assert!(rejected.contains("system time") && rejected.contains("automatically"));
+        assert!(!rejected.contains("revoked") && !rejected.contains("Reconnect"));
+
+        let offline = render_notice("offline");
+        assert!(!offline.contains("revoked") && !offline.contains("rejected"));
+    }
+
+    #[test]
+    fn stale_reset_confirmation_leaves_the_current_connection_alone() {
+        fn preview_changed_installation() -> Element {
+            use_cloud_connection_provider();
+            let mut connection = use_cloud_connection();
+            connection.last_confirmed.set(Some(HiphiPairingStatus {
+                paired: true,
+                installation_id: Some("replacement".into()),
+                connector_state: "revoked".into(),
+                ..Default::default()
+            }));
+            connection.reset("previous".into());
+            rsx! { CloudConnectionNotice {} }
+        }
+
+        let mut dom = VirtualDom::new(preview_changed_installation);
+        dom.rebuild_in_place();
+        assert!(dioxus::ssr::render(&dom).contains("Cloud access revoked"));
     }
 
     #[test]

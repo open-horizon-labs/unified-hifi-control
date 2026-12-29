@@ -20,9 +20,33 @@ and configuration storage. The recovery action will not erase invalid replay
 or reconnect state. An ordinary restart deliberately does not clear a cost
 quarantine.
 
+## Pair again after removing a bridge
+
+Open **Settings → Connect HiPhi Cloud** on the bridge.
+
+- **Cloud access revoked** means the relay explicitly ended access. UHC
+  stops retrying for this installation, including after a restart.
+- **HiPhi Cloud rejected this pairing** can mean the bridge was removed
+  while disconnected, the key changed, or the bridge clock is wrong. Check
+  the time on the machine running UHC. UHC keeps retrying automatically.
+- **Paired · offline** during a network outage needs no reset.
+
+If you removed the bridge or want to pair it again, choose **Reset Cloud pairing…**
+and confirm the installation. This disconnects the local connector without
+deleting your Cloud account or removing the bridge from the Cloud dashboard.
+Local players, settings, installation key, replay protection and usage limits
+stay intact. Follow the setup steps in Settings with a fresh enrollment file.
+Once the new bridge is online, pair your watch to it again.
+
+If the service supplies Cloud settings through environment variables, change
+them in the service configuration and restart UHC instead.
+
 ## Local API
 
-The owner approved these additions for #694:
+- `POST /api/hiphi/pairing/reset`: send `{"installation_id":"…"}` with
+  the ID from the current pairing status. Returns the unpaired status. A stale
+  ID, environment-managed binding or failed reset returns HTTP 409 with
+  `code: "pairing_reset_failed"` and a `message`.
 
 - `POST /api/hiphi/connection/resume`: no required request body. Returns the
   pairing status after scheduling startup; this does not claim the remote
@@ -30,7 +54,9 @@ The owner approved these additions for #694:
   `code: "cloud_resume_failed"` and a `message`.
 - `GET /api/hiphi/pairing/status`: retains existing fields and adds
   `pause_reason` (null, `cost_limit`, or `safety_state_unavailable`) and
-  `can_resume` (boolean). `connector_state` now includes `paused`.
+  `can_resume` (boolean). `connector_state` distinguishes `paused`, `revoked`
+  and `pairing_rejected`. `paired` means that a local binding exists, not
+  that Cloud accepts it.
 
 Recovery follows the existing controller-auth policy: when enabled, the
 controller session and same-origin CSRF checks apply, just as for pairing.

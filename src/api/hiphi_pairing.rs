@@ -56,6 +56,12 @@ pub struct CompleteRequest {
     pub account_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetRequest {
+    pub installation_id: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PrepareResponse {
     pub installation_public_key: String,
@@ -299,6 +305,25 @@ pub async fn resume(State(state): State<crate::api::AppState>) -> axum::response
         Err(error_value) => error(
             StatusCode::CONFLICT,
             "cloud_resume_failed",
+            error_value.to_string(),
+        ),
+    }
+}
+
+/// Forget only the local binding the controller confirmed.
+pub async fn reset(
+    State(state): State<crate::api::AppState>,
+    Json(request): Json<ResetRequest>,
+) -> axum::response::Response {
+    match state
+        .hiphi_connector
+        .reset_from_runtime(crate::config::get_config_dir(), &request.installation_id)
+        .await
+    {
+        Ok(()) => status(State(state)).await,
+        Err(error_value) => error(
+            StatusCode::CONFLICT,
+            "pairing_reset_failed",
             error_value.to_string(),
         ),
     }
