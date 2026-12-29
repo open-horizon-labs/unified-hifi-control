@@ -50,7 +50,7 @@ impl QueueDispatch {
         // be followed by a write, including the next member of a batch.
         ensure!(
             self.0
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .is_ok(),
             "queue request expired before dispatch"
         );
@@ -62,7 +62,7 @@ impl QueueDispatch {
         // Do not reopen an expired request or clear earlier batch members.
         let _ = self
             .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 if n == usize::MAX {
                     None
                 } else {
