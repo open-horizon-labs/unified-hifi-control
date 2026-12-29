@@ -1,7 +1,7 @@
 //! Route the existing DJ catalog actions to Lyrion. The adapter handles IDs;
 //! clients receive only references minted by the same table as hifi_play_ref.
 use crate::{
-    adapters::lms::{LmsAdapter, LmsPlayTarget, LmsSearchResultType as Kind},
+    adapters::lms::{CatalogLimitation, LmsPlayTarget, LmsSearchResultType as Kind},
     api::AppState,
     library_playback::ItemUnavailable,
     mcp::{
@@ -177,7 +177,7 @@ pub(super) async fn handle(
         Ok(data) => data,
         Err(error) if error.is::<ItemUnavailable>() => return stale_ref(env, &error.to_string()),
         Err(error)
-            if LmsAdapter::is_catalog_limitation(&error)
+            if error.is::<CatalogLimitation>()
                 && (!value["filters"].is_null() || !value["sort"].is_null()) =>
         {
             let detail = error.to_string();

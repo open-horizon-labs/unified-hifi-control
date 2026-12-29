@@ -13,7 +13,7 @@ mod discovery;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct CatalogLimitation(String);
+pub(crate) struct CatalogLimitation(String);
 
 const PAGE_SIZE: u64 = 50;
 const MAX_ROWS: u64 = 250;
@@ -59,10 +59,6 @@ impl Page {
 }
 
 impl LmsAdapter {
-    pub(crate) fn is_catalog_limitation(error: &anyhow::Error) -> bool {
-        error.is::<CatalogLimitation>()
-    }
-
     pub(super) async fn catalog_content(&self, operation: &str, params: &Value) -> Result<Value> {
         lms_player_id(params["zone_id"].as_str().unwrap_or_default(), "zone_id")?;
         let offset = params["offset"].as_u64().unwrap_or(0);

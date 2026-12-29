@@ -43,10 +43,12 @@ mod catalog;
 mod favorite_folders;
 mod favorites;
 mod modes;
-pub(crate) use modes::CrossfadeLimit;
 mod queue;
 mod recording;
 mod saved;
+
+pub(crate) use catalog::CatalogLimitation;
+pub(crate) use modes::CrossfadeLimit;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
